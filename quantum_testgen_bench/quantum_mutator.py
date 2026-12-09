@@ -65,10 +65,33 @@ QUANTUM_GATE_SWAPS = {
     "destroy": "create",
     "sigmap": "sigmam",
     "sigmam": "sigmap",
+    # PennyLane gate classes
+    "RX": "RY",
+    "RY": "RZ",
+    "RZ": "RX",
+    "Hadamard": "PauliX",
+    "PauliX": "PauliZ",
+    "PauliY": "PauliX",
+    "PauliZ": "PauliX",
+    "CNOT": "CZ",
+    "CZ": "CNOT",
+    "CRX": "CRY",
+    "CRY": "CRZ",
+    "CRZ": "CRX",
+    # Cirq gate classes
+    "XPowGate": "YPowGate",
+    "YPowGate": "ZPowGate",
+    "ZPowGate": "XPowGate",
+    "HPowGate": "XPowGate",
+    "CXPowGate": "CZPowGate",
+    "CZPowGate": "CXPowGate",
+    "rx_gate": "ry_gate",
 }
 
 QUANTUM_ADJOINT_METHODS = {"dag", "conj", "conjugate", "adjoint", "inverse", "trans"}
-ASYMMETRIC_TWO_QUBIT_CALLS = {"cx", "cy", "crx", "cry", "crz", "cp", "cu", "rxx", "cnot"}
+ASYMMETRIC_TWO_QUBIT_CALLS = {"cx", "cy", "cnot"}
+ASYMMETRIC_PARAM_TWO_QUBIT_CALLS = {"crx", "cry", "crz", "cp", "cu", "rxx"}
+_NON_GATE_CREATE_OWNERS = {"_data", "data", "Data"}
 
 CLASSICAL_BINOP_SWAPS = {
     ast.Add: ast.Sub,
@@ -144,6 +167,104 @@ def _walk_with_paths(node: ast.AST, path: list[tuple[str, int | None]]):
                     yield from _walk_with_paths(item, path + [(field_name, idx)])
 
 
+# Strictly verified APIs where a complex literal (`1j`) is inspected ONLY for dtype/shape (never its sign/value).
+# Explicitly EXCLUDES data-carrying calls like `asarray(1j)`, `array(1j)`, `full_like(x, 1j)`, and `cast_like(1j, x)` (arg 0)!
+_PURE_DTYPE_INSPECTION_CALLS = {
+    "result_type", "promote_types", "can_cast", "common_type",
+    "dtype", "type", "isinstance", "iscomplexobj",
+    "zeros_like", "ones_like", "empty_like",
+}
+_HERMITIAN_PT_NAMES = {"rho_pt", "dm_pt", "pt_rho", "rho_partial_transpose"}
+
+
+def _build_parent_map(tree: ast.AST) -> dict[int, ast.AST]:
+    parents: dict[int, ast.AST] = {}
+    for parent in ast.walk(tree):
+        for child in ast.iter_child_nodes(parent):
+            parents[id(child)] = parent
+    return parents
+
+
+def _call_name(call: ast.Call) -> str:
+    if isinstance(call.func, ast.Attribute):
+        return call.func.attr
+    if isinstance(call.func, ast.Name):
+        return call.func.id
+    return ""
+
+
+def _is_verified_dtype_only_complex_context(node: ast.Constant, parents: dict[int, ast.AST]) -> bool:
+    """Return True ONLY when flipping `1j -> -1j` is provably equivalent by verified API contract & argument position.
+
+    - `cast_like(value, like)`: ONLY when `node` is arg index 1 (`like`) or keyword `like=...` (never arg 0 `value`!).
+    - `_PURE_DTYPE_INSPECTION_CALLS`: APIs that inspect dtype/shape only (`result_type`, `zeros_like`, `isinstance`, ...).
+    Does NOT exclude `asarray(1j)`, `array(1j)`, `full_like(...)`, or small imaginary literals (tagged for review instead).
+    """
+    val = node.value
+    if not isinstance(val, complex) or val.imag == 0:
+        return True
+    par = parents.get(id(node))
+    if par is None:
+        return False
+    # Case A: keyword argument, e.g. `cast_like(x, like=1j)` or `dtype=1j`
+    if isinstance(par, ast.keyword):
+        call = parents.get(id(par))
+        if isinstance(call, ast.Call):
+            cname = _call_name(call)
+            if cname == "cast_like" and par.arg == "like":
+                return True
+            if cname in _PURE_DTYPE_INSPECTION_CALLS:
+                return True
+        return False
+    # Case B: positional argument
+    if isinstance(par, ast.Call):
+        cname = _call_name(par)
+        if cname == "cast_like":
+            return len(par.args) >= 2 and par.args[1] is node
+        if cname in _PURE_DTYPE_INSPECTION_CALLS:
+            return True
+    return False
+
+
+def _is_hermitian_contract_review_context(node: ast.Call, parents: dict[int, ast.AST]) -> bool:
+    """Return True if dropping `.dag()/.adjoint()/.conj()` MAY be equivalent under a Hermitian input contract.
+
+    IMPORTANT: Never silently drops the mutant (since non-Hermitian inputs distinguish `(x + x.dag())/2` from `(x + x)/2`!).
+    Instead tags `equiv_risk = "HERMITIAN_CONTRACT_REVIEW"` for transparent post-hoc review.
+    """
+    if not isinstance(node.func, ast.Attribute):
+        return False
+    try:
+        base_src = ast.unparse(node.func.value)
+    except Exception:
+        return False
+    par = parents.get(id(node))
+    if par is None:
+        return False
+    if isinstance(par, ast.BinOp) and isinstance(par.op, ast.Add):
+        other = par.right if par.left is node else par.left
+        try:
+            if ast.unparse(other) == base_src:
+                return True
+        except Exception:
+            pass
+    if isinstance(par, ast.Call) and _call_name(par) == "add" and len(par.args) == 2:
+        other = par.args[1] if par.args[0] is node else par.args[0]
+        try:
+            if ast.unparse(other) == base_src:
+                return True
+        except Exception:
+            pass
+    if isinstance(par, ast.BinOp) and isinstance(par.op, (ast.Mult, ast.MatMult)):
+        other = par.right if par.left is node else par.left
+        try:
+            if ast.unparse(other) == base_src and base_src in _HERMITIAN_PT_NAMES:
+                return True
+        except Exception:
+            pass
+    return False
+
+
 def generate_mutants(
     target_module_path: Path | str,
     max_quantum: int = 15,
@@ -154,6 +275,7 @@ def generate_mutants(
     """Deterministically generate Classical + Quantum AST mutants for a Python module."""
     src = Path(target_module_path).read_text(encoding="utf-8", errors="replace")
     tree = ast.parse(src)
+    parents = _build_parent_map(tree)
 
     q_mutants: list[MutantSpec] = []
     c_mutants: list[MutantSpec] = []
@@ -177,13 +299,14 @@ def generate_mutants(
             op_name = node.func.attr
             mut = _clone_and_apply(tree, path, lambda n: n.func.value)
             if mut:
+                risk = "HERMITIAN_CONTRACT_REVIEW" if _is_hermitian_contract_review_context(node, parents) else "LOW"
                 q_mutants.append(MutantSpec(
                     mutant_id="",
                     family="QUANTUM",
                     operator="QTM_CONJ_DAG_DROP",
                     lineno=lineno,
                     description=f"Drop .{op_name}() call at line {lineno}",
-                    equiv_risk="LOW",
+                    equiv_risk=risk,
                     mutated_source=mut,
                 ))
 
@@ -210,21 +333,26 @@ def generate_mutants(
         if isinstance(node, ast.Call):
             if isinstance(node.func, ast.Attribute) and node.func.attr in QUANTUM_GATE_SWAPS:
                 old_g = node.func.attr
-                new_g = QUANTUM_GATE_SWAPS[old_g]
-                def _swap_attr(n, ng=new_g):
-                    n.func.attr = ng
-                    return n
-                mut = _clone_and_apply(tree, path, _swap_attr)
-                if mut:
-                    q_mutants.append(MutantSpec(
-                        mutant_id="",
-                        family="QUANTUM",
-                        operator="QTM_GATE_SWAP",
-                        lineno=lineno,
-                        description=f"Swap quantum gate .{old_g}() -> .{new_g}() at line {lineno}",
-                        equiv_risk="LOW",
-                        mutated_source=mut,
-                    ))
+                owner_name = node.func.value.id if isinstance(node.func.value, ast.Name) else ""
+                # Skip QuTiP v5 `_data.create(...)` matrix-factory calls (not bosonic `qutip.create(N)`)
+                if old_g in ("create", "destroy") and owner_name in _NON_GATE_CREATE_OWNERS:
+                    pass
+                else:
+                    new_g = QUANTUM_GATE_SWAPS[old_g]
+                    def _swap_attr(n, ng=new_g):
+                        n.func.attr = ng
+                        return n
+                    mut = _clone_and_apply(tree, path, _swap_attr)
+                    if mut:
+                        q_mutants.append(MutantSpec(
+                            mutant_id="",
+                            family="QUANTUM",
+                            operator="QTM_GATE_SWAP",
+                            lineno=lineno,
+                            description=f"Swap quantum gate .{old_g}() -> .{new_g}() at line {lineno}",
+                            equiv_risk="LOW",
+                            mutated_source=mut,
+                        ))
             elif isinstance(node.func, ast.Name) and node.func.id in QUANTUM_GATE_SWAPS:
                 old_g = node.func.id
                 new_g = QUANTUM_GATE_SWAPS[old_g]
@@ -243,31 +371,49 @@ def generate_mutants(
                         mutated_source=mut,
                     ))
 
-        # 4. QTM_QUBIT_ARG_SWAP: swap control/target qubit args on asymmetric 2-qubit gates (e.g., cx(q0, q1) -> cx(q1, q0))
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr in ASYMMETRIC_TWO_QUBIT_CALLS
-            and len(node.args) >= 2
-        ):
+        # 4. QTM_QUBIT_ARG_SWAP: swap control/target qubit args on asymmetric 2-qubit gates
+        #    Unparameterized (`cx(q0, q1)`): swap args[0] <-> args[1].
+        #    Parameterized (`crx(theta, q0, q1)`): swap args[1] <-> args[2] (keep angle at args[0]!).
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
             gname = node.func.attr
-            def _swap_qargs(n):
-                n.args[0], n.args[1] = n.args[1], n.args[0]
-                return n
-            mut = _clone_and_apply(tree, path, _swap_qargs)
-            if mut:
-                q_mutants.append(MutantSpec(
-                    mutant_id="",
-                    family="QUANTUM",
-                    operator="QTM_QUBIT_ARG_SWAP",
-                    lineno=lineno,
-                    description=f"Swap first two qubit args in .{gname}(q0, q1) at line {lineno}",
-                    equiv_risk="LOW",
-                    mutated_source=mut,
-                ))
+            if gname in ASYMMETRIC_TWO_QUBIT_CALLS and len(node.args) >= 2:
+                def _swap_qargs01(n):
+                    n.args[0], n.args[1] = n.args[1], n.args[0]
+                    return n
+                mut = _clone_and_apply(tree, path, _swap_qargs01)
+                if mut:
+                    q_mutants.append(MutantSpec(
+                        mutant_id="",
+                        family="QUANTUM",
+                        operator="QTM_QUBIT_ARG_SWAP",
+                        lineno=lineno,
+                        description=f"Swap qubit args (0<->1) in .{gname}(q0, q1) at line {lineno}",
+                        equiv_risk="LOW",
+                        mutated_source=mut,
+                    ))
+            elif gname in ASYMMETRIC_PARAM_TWO_QUBIT_CALLS and len(node.args) >= 3:
+                def _swap_qargs12(n):
+                    n.args[1], n.args[2] = n.args[2], n.args[1]
+                    return n
+                mut = _clone_and_apply(tree, path, _swap_qargs12)
+                if mut:
+                    q_mutants.append(MutantSpec(
+                        mutant_id="",
+                        family="QUANTUM",
+                        operator="QTM_QUBIT_ARG_SWAP",
+                        lineno=lineno,
+                        description=f"Swap qubit args (1<->2) in .{gname}(angle, q0, q1) at line {lineno}",
+                        equiv_risk="LOW",
+                        mutated_source=mut,
+                    ))
 
         # 5. QTM_PHASE_SIGN_FLIP: imaginary literal 1j -> -1j or complex constant conjugate
-        if isinstance(node, ast.Constant) and isinstance(node.value, complex) and node.value.imag != 0:
+        if (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, complex)
+            and node.value.imag != 0
+            and not _is_verified_dtype_only_complex_context(node, parents)
+        ):
             old_c = node.value
             new_c = old_c.conjugate()
             def _flip_imag(n, nc=new_c):
@@ -275,13 +421,14 @@ def generate_mutants(
                 return n
             mut = _clone_and_apply(tree, path, _flip_imag)
             if mut:
+                p_risk = "SUB_EPSILON_REVIEW" if abs(old_c.imag) < 1e-12 else "GLOBAL_PHASE_RISK"
                 q_mutants.append(MutantSpec(
                     mutant_id="",
                     family="QUANTUM",
                     operator="QTM_PHASE_SIGN_FLIP",
                     lineno=lineno,
                     description=f"Conjugate complex constant {old_c} -> {new_c} at line {lineno}",
-                    equiv_risk="GLOBAL_PHASE_RISK",
+                    equiv_risk=p_risk,
                     mutated_source=mut,
                 ))
 
@@ -438,6 +585,8 @@ def evaluate_mutation_score(
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         env["PYTEST_ADDOPTS"] = ""
 
+        OS_TRANSIENT_CRASH_RCS = {3221226091, -1073741205, 3221225781, -1073741515, 3221225477, -1073741819}
+
         def _eval_one(m: MutantSpec) -> dict[str, Any]:
             mut_file = tmp_dir / f"{m.mutant_id}.py"
             mut_file.write_text(m.mutated_source, encoding="utf-8")
@@ -448,14 +597,21 @@ def evaluate_mutation_score(
                 "extra_sys_path": extra_sys_path or [],
             }
             try:
-                proc = subprocess.run(
-                    [str(target_python), str(worker_file), json.dumps(cfg)],
-                    cwd=str(tmp_dir),
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_sec,
-                )
+                proc = None
+                for _attempt in range(2):
+                    proc = subprocess.run(
+                        [str(target_python), str(worker_file), json.dumps(cfg)],
+                        cwd=str(tmp_dir),
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=timeout_sec,
+                    )
+                    if proc.returncode in OS_TRANSIENT_CRASH_RCS and _attempt == 0:
+                        import time as _t
+                        _t.sleep(0.4)
+                        continue
+                    break
                 killed = (proc.returncode != 0)
                 status = "KILLED" if killed else "SURVIVED"
             except subprocess.TimeoutExpired:

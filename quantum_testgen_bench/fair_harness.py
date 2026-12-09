@@ -255,18 +255,22 @@ def split_test_file_ast(code: str) -> tuple[str, list[tuple[str, str]]]:
     lines = code.splitlines()
     preamble = []
     tests = []
+    def _node_start(n: ast.AST) -> int:
+        decs = getattr(n, "decorator_list", None) or []
+        return min([n.lineno] + [d.lineno for d in decs if hasattr(d, "lineno")])
+
     for node in tree.body:
-        s, e = node.lineno, getattr(node, "end_lineno", node.lineno)
+        s, e = _node_start(node), getattr(node, "end_lineno", node.lineno)
         chunk = "\n".join(lines[s - 1 : e])
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):
             tests.append((node.name, chunk))
         elif isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
             # Split class into header/fixtures/helpers + individual `def test_*` methods
-            class_header_line = lines[node.lineno - 1]
+            class_header_line = "\n".join(lines[s - 1 : node.lineno])
             class_helpers = []
             class_methods = []
             for item in node.body:
-                ms, me = item.lineno, getattr(item, "end_lineno", item.lineno)
+                ms, me = _node_start(item), getattr(item, "end_lineno", item.lineno)
                 mchunk = "\n".join(lines[ms - 1 : me])
                 if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name.startswith("test_"):
                     class_methods.append((f"{node.name}::{item.name}", mchunk))
@@ -407,6 +411,66 @@ def load_frozen_mutants(frozen_mutants_path: Path, module_import: str) -> list[M
     return [MutantSpec(**m) for m in raw_list]
 
 
+_UNCONDITIONAL_SIMPLE_STMTS = (
+    ast.Return, ast.Assign, ast.AnnAssign, ast.AugAssign,
+    ast.Expr, ast.Raise, ast.Assert, ast.Delete,
+)
+
+
+def compute_mutant_covered_lines(
+    target_module_path: Path | str | None,
+    executed_lines: set[int],
+    raw_executed_lines: set[int] | None = None,
+) -> set[int]:
+    """Compute accurate line-execution evidence for mutant positions.
+
+    Combines:
+      1. Direct runtime executed lines (`raw_executed_lines` before statement-start intersection),
+         capturing multi-line expressions/calls (`return [qp.CNOT(...), ...]`) and actually-taken
+         comprehension/conditional lines directly from Python's tracer.
+      2. Statement-start `executed_lines`.
+      3. For constant-folded multi-line simple statements (`Assign`, `Return`, etc.) where Python emits
+         bytecode only on `stmt.lineno`, propagates coverage to interior lines NOT enclosed in any lazy
+         or conditional sub-expression (`Lambda`, `IfExp` branches, comprehensions, short-circuit `BoolOp` RHS).
+    """
+    cov: set[int] = {int(x) for x in executed_lines}
+    if raw_executed_lines:
+        cov |= {int(x) for x in raw_executed_lines}
+    if not target_module_path or not cov:
+        return cov
+    try:
+        src = Path(target_module_path).read_text(encoding="utf-8", errors="replace")
+        tree = ast.parse(src)
+    except Exception:
+        return cov
+
+    guarded_lines: set[int] = set()
+    for node in ast.walk(tree):
+        sub_nodes: list[ast.AST] = []
+        if isinstance(node, (ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            sub_nodes.append(node)
+        elif isinstance(node, ast.IfExp):
+            sub_nodes.extend([node.body, node.orelse])
+        elif isinstance(node, ast.BoolOp) and len(node.values) > 1:
+            sub_nodes.extend(node.values[1:])
+        for sn in sub_nodes:
+            s_ln = getattr(sn, "lineno", None)
+            e_ln = getattr(sn, "end_lineno", None)
+            if s_ln is not None and e_ln is not None:
+                guarded_lines.update(range(int(s_ln), int(e_ln) + 1))
+
+    propagated: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, _UNCONDITIONAL_SIMPLE_STMTS):
+            s_ln = getattr(node, "lineno", None)
+            e_ln = getattr(node, "end_lineno", None)
+            if s_ln is not None and e_ln is not None and int(s_ln) in cov and int(e_ln) > int(s_ln):
+                for ln in range(int(s_ln), int(e_ln) + 1):
+                    if ln not in guarded_lines:
+                        propagated.add(ln)
+    return cov | propagated
+
+
 def evaluate_against_frozen_mutants(
     test_code: str,
     module_import: str,
@@ -416,6 +480,8 @@ def evaluate_against_frozen_mutants(
     suite_valid_pass: bool,
     timeout_sec: int = 45,
     max_workers: int = 2,
+    raw_executed_lines: set[int] | None = None,
+    target_module_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """Evaluate a test suite against the EXACT SAME fixed offline mutant pool.
 
@@ -456,7 +522,7 @@ def evaluate_against_frozen_mutants(
             ],
         }
 
-    with tempfile.TemporaryDirectory(prefix="qmut_fixed_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="qmut_fixed_", ignore_cleanup_errors=True) as tmp:
         tmp_dir = Path(tmp)
         test_file = tmp_dir / "test_mut_target.py"
         worker_file = tmp_dir / "_mut_worker.py"
@@ -468,8 +534,13 @@ def evaluate_against_frozen_mutants(
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         env["PYTEST_ADDOPTS"] = ""
 
+        OS_TRANSIENT_CRASH_RCS = {3221226091, -1073741205, 3221225781, -1073741515, 3221225477, -1073741819}
+        mutant_cov_lines = compute_mutant_covered_lines(
+            target_module_path, executed_lines, raw_executed_lines=raw_executed_lines
+        )
+
         def _eval_one(m: MutantSpec) -> dict[str, Any]:
-            is_cov = (m.lineno in executed_lines)
+            is_cov = (m.lineno in mutant_cov_lines)
             mut_file = tmp_dir / f"{m.mutant_id}.py"
             mut_file.write_text(m.mutated_source, encoding="utf-8")
             cfg = {
@@ -479,16 +550,23 @@ def evaluate_against_frozen_mutants(
                 "extra_sys_path": [],
             }
             try:
-                proc = subprocess.run(
-                    [str(target_python), str(worker_file), json.dumps(cfg)],
-                    cwd=str(tmp_dir),
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=timeout_sec,
-                )
+                proc = None
+                for _attempt in range(2):
+                    proc = subprocess.run(
+                        [str(target_python), str(worker_file), json.dumps(cfg)],
+                        cwd=str(tmp_dir),
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=timeout_sec,
+                    )
+                    if proc.returncode in OS_TRANSIENT_CRASH_RCS and _attempt == 0:
+                        import time as _t
+                        _t.sleep(0.4)
+                        continue
+                    break
                 killed = (proc.returncode != 0)
                 status = "KILLED" if killed else "SURVIVED"
             except subprocess.TimeoutExpired:

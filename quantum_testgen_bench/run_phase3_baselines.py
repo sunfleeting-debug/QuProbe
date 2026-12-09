@@ -114,31 +114,107 @@ class BudgetedLLMClient:
         self.returned_models: set[str] = set()
         self.system_fingerprints: set[str] = set()
         self.wall_sec = 0.0
+        self.error_count = 0
+        self.errors: list[str] = []
+        self._stream_supported = True
 
     def remaining(self) -> int:
         return max(0, self.max_calls - self.calls_used)
+
+    @staticmethod
+    def _parse_sse_stream(resp) -> dict[str, Any]:
+        """Parse OpenAI-compatible SSE stream into a standard chat completion dict."""
+        content_parts: list[str] = []
+        tool_calls_by_idx: dict[int, dict[str, Any]] = {}
+        model = None
+        fingerprint = None
+        finish_reason = None
+        usage: dict[str, Any] = {}
+        raw_non_sse: list[str] = []
+
+        for raw_line in resp:
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            if line.startswith("data:"):
+                payload_str = line[5:].strip()
+                if payload_str == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(payload_str)
+                except Exception:
+                    continue
+                if chunk.get("model"):
+                    model = chunk["model"]
+                if chunk.get("system_fingerprint"):
+                    fingerprint = chunk["system_fingerprint"]
+                if chunk.get("usage"):
+                    usage = chunk["usage"]
+                choices = chunk.get("choices") or []
+                if choices:
+                    ch = choices[0]
+                    if ch.get("finish_reason"):
+                        finish_reason = ch["finish_reason"]
+                    delta = ch.get("delta") or {}
+                    if delta.get("content"):
+                        content_parts.append(str(delta["content"]))
+                    for tc in (delta.get("tool_calls") or []):
+                        idx = int(tc.get("index", 0))
+                        entry = tool_calls_by_idx.setdefault(idx, {
+                            "id": "",
+                            "type": "function",
+                            "function": {"name": "", "arguments": ""},
+                        })
+                        if tc.get("id"):
+                            entry["id"] = tc["id"]
+                        if tc.get("type"):
+                            entry["type"] = tc["type"]
+                        fn = tc.get("function") or {}
+                        if fn.get("name"):
+                            entry["function"]["name"] += fn["name"]
+                        if fn.get("arguments"):
+                            entry["function"]["arguments"] += fn["arguments"]
+            else:
+                raw_non_sse.append(line)
+
+        if not content_parts and not tool_calls_by_idx and raw_non_sse:
+            # Server ignored stream=True and returned plain JSON
+            return json.loads("".join(raw_non_sse))
+
+        msg: dict[str, Any] = {"role": "assistant", "content": "".join(content_parts)}
+        if tool_calls_by_idx:
+            msg["tool_calls"] = [tool_calls_by_idx[i] for i in sorted(tool_calls_by_idx)]
+        return {
+            "model": model,
+            "system_fingerprint": fingerprint,
+            "usage": usage,
+            "choices": [{"index": 0, "message": msg, "finish_reason": finish_reason}],
+        }
 
     def chat(self, messages: list[dict[str, str]], max_tokens: int | None = None) -> str:
         if self.calls_used >= self.max_calls:
             return ""
         self.calls_used += 1
-        eff_max_tokens = max_tokens if max_tokens is not None else self.max_tokens
+        eff_max_tokens = max_tokens if max_tokens is not None else (self.max_tokens if self.max_tokens is not None else 16384)
         body_dict: dict[str, Any] = {
             "model": self.model,
             "messages": messages,
             "temperature": self.temperature,
             "seed": self.seed,
+            "max_tokens": eff_max_tokens,
             "chat_template_kwargs": {"enable_thinking": False},
         }
-        if eff_max_tokens is not None:
-            body_dict["max_tokens"] = eff_max_tokens
-        payload = json.dumps(body_dict).encode("utf-8")
+        if self._stream_supported:
+            body_dict["stream"] = True
+            body_dict["stream_options"] = {"include_usage": True}
 
         url = f"{self.base_url}/chat/completions"
         last_err = None
+        count_504 = 0
         for attempt in range(5):
             if attempt > 0:
                 time.sleep(min(20, 2 ** attempt))
+            payload = json.dumps(body_dict).encode("utf-8")
             t0 = time.perf_counter()
             req = urllib.request.Request(
                 url,
@@ -151,7 +227,10 @@ class BudgetedLLMClient:
             )
             try:
                 with urllib.request.urlopen(req, timeout=600) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
+                    if body_dict.get("stream"):
+                        data = self._parse_sse_stream(resp)
+                    else:
+                        data = json.loads(resp.read().decode("utf-8"))
                 self.wall_sec += time.perf_counter() - t0
                 if data.get("model"):
                     self.returned_models.add(str(data["model"]))
@@ -169,11 +248,24 @@ class BudgetedLLMClient:
                 time.sleep(0.8)  # Polite pacing to avoid openresty HTTP 429
                 return (msg.get("content") or "").strip()
             except urllib.error.HTTPError as e:
-                last_err = f"HTTP {e.code}: {e.read().decode('utf-8', errors='replace')[:200]}"
+                body_err = e.read().decode("utf-8", errors="replace")[:200]
+                last_err = f"HTTP {e.code}: {body_err}"
+                if e.code in (400, 422) and body_dict.get("stream"):
+                    # Gateway rejected stream / stream_options -> cleanly fall back to non-streaming
+                    self._stream_supported = False
+                    body_dict.pop("stream", None)
+                    body_dict.pop("stream_options", None)
+                    continue
+                if e.code == 504:
+                    count_504 += 1
+                    if count_504 >= 2:
+                        break  # Cap 504 retries at 2 attempts instead of wasting 15 min x5
                 if e.code == 429:
                     time.sleep(5 * (attempt + 1))
             except Exception as e:
                 last_err = e
+        self.error_count += 1
+        self.errors.append(str(last_err)[:220])
         print(f"    [LLM ERROR] {last_err}", flush=True)
         return ""
 

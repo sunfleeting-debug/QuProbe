@@ -28,15 +28,16 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-ROOT = Path(r"c:\Users\Lenovo\Documents\ChatGPT\QuantumPaperWriting")
+ROOT = Path(__file__).resolve().parent.parent
 PROTOCOL_PATH = ROOT / "quantum_testgen_selection" / "experiment_protocol.json"
 
 # ---------------------------------------------------------------------------
 # 1. Static AST Analyzer for Target Module (Executable Lines & Branch Lines)
 # ---------------------------------------------------------------------------
 
-def get_target_module_structure(target_module_path: Path) -> dict[str, Any]:
+def get_target_module_structure(target_module_path: Path | str) -> dict[str, Any]:
     """Compute exact AST executable line set and branch-bearing line set of a Python module."""
+    target_module_path = Path(target_module_path)
     src = target_module_path.read_text(encoding="utf-8", errors="replace")
     tree = ast.parse(src)
     exec_lines: set[int] = set()
@@ -162,14 +163,16 @@ def classify_test_assertions(test_code: str) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 Q_PRECOND_RE = re.compile(
-    r"(QiskitError|CircuitError|TranspilerError|not\s+unitary|not\s+hermitian|incompatible\s+dims|"
+    r"(QiskitError|CircuitError|TranspilerError|QuantumFunctionError|WireError|DeviceError|"
+    r"not\s+unitary|not\s+hermitian|incompatible\s+dims|wrong\s+number\s+of\s+qubits|"
     r"dimension|dimensions|dims\s+mismatch|qubit\s+index|out\s+of\s+range|not\s+normalized|"
     r"positive\s+semidefinite|trace\s+must|non-unitary|LinAlgError|singular\s+matrix|square\s+matrix)",
     re.IGNORECASE,
 )
 Q_PHASE_COMPLEX_RE = re.compile(
     r"(Arrays\s+are\s+not\s+almost\s+equal|Not\s+equal\s+to\s+tolerance|global_phase|"
-    r"\d+\.\d+[+-]\d+\.\d+j|complex|Statevector|Operator|DensityMatrix|Qobj|fidelity|allclose)",
+    r"\d+\.\d+[+-]\d+\.\d+j|complex|Statevector|Operator|DensityMatrix|Qobj|fidelity|allclose|"
+    r"allclose_up_to_global_phase|equal_up_to_global_phase)",
     re.IGNORECASE,
 )
 Q_TYPE_API_RE = re.compile(
@@ -208,9 +211,20 @@ from pathlib import Path
 
 cfg = json.loads(sys.argv[1])
 test_file = cfg["test_file"]
-target_file = os.path.normcase(os.path.abspath(cfg["target_file"]))
+target_file = os.path.normcase(os.path.realpath(cfg["target_file"]))
 extra_sys_path = cfg.get("extra_sys_path", [])
 out_json = cfg["out_json"]
+
+_fn_match_cache = {}
+def _is_target_file(fn):
+    hit = _fn_match_cache.get(fn)
+    if hit is None:
+        try:
+            hit = (os.path.normcase(os.path.realpath(fn)) == target_file)
+        except Exception:
+            hit = (os.path.normcase(os.path.abspath(fn)) == target_file)
+        _fn_match_cache[fn] = hit
+    return hit
 
 for p in reversed(extra_sys_path):
     if p and p not in sys.path:
@@ -229,8 +243,7 @@ if USE_MONITORING:
     DISABLE = mon.DISABLE
 
     def _on_line(code, line_number):
-        fn = code.co_filename
-        if os.path.normcase(os.path.abspath(fn)) != target_file:
+        if not _is_target_file(code.co_filename):
             return DISABLE  # Permanently disable at C-level for non-target code objects!
         executed_lines.add(line_number)
         cid = id(code)
@@ -245,8 +258,7 @@ if USE_MONITORING:
 else:
     prev_line_by_frame = {}
     def _tracer(frame, event, arg):
-        fn = frame.f_code.co_filename
-        if os.path.normcase(os.path.abspath(fn)) != target_file:
+        if not _is_target_file(frame.f_code.co_filename):
             return None
         if event == "line":
             ln = frame.f_lineno
@@ -335,6 +347,8 @@ class SandboxResult:
     wall_time_sec: float
     error_excerpt: str = ""
     executed_lines: list[int] = field(default_factory=list)
+    raw_executed_lines: list[int] = field(default_factory=list)
+    executed_arcs: list[list[int]] = field(default_factory=list)
     per_run_summaries: list[dict[str, Any]] = field(default_factory=list)
 
 
@@ -393,6 +407,7 @@ def run_test_in_sandbox(
     run_records = []
     passed_runs = 0
     union_exec_lines: set[int] = set()
+    union_raw_exec_lines: set[int] = set()
     union_arcs: set[tuple[int, int]] = set()
     all_error_texts: list[str] = []
     saw_timeout = False
@@ -400,7 +415,7 @@ def run_test_in_sandbox(
     saw_assertion_fail = False
 
     def _run_once(run_idx: int) -> dict[str, Any]:
-        with tempfile.TemporaryDirectory(prefix=f"qsbx_r{run_idx}_") as tmp:
+        with tempfile.TemporaryDirectory(prefix=f"qsbx_r{run_idx}_", ignore_cleanup_errors=True) as tmp:
             tmp_dir = Path(tmp)
             test_file = tmp_dir / "test_candidate_isolated.py"
             worker_file = tmp_dir / "_sandbox_worker.py"
@@ -422,28 +437,38 @@ def run_test_in_sandbox(
             env["TMP"] = str(tmp_dir)
             env["TEMP"] = str(tmp_dir)
 
-            try:
-                proc = subprocess.run(
-                    [str(target_python), str(worker_file), json.dumps(cfg)],
-                    cwd=str(tmp_dir),
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=timeout_sec,
-                )
-            except subprocess.TimeoutExpired:
-                return {
-                    "record": {"run": run_idx, "status": "TIMEOUT"},
-                    "ok": False,
-                    "timeout": True,
-                    "collect_err": False,
-                    "assert_fail": False,
-                    "err_txt": f"TimeoutExpired after {timeout_sec}s",
-                    "lines": set(),
-                    "arcs": set(),
-                }
+            OS_TRANSIENT_CRASH_RCS = {3221226091, -1073741205, 3221225781, -1073741515, 3221225477, -1073741819}
+            proc = None
+            for _attempt in range(2):
+                try:
+                    proc = subprocess.run(
+                        [str(target_python), str(worker_file), json.dumps(cfg)],
+                        cwd=str(tmp_dir),
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=timeout_sec,
+                    )
+                except subprocess.TimeoutExpired:
+                    return {
+                        "record": {"run": run_idx, "status": "TIMEOUT"},
+                        "ok": False,
+                        "timeout": True,
+                        "collect_err": False,
+                        "assert_fail": False,
+                        "err_txt": f"TimeoutExpired after {timeout_sec}s",
+                        "lines": set(),
+                        "raw_lines": set(),
+                        "arcs": set(),
+                    }
+                if out_json.exists() and out_json.stat().st_size > 0:
+                    break
+                if proc.returncode in OS_TRANSIENT_CRASH_RCS and _attempt == 0:
+                    time.sleep(0.4)
+                    continue
+                break
 
             if not out_json.exists() or out_json.stat().st_size == 0:
                 err_txt = (proc.stderr or proc.stdout or "")[:1500]
@@ -455,6 +480,7 @@ def run_test_in_sandbox(
                     "assert_fail": False,
                     "err_txt": err_txt,
                     "lines": set(),
+                    "raw_lines": set(),
                     "arcs": set(),
                 }
 
@@ -470,9 +496,11 @@ def run_test_in_sandbox(
                     "assert_fail": False,
                     "err_txt": err_txt,
                     "lines": set(),
+                    "raw_lines": set(),
                     "arcs": set(),
                 }
-            ex_lines = set(res.get("executed_lines", [])) & exec_line_set
+            raw_lines = {int(x) for x in res.get("executed_lines", [])}
+            ex_lines = raw_lines & exec_line_set
             ex_arcs = {tuple(a) for a in res.get("executed_arcs", [])}
             ok = (res["exit_code"] == 0 and res["passed"] >= 1 and res["failed"] == 0 and res["errors"] == 0)
             if ok:
@@ -484,6 +512,7 @@ def run_test_in_sandbox(
                     "assert_fail": False,
                     "err_txt": "",
                     "lines": ex_lines,
+                    "raw_lines": raw_lines,
                     "arcs": ex_arcs,
                 }
             out_blob = "\n".join(o.get("longrepr", "") for o in res.get("outcomes", []))
@@ -504,6 +533,7 @@ def run_test_in_sandbox(
                 "assert_fail": ("AssertionError" in out_blob or "assert " in out_blob),
                 "err_txt": out_blob,
                 "lines": ex_lines,
+                "raw_lines": raw_lines,
                 "arcs": ex_arcs,
             }
 
@@ -513,6 +543,7 @@ def run_test_in_sandbox(
     for item in per_run_raw:
         run_records.append(item["record"])
         union_exec_lines |= item["lines"]
+        union_raw_exec_lines |= item.get("raw_lines", item["lines"])
         union_arcs |= item["arcs"]
         if item["ok"]:
             passed_runs += 1
@@ -584,6 +615,8 @@ def run_test_in_sandbox(
         wall_time_sec=round(time.perf_counter() - t0, 3),
         error_excerpt=err_combined[:600],
         executed_lines=sorted(union_exec_lines),
+        raw_executed_lines=sorted(union_raw_exec_lines),
+        executed_arcs=[list(a) for a in sorted(union_arcs)],
         per_run_summaries=run_records,
     )
 

@@ -94,6 +94,32 @@ python quantum_testgen_bench/run_holdout_baselines.py \
 
 ---
 
+## Sealed Experiment 1 Archive (Motivation Study)
+
+The sealed Experiment 1 dataset, runner scripts, 240 merged baseline records (10 SOTA baselines × 12 Quantum vs 12 Classical Python modules, 480 frozen AST mutants including 98 `QTM_*`), 0-API conditional-coverage v2 overlay, provenance manifests, and audit receipts are archived under:
+
+- `quantum_testgen_bench/exp1_motivation_v3/` — Frozen benchmark manifest (`exp1_manifest.json`), 480 frozen mutants (`exp1_frozen_mutants.json`), and carryover baseline runs (`runs_deepseek/`).
+- `quantum_testgen_bench/exp1_motivation_v3_faithful/` — Final merged report ([EXP1_MOTIVATION_V3_FAITHFUL_REPORT.md](quantum_testgen_bench/exp1_motivation_v3_faithful/EXP1_MOTIVATION_V3_FAITHFUL_REPORT.md)), sealed errata ([EXP1_SEALED_ERRATA.md](quantum_testgen_bench/exp1_motivation_v3_faithful/EXP1_SEALED_ERRATA.md)), conditional-coverage overlay (`EXP1_COND_COVERAGE_V2_OVERLAY.json`), provenance manifest (`RUN_PROVENANCE_MANIFEST.json`/`.csv`), environment lock (`ENV_LOCK_SUMMARY.json`), SHA-256 receipts (`PRE_RUN_FREEZE_SHA256.json`, `POST_RUN_FINAL_SHA256.json`), and patched/upgraded baseline runs (`runs_deepseek/`).
+
+**Audited Main Finding**: Across the 12 quantum modules and the complete frozen mutant pool (passing-only scoring, pooled across modules), all 10 baselines achieve lower mutation scores on quantum-specific mutants (`QTM_*`) than on classical mutants (`CLS`) within the exact same modules, with pooled gaps ranging from **11.3 to 35.2 percentage points**. On the raw-suite union subset of mutants killed by at least 1 of the 10 baselines, **8/10 baselines** preserve the same direction (see `EXP1_SEALED_ERRATA.md` for exact full-precision counts and interpretation boundaries).
+
+### Offline Table Rebuild & SHA-256 Verification (0-API)
+
+```bash
+# 1. Verify all 13 sealed files against POST_RUN_FINAL_SHA256.json
+python -c "import hashlib, json; from pathlib import Path; r=Path('quantum_testgen_bench'); m={'exp1_manifest.json':'exp1_motivation_v3/exp1_manifest.json','exp1_frozen_mutants.json':'exp1_motivation_v3/exp1_frozen_mutants.json','RUN_PROVENANCE_MANIFEST.json':'exp1_motivation_v3_faithful/RUN_PROVENANCE_MANIFEST.json','EXP1_COND_COVERAGE_V2_OVERLAY.json':'exp1_motivation_v3_faithful/EXP1_COND_COVERAGE_V2_OVERLAY.json'}; d=json.loads((r/'exp1_motivation_v3_faithful/POST_RUN_FINAL_SHA256.json').read_text())['files']; res={k:(hashlib.sha256((r/m.get(k,k)).read_bytes()).hexdigest()==v) for k,v in d.items()}; print(f'{sum(res.values())}/{len(res)} SHA-256 matched'); assert all(res.values())"
+
+# 2. Rebuild Experiment 1 report & statistics offline into a clean temporary directory
+python quantum_testgen_bench/run_exp1_v3_faithful_patch.py \
+  --report-only \
+  --frozen-dir quantum_testgen_bench/exp1_motivation_v3 \
+  --faithful-runs-dir quantum_testgen_bench/exp1_motivation_v3_faithful/runs_deepseek \
+  --overlay-path quantum_testgen_bench/exp1_motivation_v3_faithful/EXP1_COND_COVERAGE_V2_OVERLAY.json \
+  --out-dir ./tmp_exp1_verify
+```
+
+---
+
 ## License
 
 This project is released under the [MIT License](./LICENSE).
