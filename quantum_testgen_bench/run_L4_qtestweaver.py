@@ -186,6 +186,61 @@ def _inspect_value(v):
             m["is_complex_space"] = True
             return m
 
+        # PennyLane Operators / Pauli / QuantumTape (native 4-framework support)
+        if "pennylane" in mod:
+            import numpy as np
+            wires = getattr(v, "wires", None)
+            n_w = len(wires) if wires is not None else 0
+            if tname == "QuantumTape" or hasattr(v, "operations"):
+                ops = getattr(v, "operations", []) or []
+                return {
+                    "type": tname, "is_matrix_like": False, "is_complex_space": True,
+                    "dim": n_w, "imag_ratio": 0.0, "is_diagonal": (len(ops) <= 1),
+                    "summary": f"{tname}(n_wires={n_w}, n_ops={len(ops)}, ops={[getattr(o,'name',type(o).__name__) for o in ops[:5]]})",
+                }
+            if hasattr(v, "matrix") and 0 < n_w <= 4:
+                try:
+                    arr = np.asarray(v.matrix())
+                    m = _analyze_array(arr, tname, extra_meta=[f"wires={list(wires)[:4]}"])
+                    m["is_complex_space"] = True
+                    return m
+                except Exception:
+                    pass
+            if hasattr(v, "to_mat") and 0 < n_w <= 4:
+                try:
+                    arr = np.asarray(v.to_mat(wire_order=list(wires)))
+                    m = _analyze_array(arr, tname, extra_meta=[f"wires={list(wires)[:4]}"])
+                    m["is_complex_space"] = True
+                    return m
+                except Exception:
+                    pass
+
+        # Cirq Gate / Operation / Circuit / PauliString / DensePauliString (native 4-framework support)
+        if "cirq" in mod:
+            import numpy as np
+            try:
+                import cirq as _cirq
+                nq = _cirq.num_qubits(v) if hasattr(_cirq, "num_qubits") else 0
+            except Exception:
+                nq = 0
+            if tname == "Circuit" and hasattr(v, "all_operations"):
+                ops = list(v.all_operations())
+                return {
+                    "type": "CirqCircuit", "is_matrix_like": False, "is_complex_space": True,
+                    "dim": int(nq), "imag_ratio": 0.0, "is_diagonal": (len(ops) <= 1),
+                    "summary": f"CirqCircuit(n_q={nq}, moments={len(v)}, n_ops={len(ops)})",
+                }
+            if 0 < nq <= 4:
+                try:
+                    import cirq as _cirq
+                    if _cirq.has_unitary(v):
+                        arr = np.asarray(_cirq.unitary(v))
+                        m = _analyze_array(arr, tname, extra_meta=[f"n_q={nq}"])
+                        m["is_complex_space"] = True
+                        return m
+                except Exception:
+                    pass
+
         # NumPy ndarray
         if tname == "ndarray":
             return _analyze_array(v, "ndarray")
@@ -217,7 +272,8 @@ def _inspect_value(v):
                 "summary": f"dict(len={len(v)}, keys={list(v.keys())[:4]})"[:120],
             }
         return {
-            "type": tname, "is_matrix_like": False, "is_complex_space": ("qiskit" in mod or "qutip" in mod),
+            "type": tname, "is_matrix_like": False,
+            "is_complex_space": any(fw in mod for fw in ("qiskit", "qutip", "pennylane", "cirq")),
             "dim": 0, "imag_ratio": 0.0, "summary": f"{tname}({repr(v)[:70]})",
         }
     except Exception:
@@ -226,24 +282,42 @@ def _inspect_value(v):
 
 observed = {}       # qualname -> list of call records (up to 4)
 exc_contracts = {}  # qualname -> list of {exc_type, msg, args} (up to 2)
+_in_inspect = [False]
 
 
 def _wrap_callable(qualname, fn):
     @functools.wraps(fn)
     def _wrapped(*args, **kwargs):
+        if _in_inspect[0]:
+            return fn(*args, **kwargs)
         try:
             res = fn(*args, **kwargs)
         except Exception as e:
-            ec = exc_contracts.setdefault(qualname, [])
-            if len(ec) < 2:
-                a_info = [_inspect_value(x)["summary"] for x in args[:3]]
-                ec.append({"exc_type": type(e).__name__, "msg": str(e)[:160], "args": a_info})
+            ec = exc_contracts.get(qualname)
+            if ec is None or len(ec) < 2:
+                _in_inspect[0] = True
+                try:
+                    a_info = [_inspect_value(x)["summary"] for x in args[:3]]
+                except Exception:
+                    a_info = []
+                finally:
+                    _in_inspect[0] = False
+                exc_contracts.setdefault(qualname, []).append(
+                    {"exc_type": type(e).__name__, "msg": str(e)[:160], "args": a_info}
+                )
             raise
-        recs = observed.setdefault(qualname, [])
-        if len(recs) < 4:
-            a_meta = [_inspect_value(x) for x in args[:3]]
-            r_meta = _inspect_value(res)
-            recs.append({"args": a_meta, "return": r_meta})
+        recs = observed.get(qualname)
+        if recs is None or len(recs) < 4:
+            _in_inspect[0] = True
+            try:
+                a_meta = [_inspect_value(x) for x in args[:3]]
+                r_meta = _inspect_value(res)
+            except Exception:
+                a_meta, r_meta = None, None
+            finally:
+                _in_inspect[0] = False
+            if a_meta is not None:
+                observed.setdefault(qualname, []).append({"args": a_meta, "return": r_meta})
         return res
     return _wrapped
 
@@ -329,7 +403,7 @@ def probe_candidate_algebraic(
     """Run candidate tests ONCE inside target package venv -> per-function status + algebraic summaries + contracts."""
     if not test_code.strip():
         return {"passed": [], "failed": [], "fingerprints": {}, "exception_contracts": {}}
-    with tempfile.TemporaryDirectory(prefix="qalg_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="qalg_", ignore_cleanup_errors=True) as tmp:
         tmp_dir = Path(tmp)
         tf = tmp_dir / "test_probe_cand.py"
         wf = tmp_dir / "_probe_worker.py"
@@ -373,6 +447,8 @@ def format_algebraic_context(
     if fp_cache:
         lines.append("Observed live algebraic input/output summaries (Module A):")
         for fn, recs in list(fp_cache.items())[:14]:
+            if not recs:
+                continue
             r0 = recs[0]
             args_s = ", ".join(a.get("summary", "?") for a in r0.get("args", [])[:2])
             ret_s = r0.get("return", {}).get("summary", "?")
@@ -380,6 +456,8 @@ def format_algebraic_context(
     if exc_cache:
         lines.append("Observed runtime precondition failure contracts (Module A):")
         for fn, recs in list(exc_cache.items())[:6]:
+            if not recs:
+                continue
             e0 = recs[0]
             args_s = ", ".join(e0.get("args", [])[:2])
             lines.append(f"- `{fn}({args_s})` RAISED {e0['exc_type']}: {e0['msg']}")
@@ -543,7 +621,7 @@ def run_qtestweaver(
     mod_struct = get_target_module_structure(target_file)
     all_exec = set(mod_struct["executable_lines"])
     all_branch_lines = set(mod_struct.get("branch_header_lines", []))
-    compact_full_src = compact_source_with_line_numbers(src, max_lines=700)
+    compact_full_src = compact_source_with_line_numbers(src, max_lines=1200)
     api_skeleton = extract_module_api_skeleton(src, max_chars=3200)
 
     accepted_snippets: list[str] = []

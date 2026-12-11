@@ -120,6 +120,34 @@ python quantum_testgen_bench/run_exp1_v3_faithful_patch.py \
 
 ---
 
+## Sealed Experiment 2 Archive (Unseen-20 Scheme A — 6-Arm Causal Ladder)
+
+The sealed Experiment 2 (`Unseen-20` Scheme A) dataset, frozen mutants, 6-arm paired runs (`120/120 VALID_PASS`, `0` LLM errors, `0` Q-SemCov observer errors across 20 100%-unseen pure-quantum modules spanning **Qiskit, QuTiP, PennyLane, and Cirq**, `400` frozen AST mutants including `114` `QTM_*`), post-hoc 6-arm Q-SemCov audit, provenance manifests, and SHA-256 receipts are archived under:
+
+- `quantum_testgen_bench/exp2_unseen20_v2/` — Frozen benchmark manifest (`exp2_manifest.json`), 400 frozen mutants (`exp2_frozen_mutants.json`), final report ([EXP2_EVAL_REPORT.md](quantum_testgen_bench/exp2_unseen20_v2/EXP2_EVAL_REPORT.md)), statistical summary (`exp2_statistical_summary.json`), provenance manifests (`RUN_PROVENANCE_MANIFEST.json`/`.csv`), environment lock (`ENV_LOCK_SUMMARY.json`), SHA-256 receipts (`FREEZE_SHA256.json`, `PRE_RUN_FREEZE_SHA256.json`, `POST_RUN_FINAL_SHA256.json`), post-hoc 6-arm audit (`posthoc_qsemcov_audit/posthoc_6arm_qsemcov_audit.json`), and all 120 sealed runs (`runs_deepseek/`).
+
+**Audited Main Finding (`Unseen-20`, DeepSeek, 6-Arm Causal Ladder)**:
+- **`QSemCov_Full`** achieves **91.9% PO-LCov / 84.4% PO-BCov**, **73.5% PO-Mut (294/400)**, **79.8% PO-QMut (91/114; 91.9% of the 99 provably-killable union `QTM_*`)**, **0.4% P3-EqFP (1/223)**, **30.9% All-EqFP (147/475)**, and **1.9% unseen transpile-rewrite FP (3/158)**.
+- Against the identical-gate/identical-budget control **`FixedContract_EqGate`**, adding the white-box `Q-SemCov` semantic non-degeneracy loop raises mean Q-SemCov from `52.6%` (`BASE`) to **`74.2%`**, delivering **+10.2pp PO-QMut** (Wilcoxon `p = 0.0469`, McNemar `14:3, p = 0.0127`) and **+4.2pp PO-Mut** (McNemar `25:8, p = 0.0046`), reversing the within-quantum `CLS − QTM` gap from `+9.4pp` (`BASE`) to **`−8.8pp`**.
+- Against the gate-off ablation **`QSemCov_no_EqGate`**, enabling `EqGate` cuts new-test equivalence false positives by **28×** (`31/273 = 11.4%` → **`1/223 = 0.4%`**) with zero loss in quantum mutation killing (`90/114` → `91/114`).
+
+### Offline Table Rebuild & SHA-256 Verification (0-API)
+
+```bash
+# 1. Verify all sealed Experiment 2 repo files against POST_RUN_FINAL_SHA256.json
+python -c "import hashlib, json; from pathlib import Path; r=Path('quantum_testgen_bench'); e=r/'exp2_unseen20_v2'; d=json.loads((e/'POST_RUN_FINAL_SHA256.json').read_text(encoding='utf-8'))['files']; check={k:v for k,v in d.items() if not k.startswith('target/') and not k.startswith('TestWeaver/') and not k.startswith('utils.codetransform') and k!='get_conditional_line.py'}; res={k:(hashlib.sha256((e/k if (e/k).exists() else r/k).read_bytes()).hexdigest()==v) for k,v in check.items()}; print(f'{sum(res.values())}/{len(res)} Exp2 SHA-256 matched'); assert all(res.values())"
+
+# 2. Rebuild Experiment 2 report & statistical summary offline into a clean temporary directory
+python quantum_testgen_bench/run_exp2_eval.py \
+  --mode qsemcov_ladder \
+  --report-only \
+  --exp2-dir quantum_testgen_bench/exp2_unseen20_v2 \
+  --runs-dir quantum_testgen_bench/exp2_unseen20_v2/runs_deepseek \
+  --out-dir ./tmp_exp2_verify
+```
+
+---
+
 ## License
 
 This project is released under the [MIT License](./LICENSE).

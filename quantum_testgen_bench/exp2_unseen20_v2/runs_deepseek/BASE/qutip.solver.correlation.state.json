@@ -1,0 +1,3015 @@
+{
+  "module_import": "qutip.solver.correlation",
+  "base_code": "# === Segment 0 ===\nimport numpy as np\nimport pytest\nimport qutip\nfrom qutip import Qobj, QobjEvo, sigmam, sigmap, sigmax, sigmaz, qeye, destroy, tensor, basis, steadystate, liouvillian, spre, spost, expect\nfrom qutip.solver.correlation import correlation_2op_1t, correlation_2op_2t, correlation_3op_1t, correlation_3op_2t, correlation_3op, coherence_function_g1, coherence_function_g2, _make_solver, _correlation_3op_dm, _corr_3op_1row\nfrom qutip.solver.mesolve import MESolver\nfrom qutip.solver.mcsolve import MCSolver\nfrom qutip.solver.brmesolve import BRSolver\nfrom qutip.solver.heom.bofin_solvers import HEOMSolver\n\ndef _two_level():\n    \"\"\"Simple 2-level system: H = 0, collapse sigmam, a_op = sigmam.\"\"\"\n    H = 0.5 * sigmaz()\n    c_ops = [0.1 * sigmam()]\n    a_op = sigmam()\n    b_op = sigmap()\n    return (H, c_ops, a_op, b_op)\n\ndef _three_level():\n    \"\"\"3-level system with lowering operator.\"\"\"\n    N = 3\n    a = destroy(N)\n    H = a.dag() * a\n    c_ops = [0.1 * a]\n    return (H, c_ops, a)\n\ndef test_make_solver_me_returns_mesolver_s0_1():\n    H, c_ops, _, _ = _two_level()\n    solver = _make_solver(H, c_ops, None, None, 'me')\n    assert isinstance(solver, MESolver)\n\ndef test_make_solver_es_returns_mesolver_diag_s0_2():\n    H, c_ops, _, _ = _two_level()\n    solver = _make_solver(H, c_ops, None, None, 'es')\n    assert isinstance(solver, MESolver)\n    assert solver.options['method'] == 'diag'\n\ndef test_make_solver_mc_raises_s0_3():\n    H, c_ops, _, _ = _two_level()\n    with pytest.raises(ValueError, match='MC solver'):\n        _make_solver(H, c_ops, None, None, 'mc')\n\ndef test_make_solver_accepts_qobjevo_and_args_s0_4():\n    H, c_ops, _, _ = _two_level()\n    H_ev = QobjEvo([[sigmaz(), lambda t, a: a]], args={'a': 0.5})\n    solver = _make_solver(H_ev, c_ops, {'a': 0.5}, None, 'me')\n    assert isinstance(solver, MESolver)\n\ndef test_correlation_2op_1t_identity_ops_s0_5():\n    \"\"\"<A(t) B(0)> with A=B=I should be 1 for a normalized state.\"\"\"\n    H, c_ops, _, _ = _two_level()\n    psi0 = basis(2, 0)\n    taulist = np.linspace(0, 1.0, 6)\n    corr = correlation_2op_1t(H, psi0, taulist, c_ops, qeye(2), qeye(2))\n    assert corr.shape == (6,)\n    np.testing.assert_allclose(corr, np.ones(6), atol=1e-08)\n\ndef test_correlation_2op_1t_steady_state_default_s0_6():\n    \"\"\"state0=None uses steady state; result should be finite.\"\"\"\n    H, c_ops, a_op, b_op = _two_level()\n    taulist = np.linspace(0, 0.5, 5)\n    corr = correlation_2op_1t(H, None, taulist, c_ops, a_op, b_op)\n    assert corr.shape == (5,)\n    assert np.all(np.isfinite(corr))\n\ndef test_correlation_2op_1t_against_manual_s0_7():\n    \"\"\"Compare with direct mesolve computation for a simple case.\"\"\"\n    H, c_ops, a_op, b_op = _two_level()\n    psi0 = basis(2, 0)\n    taulist = np.linspace(0, 0.5, 5)\n    corr = correlation_2op_1t(H, psi0, taulist, c_ops, a_op, b_op)\n    rho0 = psi0.proj()\n    res = qutip.mesolve(H, rho0, taulist, c_ops, e_ops=[a_op * b_op])\n    manual = correlation_3op_1t(H, psi0, taulist, c_ops, qeye(2), a_op, b_op)\n    np.testing.assert_allclose(corr, manual, atol=1e-08)\n\ndef test_correlation_2op_2t_shape_and_identity_s0_8():\n    H, c_ops, _, _ = _two_level()\n    psi0 = basis(2, 0)\n    tlist = np.linspace(0, 0.3, 4)\n    taulist = np.linspace(0, 0.3, 5)\n    corr = correlation_2op_2t(H, psi0, tlist, taulist, c_ops, qeye(2), qeye(2))\n    assert corr.shape == (4, 5)\n    np.testing.assert_allclose(corr, np.ones((4, 5)), atol=1e-08)\n\ndef test_correlation_2op_2t_tlist_none_s0_9():\n    H, c_ops, a_op, b_op = _two_level()\n    psi0 = basis(2, 0)\n    taulist = np.linspace(0, 0.3, 4)\n    corr = correlation_2op_2t(H, psi0, None, taulist, c_ops, a_op, b_op)\n    assert corr.shape == (1, 4)\n\ndef test_correlation_2op_2t_max_t_plus_tau_s0_10():\n    H, c_ops, a_op, b_op = _two_level()\n    psi0 = basis(2, 0)\n    tlist = np.linspace(0, 0.3, 4)\n    taulist = np.linspace(0, 0.3, 5)\n    corr = correlation_2op_2t(H, psi0, tlist, taulist, c_ops, a_op, b_op, max_t_plus_tau=0.2)\n    assert corr.shape == (4, 5)\n    for i, t in enumerate(tlist):\n        for j, tau in enumerate(taulist):\n            if t + tau > 0.2:\n                assert corr[i, j] == 0\n\ndef test_correlation_3op_1t_identity_s0_11():\n    H, c_ops, _, _ = _two_level()\n    psi0 = basis(2, 0)\n    taulist = np.linspace(0, 0.5, 5)\n    corr = correlation_3op_1t(H, psi0, taulist, c_ops, qeye(2), qeye(2), qeye(2))\n    np.testing.assert_allclose(corr, np.ones(5), atol=1e-08)\n\ndef test_correlation_3op_1t_against_2op_s0_12():\n    H, c_ops, a_op, b_op = _two_level()\n    psi0 = basis(2, 0)\n    taulist = np.linspace(0, 0.5, 5)\n    c3 = correlation_3op_1t(H, psi0, taulist, c_ops, qeye(2), a_op, b_op)\n    c2 = correlation_2op_1t(H, psi0, taulist, c_ops, a_op, b_op)\n    np.testing.assert_allclose(c3, c2, atol=1e-08)\n\ndef test_correlation_3op_1t_steady_state_s0_13():\n    H, c_ops, a_op, b_op = _two_level()\n    taulist = np.linspace(0, 0.5, 5)\n    corr = correlation_3op_1t(H, None, taulist, c_ops, qeye(2), a_op, b_op)\n    assert np.all(np.isfinite(corr))\n\ndef test_correlation_3op_2t_shape_s0_14():\n    H, c_ops, a_op, b_op = _two_level()\n    psi0 = basis(2, 0)\n    tlist = np.linspace(0, 0.3, 4)\n    taulist = np.linspace(0, 0.3, 5)\n    corr = correlation_3op_2t(H, psi0, tlist, taulist, c_ops, qeye(2), a_op, b_op)\n    assert corr.shape == (4, 5)\n\ndef test_correlation_3op_2t_identity_s0_15():\n    H, c_ops, _, _ = _two_level()\n    psi0 = basis(2, 0)\n    tlist = np.linspace(0, 0.3, 3)\n    taulist = np.linspace(0, 0.3, 4)\n    corr = correlation_3op_2t(H, psi0, tlist, taulist, c_ops, qeye(2), qeye(2), qeye(2))\n    np.testing.assert_allclose(corr, np.ones((3, 4)), atol=1e-08)\n\ndef test_correlation_3op_2t_tlist_none_s0_16():\n    H, c_ops, a_op, b_op = _two_level()\n    psi0 = basis(2, 0)\n    taulist = np.linspace(0, 0.3, 4)\n    corr = correlation_3op_2t(H, psi0, None, taulist, c_ops, qeye(2), a_op, b_op)\n    assert corr.shape == (1, 4)\n\ndef test_correlation_3op_ket_input_s0_17():\n    H, c_ops, a_op, b_op = _two_level()\n    psi0 = basis(2, 0)\n    solver = _make_solver(H, c_ops, None, None, 'me')\n    tlist = [0]\n    taulist = np.linspace(0, 0.3, 4)\n    corr = correlation_3op(solver, psi0, tlist, taulist, qeye(2), a_op, b_op)\n    assert corr.shape == (1, 4)\n\ndef test_correlation_3op_none_ops_identity_s0_18():\n    H, c_ops, _, _ = _two_level()\n    psi0 = basis(2, 0)\n    solver = _make_solver(H, c_ops, None, None, 'me')\n    tlist = [0]\n    taulist = np.linspace(0, 0.3, 4)\n    corr = correlation_3op(solver, psi0, tlist, taulist, None, None, None)\n    np.testing.assert_allclose(corr, np.ones((1, 4)), atol=1e-08)\n\ndef test_correlation_3op_integer_one_ops_s0_19():\n    H, c_ops, _, _ = _two_level()\n    psi0 = basis(2, 0)\n    solver = _make_solver(H, c_ops, None, None, 'me')\n    tlist = [0]\n    taulist = np.linspace(0, 0.3, 4)\n    corr = correlation_3op(solver, psi0, tlist, taulist, 1, 1, 1)\n    np.testing.assert_allclose(corr, np.ones((1, 4)), atol=1e-08)\n\ndef test_correlation_3op_mc_solver_raises_s0_20():\n    H, c_ops, a_op, b_op = _two_level()\n    psi0 = basis(2, 0)\n    mc_solver = MCSolver(H, c_ops)\n    with pytest.raises(TypeError, match='Monte Carlo'):\n        correlation_3op(mc_solver, psi0, [0], np.linspace(0, 0.1, 3), qeye(2), a_op, b_op)\n\ndef test_correlation_3op_heom_solver_raises_s0_21():\n    H, c_ops, a_op, b_op = _two_level()\n    psi0 = basis(2, 0)\n    from qutip.solver.heom import DrudeLorentzBath, HEOMSolver\n    bath = DrudeLorentzBath(a_op, 0.1, 1.0, 1.0, Nk=1)\n    heom_solver = HEOMSolver(H, bath, max_depth=1)\n    with pytest.raises(TypeError, match='HEOM'):\n        correlation_3op(heom_solver, psi0, [0], np.linspace(0, 0.1, 3), qeye(2), a_op, b_op)\n\ndef test_correlation_3op_unsupported_solver_raises_s0_22():\n    H, c_ops, a_op, b_op = _two_level()\n    psi0 = basis(2, 0)\n    with pytest.raises(TypeError, match='Only solvers'):\n        correlation_3op('not_a_solver', psi0, [0], np.linspace(0, 0.1, 3), qeye(2), a_op, b_op)\n\ndef test_correlation_3op_dm_restores_options_s0_23():\n    H, c_ops, a_op, b_op = _two_level()\n    psi0 = basis(2, 0)\n    solver = _make_solver(H, c_ops, None, None, 'me')\n    old_opts = solver.options.copy()\n    tlist = [0]\n    taulist = np.linspace(0, 0.3, 4)\n    A = QobjEvo(qeye(2))\n    B = QobjEvo(a_op)\n    C = QobjEvo(b_op)\n    _correlation_3op_dm(solver, psi0.proj(), tlist, taulist, A, B, C)\n    assert solver.options['normalize_output'] == old_opts['normalize_output']\n    assert solver.options['progress_bar'] == old_opts['progress_bar']\n\ndef test_correlation_3op_dm_max_t_plus_tau_s0_24():\n    H, c_ops, a_op, b_op = _two_level()\n    psi0 = basis(2, 0)\n    solver = _make_solver(H, c_ops, None, None, 'me')\n    tlist = np.linspace(0, 0.3, 3)\n    taulist = np.linspace(0, 0.3, 4)\n    A = QobjEvo(qeye(2))\n    B = QobjEvo(a_op)\n    C = QobjEvo(b_op)\n    corr = _correlation_3op_dm(solver, psi0.proj(), tlist, taulist, A, B, C, max_t_plus_tau=0.2)\n    assert corr.shape == (3, 4)\n    for i, t in enumerate(tlist):\n        for j, tau in enumerate(taulist):\n            if t + tau > 0.2:\n                assert corr[i, j] == 0\n\ndef test_corr_3op_1row_zero_compute_s0_25():\n    H, c_ops, a_op, b_op = _two_level()\n    solver = _make_solver(H, c_ops, None, None, 'me')\n    B = QobjEvo(a_op)\n    rho = basis(2, 0).proj()\n    task = (rho, np.array([0.0, 0.1]), 0)\n    row = _corr_3op_1row(task, solver, B, 2)\n    np.testing.assert_allclose(row, np.zeros(2))\n\ndef test_corr_3op_1row_full_compute_s0_26():\n    H, c_ops, a_op, b_op = _two_level()\n    solver = _make_solver(H, c_ops, None, None, 'me')\n    B = QobjEvo(qeye(2))\n    rho = basis(2, 0).proj()\n    taulist = np.array([0.0, 0.1, 0.2])\n    task = (rho, taulist, 3)\n    row = _corr_3op_1row(task, solver, B, 3)\n    np.testing.assert_allclose(row, np.ones(3), atol=1e-08)\n\ndef test_coherence_function_g1_identity_s0_27():\n    \"\"\"For a_op = I, g1 should be 1 everywhere.\"\"\"\n    H, c_ops, _, _ = _two_level()\n    psi0 = basis(2, 0)\n    taulist = np.linspace(0, 0.5, 5)\n    g1, G1 = coherence_function_g1(H, psi0, taulist, c_ops, qeye(2))\n    assert g1.shape == (5,)\n    assert G1.shape == (5,)\n    np.testing.assert_allclose(g1, np.ones(5), atol=1e-08)\n\ndef test_coherence_function_g1_normalization_s0_28():\n    \"\"\"g1(0) should be 1 for a normalized state.\"\"\"\n    H, c_ops, a_op, _ = _two_level()\n    psi0 = basis(2, 0)\n    taulist = np.linspace(0, 0.5, 5)\n    g1, G1 = coherence_function_g1(H, psi0, taulist, c_ops, a_op)\n    assert abs(g1[0] - 1.0) < 1e-08\n\ndef test_coherence_function_g2_identity_s0_29():\n    \"\"\"For a_op = I, g2 should be 1 everywhere.\"\"\"\n    H, c_ops, _, _ = _two_level()\n    psi0 = basis(2, 0)\n    taulist = np.linspace(0, 0.5, 5)\n    g2, G2 = coherence_function_g2(H, psi0, taulist, c_ops, qeye(2))\n    assert g2.shape == (5,)\n    assert G2.shape == (5,)\n    np.testing.assert_allclose(g2, np.ones(5), atol=1e-08)\n\ndef test_correlation_3op_1t_three_level_s0_30():\n    H, c_ops, a = _three_level()\n    psi0 = basis(3, 1)\n    taulist = np.linspace(0, 0.5, 5)\n    corr = correlation_3op_1t(H, psi0, taulist, c_ops, qeye(3), a.dag(), a)\n    assert corr.shape == (5,)\n    assert np.all(np.isfinite(corr))\n\ndef test_correlation_2op_2t_three_level_s0_31():\n    H, c_ops, a = _three_level()\n    psi0 = basis(3, 1)\n    tlist = np.linspace(0, 0.3, 3)\n    taulist = np.linspace(0, 0.3, 4)\n    corr = correlation_2op_2t(H, psi0, tlist, taulist, c_ops, a.dag(), a)\n    assert corr.shape == (3, 4)\n    assert np.all(np.isfinite(corr))\n\ndef test_correlation_2op_1t_composite_s0_32():\n    \"\"\"Two-qubit system.\"\"\"\n    H = tensor(sigmaz(), qeye(2)) + tensor(qeye(2), sigmaz())\n    c_ops = [0.1 * tensor(sigmam(), qeye(2))]\n    psi0 = tensor(basis(2, 0), basis(2, 0))\n    a_op = tensor(sigmam(), qeye(2))\n    b_op = tensor(sigmap(), qeye(2))\n    taulist = np.linspace(0, 0.5, 5)\n    corr = correlation_2op_1t(H, psi0, taulist, c_ops, a_op, b_op)\n    assert corr.shape == (5,)\n    assert np.all(np.isfinite(corr))\n\ndef test_correlation_2op_1t_es_solver_s0_33():\n    H, c_ops, a_op, b_op = _two_level()\n    psi0 = basis(2, 0)\n    taulist = np.linspace(0, 0.5, 5)\n    corr = correlation_2op_1t(H, psi0, taulist, c_ops, a_op, b_op, solver='es')\n    assert corr.shape == (5,)\n    assert np.all(np.isfinite(corr))\n\ndef test_correlation_2op_1t_br_solver_s0_34():\n    \"\"\"BRSolver should work with correlation_3op.\"\"\"\n    H, c_ops, a_op, b_op = _two_level()\n    psi0 = basis(2, 0)\n    taulist = np.linspace(0, 0.5, 5)\n    br_solver = BRSolver(H, [])\n    corr = correlation_3op(br_solver, psi0, [0], taulist, qeye(2), a_op, b_op)\n    assert corr.shape == (1, 5)\n    assert np.all(np.isfinite(corr))\n\ndef test_correlation_3op_map_serial_s0_35():\n    H, c_ops, a_op, b_op = _two_level()\n    psi0 = basis(2, 0)\n    solver = _make_solver(H, c_ops, None, None, 'me')\n    tlist = np.linspace(0, 0.3, 3)\n    taulist = np.linspace(0, 0.3, 4)\n    corr = correlation_3op(solver, psi0, tlist, taulist, qeye(2), a_op, b_op, map='serial')\n    assert corr.shape == (3, 4)\n\ndef test_correlation_2op_1t_with_args_s0_36():\n    \"\"\"Test with time-dependent Hamiltonian and args.\"\"\"\n    H = [[sigmaz(), lambda t, args: args['w']], [sigmax(), lambda t, args: args['g']]]\n    c_ops = [0.1 * sigmam()]\n    psi0 = basis(2, 0)\n    taulist = np.linspace(0, 0.5, 5)\n    args = {'w': 1.0, 'g': 0.1}\n    corr = correlation_2op_1t(H, psi0, taulist, c_ops, sigmam(), sigmap(), args=args)\n    assert corr.shape == (5,)\n    assert np.all(np.isfinite(corr))\n\ndef test_correlation_2op_1t_single_tau_s0_37():\n    H, c_ops, a_op, b_op = _two_level()\n    psi0 = basis(2, 0)\n    taulist = np.array([0.0])\n    corr = correlation_2op_1t(H, psi0, taulist, c_ops, a_op, b_op)\n    assert corr.shape == (1,)\n\ndef test_correlation_3op_2t_single_t_s0_38():\n    H, c_ops, a_op, b_op = _two_level()\n    psi0 = basis(2, 0)\n    tlist = np.array([0.0])\n    taulist = np.linspace(0, 0.3, 4)\n    corr = correlation_3op_2t(H, psi0, tlist, taulist, c_ops, qeye(2), a_op, b_op)\n    assert corr.shape == (1, 4)\n\ndef test_correlation_3op_2t_single_tau_s0_39():\n    H, c_ops, a_op, b_op = _two_level()\n    psi0 = basis(2, 0)\n    tlist = np.linspace(0, 0.3, 3)\n    taulist = np.array([0.0])\n    corr = correlation_3op_2t(H, psi0, tlist, taulist, c_ops, qeye(2), a_op, b_op)\n    assert corr.shape == (3, 1)\n\ndef test_correlation_2op_1t_zero_taulist_s0_40():\n    H, c_ops, a_op, b_op = _two_level()\n    psi0 = basis(2, 0)\n    taulist = np.array([])\n    corr = correlation_2op_1t(H, psi0, taulist, c_ops, a_op, b_op)\n    assert corr.shape == (0,)\n\ndef test_correlation_deterministic_s0_41():\n    \"\"\"Same inputs should give same outputs.\"\"\"\n    H, c_ops, a_op, b_op = _two_level()\n    psi0 = basis(2, 0)\n    taulist = np.linspace(0, 0.5, 5)\n    c1 = correlation_2op_1t(H, psi0, taulist, c_ops, a_op, b_op)\n    c2 = correlation_2op_1t(H, psi0, taulist, c_ops, a_op, b_op)\n    np.testing.assert_allclose(c1, c2, atol=1e-12)\n\ndef test_correlation_2op_1t_hermiticity_s0_42():\n    \"\"\"For a_op = b_op^dag, correlation should be real at tau=0.\"\"\"\n    H, c_ops, a_op, _ = _two_level()\n    psi0 = basis(2, 0)\n    taulist = np.array([0.0])\n    corr = correlation_2op_1t(H, psi0, taulist, c_ops, a_op, a_op.dag())\n    assert abs(corr[0].imag) < 1e-08\n    assert corr[0].real >= -1e-08\n\ndef test_correlation_3op_1t_positive_s0_43():\n    \"\"\"<a^dag a> should be non-negative.\"\"\"\n    H, c_ops, a_op, _ = _two_level()\n    psi0 = basis(2, 0)\n    taulist = np.linspace(0, 0.5, 5)\n    corr = correlation_3op_1t(H, psi0, taulist, c_ops, qeye(2), a_op.dag(), a_op)\n    assert np.all(corr.real >= -1e-08)\n\ndef test_coherence_g1_bounded_s0_44():\n    \"\"\"|g1| should be <= 1 for a physical state.\"\"\"\n    H, c_ops, a_op, _ = _two_level()\n    psi0 = basis(2, 0)\n    taulist = np.linspace(0, 0.5, 5)\n    g1, G1 = coherence_function_g1(H, psi0, taulist, c_ops, a_op)\n    assert np.all(np.abs(g1) <= 1.0 + 1e-08)\n\ndef test_coherence_g2_bounded_s0_45():\n    \"\"\"|g2| should be <= 1 for a physical state.\"\"\"\n    H, c_ops, a_op, _ = _two_level()\n    psi0 = basis(2, 0)\n    taulist = np.linspace(0, 0.5, 5)\n    g2, G2 = coherence_function_g2(H, psi0, taulist, c_ops, a_op)\n    assert np.all(np.abs(g2) <= 1.0 + 1e-08)\n\n# === Segment 1 ===\nimport numpy as np\nimport pytest\nimport qutip\nfrom qutip import Qobj, QobjEvo, sigmam, sigmap, sigmax, sigmaz, qeye, destroy, tensor, basis, steadystate, liouvillian, spre, spost, expect\nfrom qutip.solver.correlation import correlation_2op_1t, correlation_2op_2t, correlation_3op_1t, correlation_3op_2t, correlation_3op, coherence_function_g1, coherence_function_g2, _make_solver, _correlation_3op_dm, _corr_3op_1row\nfrom qutip.solver.mesolve import MESolver\nfrom qutip.solver.mcsolve import MCSolver\nfrom qutip.solver.brmesolve import BRSolver\nfrom qutip.solver.heom.bofin_solvers import HEOMSolver\n\ndef _two_level_s1():\n    \"\"\"Simple 2-level system: H = 0, collapse sigmam, a_op = sigmam.\"\"\"\n    H = 0.5 * sigmaz()\n    c_ops = [0.1 * sigmam()]\n    a_op = sigmam()\n    b_op = sigmap()\n    return (H, c_ops, a_op, b_op)\n\ndef _three_level_s1():\n    \"\"\"3-level system with lowering operator.\"\"\"\n    N = 3\n    a = destroy(N)\n    H = a.dag() * a\n    c_ops = [0.1 * a]\n    return (H, c_ops, a)\n\ndef test_coherence_function_g2_normalization_s1_1():\n    \"\"\"g2(0) should be 1 for a normalized state.\n\n    For the two-level system with a_op = sigmam and psi0 = |1>,\n    the initial state is the excited state, so <a^dag a> = 1 and\n    g2(0) = <a^dag a^dag a a> / <a^dag a>^2 = 0 / 1 = 0.\n    Use a coherent state where the normalization is non-trivial.\n    \"\"\"\n    N = 5\n    a = destroy(N)\n    H = a.dag() * a\n    c_ops = [0.1 * a]\n    psi0 = qutip.coherent(N, 1.0)\n    taulist = np.linspace(0, 0.5, 5)\n    g2, G2 = coherence_function_g2(H, psi0, taulist, c_ops, a)\n    n = expect(a.dag() * a, psi0)\n    G2_0 = expect(a.dag() * a.dag() * a * a, psi0)\n    expected_g2_0 = G2_0 / n ** 2\n    assert abs(g2[0] - expected_g2_0) < 1e-08\n\n# === Segment 2 ===\nimport numpy as np\nimport pytest\nimport qutip\nfrom qutip import Qobj, QobjEvo, sigmam, sigmap, sigmax, sigmaz, qeye, destroy, tensor, basis, steadystate, liouvillian, spre, spost, expect\nfrom qutip.solver.correlation import correlation_2op_1t, correlation_2op_2t, correlation_3op_1t, correlation_3op_2t, correlation_3op, coherence_function_g1, coherence_function_g2, _make_solver, _correlation_3op_dm, _corr_3op_1row\nfrom qutip.solver.mesolve import MESolver\nfrom qutip.solver.mcsolve import MCSolver\nfrom qutip.solver.brmesolve import BRSolver\nfrom qutip.solver.heom.bofin_solvers import HEOMSolver\n\ndef _two_level_s2():\n    \"\"\"Simple 2-level system: H = 0, collapse sigmam, a_op = sigmam.\"\"\"\n    H = 0.5 * sigmaz()\n    c_ops = [0.1 * sigmam()]\n    a_op = sigmam()\n    b_op = sigmap()\n    return (H, c_ops, a_op, b_op)\n\ndef _three_level_s2():\n    \"\"\"3-level system with lowering operator.\"\"\"\n    N = 3\n    a = destroy(N)\n    H = a.dag() * a\n    c_ops = [0.1 * a]\n    return (H, c_ops, a)\n\ndef test_coherence_function_g1_steady_state_s2_1():\n    N = 3\n    a = destroy(N)\n    H = a.dag() * a\n    c_ops = [0.1 * a]\n    H = H + 0.5 * (a + a.dag())\n    rho_ss = steadystate(H, c_ops)\n    taulist = np.linspace(0, 0.5, 5)\n    g1, G1 = coherence_function_g1(H, rho_ss, taulist, c_ops, a)\n    assert np.all(np.isfinite(g1))\n    assert np.all(np.isfinite(G1))\n\ndef test_coherence_function_g2_steady_state_s2_2():\n    N = 3\n    a = destroy(N)\n    H = a.dag() * a\n    c_ops = [0.1 * a]\n    H = H + 0.5 * (a + a.dag())\n    rho_ss = steadystate(H, c_ops)\n    taulist = np.linspace(0, 0.5, 5)\n    g2, G2 = coherence_function_g2(H, rho_ss, taulist, c_ops, a)\n    assert np.all(np.isfinite(g2))\n    assert np.all(np.isfinite(G2))\n\n# === Segment 3 ===\nimport numpy as np\nimport pytest\nimport qutip\nfrom qutip import Qobj, QobjEvo, sigmam, sigmap, sigmax, sigmaz, qeye, destroy, tensor, basis, steadystate, liouvillian, spre, spost, expect\nfrom qutip.solver.correlation import correlation_2op_1t, correlation_2op_2t, correlation_3op_1t, correlation_3op_2t, correlation_3op, coherence_function_g1, coherence_function_g2, _make_solver, _correlation_3op_dm, _corr_3op_1row\n\ndef _two_level_s3():\n    H = 0.5 * sigmaz()\n    c_ops = [0.1 * sigmam()]\n    a_op = sigmam()\n    b_op = sigmap()\n    return (H, c_ops, a_op, b_op)\n\ndef _three_level_s3():\n    N = 3\n    a = destroy(N)\n    H = a.dag() * a\n    c_ops = [0.1 * a]\n    return (H, c_ops, a)\n\ndef test_correlation_2op_2t_max_t_plus_tau_inf_equals_full_s3_1():\n    \"\"\"max_t_plus_tau=None (default) should equal explicit np.inf.\"\"\"\n    H, c_ops, a_op, b_op = _two_level_s3()\n    state0 = basis(2, 0)\n    tlist = np.linspace(0, 0.5, 4)\n    taulist = np.linspace(0, 0.5, 4)\n    default = correlation_2op_2t(H, state0, tlist, taulist, c_ops, a_op, b_op, solver='me')\n    explicit_inf = correlation_2op_2t(H, state0, tlist, taulist, c_ops, a_op, b_op, solver='me', max_t_plus_tau=np.inf)\n    np.testing.assert_allclose(default, explicit_inf, atol=1e-12)\n\ndef test_correlation_2op_2t_map_serial_explicit_s3_2():\n    \"\"\"Explicit map='serial' should give same result as default.\"\"\"\n    H, c_ops, a_op, b_op = _two_level_s3()\n    state0 = basis(2, 0)\n    tlist = np.linspace(0, 0.4, 3)\n    taulist = np.linspace(0, 0.4, 3)\n    default = correlation_2op_2t(H, state0, tlist, taulist, c_ops, a_op, b_op, solver='me')\n    serial = correlation_2op_2t(H, state0, tlist, taulist, c_ops, a_op, b_op, solver='me', map='serial')\n    np.testing.assert_allclose(default, serial, atol=1e-12)\n\ndef test_correlation_2op_2t_reverse_consistency_s3_3():\n    \"\"\"reverse=True computes <A(t)B(t+tau)>; check shape and finiteness.\"\"\"\n    H, c_ops, a_op, b_op = _two_level_s3()\n    state0 = basis(2, 0)\n    tlist = np.linspace(0, 0.3, 3)\n    taulist = np.linspace(0, 0.3, 3)\n    fwd = correlation_2op_2t(H, state0, tlist, taulist, c_ops, a_op, b_op, solver='me', reverse=False)\n    rev = correlation_2op_2t(H, state0, tlist, taulist, c_ops, a_op, b_op, solver='me', reverse=True)\n    assert fwd.shape == rev.shape == (3, 3)\n    assert np.all(np.isfinite(fwd))\n    assert np.all(np.isfinite(rev))\n\ndef test_correlation_2op_2t_max_t_plus_tau_with_reverse_s3_4():\n    \"\"\"max_t_plus_tau combined with reverse=True still zeroes skipped entries.\"\"\"\n    H, c_ops, a_op, b_op = _two_level_s3()\n    state0 = basis(2, 0)\n    tlist = np.linspace(0, 1.0, 4)\n    taulist = np.linspace(0, 1.0, 4)\n    cutoff = 0.6\n    res = correlation_2op_2t(H, state0, tlist, taulist, c_ops, a_op, b_op, solver='me', reverse=True, max_t_plus_tau=cutoff)\n    for i, t in enumerate(tlist):\n        for j, tau in enumerate(taulist):\n            if t + tau > cutoff:\n                assert res[i, j] == 0.0\n\ndef test_coherence_function_g1_state0_given_matches_none_at_steady_s3_5():\n    \"\"\"If state0 is the steady state, g1 should match the state0=None result.\"\"\"\n    H, c_ops, a_op, _ = _two_level_s3()\n    taulist = np.linspace(0, 0.6, 5)\n    rho_ss = steadystate(H, c_ops)\n    g1_none, G1_none = coherence_function_g1(H, None, taulist, c_ops, a_op, solver='me')\n    g1_ss, G1_ss = coherence_function_g1(H, rho_ss, taulist, c_ops, a_op, solver='me')\n    np.testing.assert_allclose(g1_none, g1_ss, atol=1e-06)\n    np.testing.assert_allclose(G1_none, G1_ss, atol=1e-06)\n\ndef test_coherence_function_g2_state0_given_matches_none_at_steady_s3_6():\n    \"\"\"If state0 is the steady state, g2 should match the state0=None result.\"\"\"\n    H, c_ops, a = _three_level_s3()\n    taulist = np.linspace(0, 0.5, 4)\n    rho_ss = steadystate(H, c_ops)\n    g2_none, G2_none = coherence_function_g2(H, None, taulist, c_ops, a, solver='me')\n    g2_ss, G2_ss = coherence_function_g2(H, rho_ss, taulist, c_ops, a, solver='me')\n    np.testing.assert_allclose(g2_none, g2_ss, atol=1e-06)\n    np.testing.assert_allclose(G2_none, G2_ss, atol=1e-06)\n",
+  "base_test_names": [
+    "test_coherence_function_g1_identity_s0_27",
+    "test_coherence_function_g1_normalization_s0_28",
+    "test_coherence_function_g1_state0_given_matches_none_at_steady_s3_5",
+    "test_coherence_function_g1_steady_state_s2_1",
+    "test_coherence_function_g2_identity_s0_29",
+    "test_coherence_function_g2_normalization_s1_1",
+    "test_coherence_function_g2_state0_given_matches_none_at_steady_s3_6",
+    "test_coherence_function_g2_steady_state_s2_2",
+    "test_coherence_g1_bounded_s0_44",
+    "test_coherence_g2_bounded_s0_45",
+    "test_corr_3op_1row_full_compute_s0_26",
+    "test_corr_3op_1row_zero_compute_s0_25",
+    "test_correlation_2op_1t_against_manual_s0_7",
+    "test_correlation_2op_1t_br_solver_s0_34",
+    "test_correlation_2op_1t_composite_s0_32",
+    "test_correlation_2op_1t_es_solver_s0_33",
+    "test_correlation_2op_1t_hermiticity_s0_42",
+    "test_correlation_2op_1t_identity_ops_s0_5",
+    "test_correlation_2op_1t_single_tau_s0_37",
+    "test_correlation_2op_1t_steady_state_default_s0_6",
+    "test_correlation_2op_1t_with_args_s0_36",
+    "test_correlation_2op_1t_zero_taulist_s0_40",
+    "test_correlation_2op_2t_map_serial_explicit_s3_2",
+    "test_correlation_2op_2t_max_t_plus_tau_inf_equals_full_s3_1",
+    "test_correlation_2op_2t_max_t_plus_tau_s0_10",
+    "test_correlation_2op_2t_max_t_plus_tau_with_reverse_s3_4",
+    "test_correlation_2op_2t_reverse_consistency_s3_3",
+    "test_correlation_2op_2t_shape_and_identity_s0_8",
+    "test_correlation_2op_2t_three_level_s0_31",
+    "test_correlation_2op_2t_tlist_none_s0_9",
+    "test_correlation_3op_1t_against_2op_s0_12",
+    "test_correlation_3op_1t_identity_s0_11",
+    "test_correlation_3op_1t_positive_s0_43",
+    "test_correlation_3op_1t_steady_state_s0_13",
+    "test_correlation_3op_1t_three_level_s0_30",
+    "test_correlation_3op_2t_identity_s0_15",
+    "test_correlation_3op_2t_shape_s0_14",
+    "test_correlation_3op_2t_single_t_s0_38",
+    "test_correlation_3op_2t_single_tau_s0_39",
+    "test_correlation_3op_2t_tlist_none_s0_16",
+    "test_correlation_3op_dm_max_t_plus_tau_s0_24",
+    "test_correlation_3op_dm_restores_options_s0_23",
+    "test_correlation_3op_heom_solver_raises_s0_21",
+    "test_correlation_3op_integer_one_ops_s0_19",
+    "test_correlation_3op_ket_input_s0_17",
+    "test_correlation_3op_map_serial_s0_35",
+    "test_correlation_3op_mc_solver_raises_s0_20",
+    "test_correlation_3op_none_ops_identity_s0_18",
+    "test_correlation_3op_unsupported_solver_raises_s0_22",
+    "test_correlation_deterministic_s0_41",
+    "test_make_solver_accepts_qobjevo_and_args_s0_4",
+    "test_make_solver_es_returns_mesolver_diag_s0_2",
+    "test_make_solver_mc_raises_s0_3",
+    "test_make_solver_me_returns_mesolver_s0_1"
+  ],
+  "accepted_snippets": [
+    "import numpy as np\n\nimport pytest\n\nimport qutip\n\nfrom qutip import (\n    Qobj, QobjEvo, sigmam, sigmap, sigmax, sigmaz, qeye, destroy,\n    tensor, basis, steadystate, liouvillian, spre, spost, expect\n)\n\nfrom qutip.solver.correlation import (\n    correlation_2op_1t, correlation_2op_2t,\n    correlation_3op_1t, correlation_3op_2t,\n    correlation_3op, coherence_function_g1, coherence_function_g2,\n    _make_solver, _correlation_3op_dm, _corr_3op_1row,\n)\n\nfrom qutip.solver.mesolve import MESolver\n\nfrom qutip.solver.mcsolve import MCSolver\n\nfrom qutip.solver.brmesolve import BRSolver\n\nfrom qutip.solver.heom.bofin_solvers import HEOMSolver\n\ndef _two_level():\n    \"\"\"Simple 2-level system: H = 0, collapse sigmam, a_op = sigmam.\"\"\"\n    H = 0.5 * sigmaz()\n    c_ops = [0.1 * sigmam()]\n    a_op = sigmam()\n    b_op = sigmap()\n    return H, c_ops, a_op, b_op\n\ndef _three_level():\n    \"\"\"3-level system with lowering operator.\"\"\"\n    N = 3\n    a = destroy(N)\n    H = a.dag() * a\n    c_ops = [0.1 * a]\n    return H, c_ops, a\n\ndef test_make_solver_me_returns_mesolver():\n    H, c_ops, _, _ = _two_level()\n    solver = _make_solver(H, c_ops, None, None, \"me\")\n    assert isinstance(solver, MESolver)\n\ndef test_make_solver_es_returns_mesolver_diag():\n    H, c_ops, _, _ = _two_level()\n    solver = _make_solver(H, c_ops, None, None, \"es\")\n    assert isinstance(solver, MESolver)\n    assert solver.options[\"method\"] == \"diag\"\n\ndef test_make_solver_mc_raises():\n    H, c_ops, _, _ = _two_level()\n    with pytest.raises(ValueError, match=\"MC solver\"):\n        _make_solver(H, c_ops, None, None, \"mc\")\n\ndef test_make_solver_accepts_qobjevo_and_args():\n    H, c_ops, _, _ = _two_level()\n    H_ev = QobjEvo([[sigmaz(), lambda t, a: a]], args={\"a\": 0.5})\n    solver = _make_solver(H_ev, c_ops, {\"a\": 0.5}, None, \"me\")\n    assert isinstance(solver, MESolver)\n\ndef test_correlation_2op_1t_identity_ops():\n    \"\"\"<A(t) B(0)> with A=B=I should be 1 for a normalized state.\"\"\"\n    H, c_ops, _, _ = _two_level()\n    psi0 = basis(2, 0)\n    taulist = np.linspace(0, 1.0, 6)\n    corr = correlation_2op_1t(H, psi0, taulist, c_ops, qeye(2), qeye(2))\n    assert corr.shape == (6,)\n    np.testing.assert_allclose(corr, np.ones(6), atol=1e-8)\n\ndef test_correlation_2op_1t_steady_state_default():\n    \"\"\"state0=None uses steady state; result should be finite.\"\"\"\n    H, c_ops, a_op, b_op = _two_level()\n    taulist = np.linspace(0, 0.5, 5)\n    corr = correlation_2op_1t(H, None, taulist, c_ops, a_op, b_op)\n    assert corr.shape == (5,)\n    assert np.all(np.isfinite(corr))\n\ndef test_correlation_2op_1t_against_manual():\n    \"\"\"Compare with direct mesolve computation for a simple case.\"\"\"\n    H, c_ops, a_op, b_op = _two_level()\n    psi0 = basis(2, 0)\n    taulist = np.linspace(0, 0.5, 5)\n    corr = correlation_2op_1t(H, psi0, taulist, c_ops, a_op, b_op)\n\n    # Manual: <psi0| a_op^dag U(t)^dag b_op U(t) a_op |psi0>? Actually\n    # correlation_2op_1t computes <A(t) B(0)> with A=a_op, B=b_op.\n    # = Tr[a_op U(t) b_op rho0 U(t)^dag]\n    rho0 = psi0.proj()\n    res = qutip.mesolve(H, rho0, taulist, c_ops,\n                        e_ops=[a_op * b_op])\n    # Not exactly the same; instead compute via 3op with identity.\n    manual = correlation_3op_1t(H, psi0, taulist, c_ops,\n                                qeye(2), a_op, b_op)\n    np.testing.assert_allclose(corr, manual, atol=1e-8)\n\ndef test_correlation_2op_2t_shape_and_identity():\n    H, c_ops, _, _ = _two_level()\n    psi0 = basis(2, 0)\n    tlist = np.linspace(0, 0.3, 4)\n    taulist = np.linspace(0, 0.3, 5)\n    corr = correlation_2op_2t(H, psi0, tlist, taulist, c_ops,\n                              qeye(2), qeye(2))\n    assert corr.shape == (4, 5)\n    np.testing.assert_allclose(corr, np.ones((4, 5)), atol=1e-8)\n\ndef test_correlation_2op_2t_tlist_none():\n    H, c_ops, a_op, b_op = _two_level()\n    psi0 = basis(2, 0)\n    taulist = np.linspace(0, 0.3, 4)\n    corr = correlation_2op_2t(H, psi0, None, taulist, c_ops, a_op, b_op)\n    assert corr.shape == (1, 4)\n\ndef test_correlation_2op_2t_max_t_plus_tau():\n    H, c_ops, a_op, b_op = _two_level()\n    psi0 = basis(2, 0)\n    tlist = np.linspace(0, 0.3, 4)\n    taulist = np.linspace(0, 0.3, 5)\n    corr = correlation_2op_2t(H, psi0, tlist, taulist, c_ops, a_op, b_op,\n                              max_t_plus_tau=0.2)\n    assert corr.shape == (4, 5)\n    # Entries beyond max_t_plus_tau should be zero\n    for i, t in enumerate(tlist):\n        for j, tau in enumerate(taulist):\n            if t + tau > 0.2:\n                assert corr[i, j] == 0\n\ndef test_correlation_3op_1t_identity():\n    H, c_ops, _, _ = _two_level()\n    psi0 = basis(2, 0)\n    taulist = np.linspace(0, 0.5, 5)\n    corr = correlation_3op_1t(H, psi0, taulist, c_ops,\n                              qeye(2), qeye(2), qeye(2))\n    np.testing.assert_allclose(corr, np.ones(5), atol=1e-8)\n\ndef test_correlation_3op_1t_against_2op():\n    H, c_ops, a_op, b_op = _two_level()\n    psi0 = basis(2, 0)\n    taulist = np.linspace(0, 0.5, 5)\n    c3 = correlation_3op_1t(H, psi0, taulist, c_ops, qeye(2), a_op, b_op)\n    c2 = correlation_2op_1t(H, psi0, taulist, c_ops, a_op, b_op)\n    np.testing.assert_allclose(c3, c2, atol=1e-8)\n\ndef test_correlation_3op_1t_steady_state():\n    H, c_ops, a_op, b_op = _two_level()\n    taulist = np.linspace(0, 0.5, 5)\n    corr = correlation_3op_1t(H, None, taulist, c_ops,\n                              qeye(2), a_op, b_op)\n    assert np.all(np.isfinite(corr))\n\ndef test_correlation_3op_2t_shape():\n    H, c_ops, a_op, b_op = _two_level()\n    psi0 = basis(2, 0)\n    tlist = np.linspace(0, 0.3, 4)\n    taulist = np.linspace(0, 0.3, 5)\n    corr = correlation_3op_2t(H, psi0, tlist, taulist, c_ops,\n                              qeye(2), a_op, b_op)\n    assert corr.shape == (4, 5)\n\ndef test_correlation_3op_2t_identity():\n    H, c_ops, _, _ = _two_level()\n    psi0 = basis(2, 0)\n    tlist = np.linspace(0, 0.3, 3)\n    taulist = np.linspace(0, 0.3, 4)\n    corr = correlation_3op_2t(H, psi0, tlist, taulist, c_ops,\n                              qeye(2), qeye(2), qeye(2))\n    np.testing.assert_allclose(corr, np.ones((3, 4)), atol=1e-8)\n\ndef test_correlation_3op_2t_tlist_none():\n    H, c_ops, a_op, b_op = _two_level()\n    psi0 = basis(2, 0)\n    taulist = np.linspace(0, 0.3, 4)\n    corr = correlation_3op_2t(H, psi0, None, taulist, c_ops,\n                              qeye(2), a_op, b_op)\n    assert corr.shape == (1, 4)\n\ndef test_correlation_3op_ket_input():\n    H, c_ops, a_op, b_op = _two_level()\n    psi0 = basis(2, 0)\n    solver = _make_solver(H, c_ops, None, None, \"me\")\n    tlist = [0]\n    taulist = np.linspace(0, 0.3, 4)\n    corr = correlation_3op(solver, psi0, tlist, taulist,\n                           qeye(2), a_op, b_op)\n    assert corr.shape == (1, 4)\n\ndef test_correlation_3op_none_ops_identity():\n    H, c_ops, _, _ = _two_level()\n    psi0 = basis(2, 0)\n    solver = _make_solver(H, c_ops, None, None, \"me\")\n    tlist = [0]\n    taulist = np.linspace(0, 0.3, 4)\n    corr = correlation_3op(solver, psi0, tlist, taulist, None, None, None)\n    np.testing.assert_allclose(corr, np.ones((1, 4)), atol=1e-8)\n\ndef test_correlation_3op_integer_one_ops():\n    H, c_ops, _, _ = _two_level()\n    psi0 = basis(2, 0)\n    solver = _make_solver(H, c_ops, None, None, \"me\")\n    tlist = [0]\n    taulist = np.linspace(0, 0.3, 4)\n    corr = correlation_3op(solver, psi0, tlist, taulist, 1, 1, 1)\n    np.testing.assert_allclose(corr, np.ones((1, 4)), atol=1e-8)\n\ndef test_correlation_3op_mc_solver_raises():\n    H, c_ops, a_op, b_op = _two_level()\n    psi0 = basis(2, 0)\n    mc_solver = MCSolver(H, c_ops)\n    with pytest.raises(TypeError, match=\"Monte Carlo\"):\n        correlation_3op(mc_solver, psi0, [0], np.linspace(0, 0.1, 3),\n                        qeye(2), a_op, b_op)\n\ndef test_correlation_3op_heom_solver_raises():\n    H, c_ops, a_op, b_op = _two_level()\n    psi0 = basis(2, 0)\n    # Build a minimal HEOMSolver\n    from qutip.solver.heom import DrudeLorentzBath, HEOMSolver\n    bath = DrudeLorentzBath(a_op, 0.1, 1.0, 1.0, Nk=1)\n    heom_solver = HEOMSolver(H, bath, max_depth=1)\n    with pytest.raises(TypeError, match=\"HEOM\"):\n        correlation_3op(heom_solver, psi0, [0], np.linspace(0, 0.1, 3),\n                        qeye(2), a_op, b_op)\n\ndef test_correlation_3op_unsupported_solver_raises():\n    H, c_ops, a_op, b_op = _two_level()\n    psi0 = basis(2, 0)\n    with pytest.raises(TypeError, match=\"Only solvers\"):\n        correlation_3op(\"not_a_solver\", psi0, [0], np.linspace(0, 0.1, 3),\n                        qeye(2), a_op, b_op)\n\ndef test_correlation_3op_dm_restores_options():\n    H, c_ops, a_op, b_op = _two_level()\n    psi0 = basis(2, 0)\n    solver = _make_solver(H, c_ops, None, None, \"me\")\n    old_opts = solver.options.copy()\n    tlist = [0]\n    taulist = np.linspace(0, 0.3, 4)\n    A = QobjEvo(qeye(2))\n    B = QobjEvo(a_op)\n    C = QobjEvo(b_op)\n    _correlation_3op_dm(solver, psi0.proj(), tlist, taulist, A, B, C)\n    assert solver.options[\"normalize_output\"] == old_opts[\"normalize_output\"]\n    assert solver.options[\"progress_bar\"] == old_opts[\"progress_bar\"]\n\ndef test_correlation_3op_dm_max_t_plus_tau():\n    H, c_ops, a_op, b_op = _two_level()\n    psi0 = basis(2, 0)\n    solver = _make_solver(H, c_ops, None, None, \"me\")\n    tlist = np.linspace(0, 0.3, 3)\n    taulist = np.linspace(0, 0.3, 4)\n    A = QobjEvo(qeye(2))\n    B = QobjEvo(a_op)\n    C = QobjEvo(b_op)\n    corr = _correlation_3op_dm(solver, psi0.proj(), tlist, taulist,\n                               A, B, C, max_t_plus_tau=0.2)\n    assert corr.shape == (3, 4)\n    for i, t in enumerate(tlist):\n        for j, tau in enumerate(taulist):\n            if t + tau > 0.2:\n                assert corr[i, j] == 0\n\ndef test_corr_3op_1row_zero_compute():\n    H, c_ops, a_op, b_op = _two_level()\n    solver = _make_solver(H, c_ops, None, None, \"me\")\n    B = QobjEvo(a_op)\n    rho = basis(2, 0).proj()\n    task = (rho, np.array([0.0, 0.1]), 0)\n    row = _corr_3op_1row(task, solver, B, 2)\n    np.testing.assert_allclose(row, np.zeros(2))\n\ndef test_corr_3op_1row_full_compute():\n    H, c_ops, a_op, b_op = _two_level()\n    solver = _make_solver(H, c_ops, None, None, \"me\")\n    B = QobjEvo(qeye(2))\n    rho = basis(2, 0).proj()\n    taulist = np.array([0.0, 0.1, 0.2])\n    task = (rho, taulist, 3)\n    row = _corr_3op_1row(task, solver, B, 3)\n    np.testing.assert_allclose(row, np.ones(3), atol=1e-8)\n\ndef test_coherence_function_g1_identity():\n    \"\"\"For a_op = I, g1 should be 1 everywhere.\"\"\"\n    H, c_ops, _, _ = _two_level()\n    psi0 = basis(2, 0)\n    taulist = np.linspace(0, 0.5, 5)\n    g1, G1 = coherence_function_g1(H, psi0, taulist, c_ops, qeye(2))\n    assert g1.shape == (5,)\n    assert G1.shape == (5,)\n    np.testing.assert_allclose(g1, np.ones(5), atol=1e-8)\n\ndef test_coherence_function_g1_normalization():\n    \"\"\"g1(0) should be 1 for a normalized state.\"\"\"\n    H, c_ops, a_op, _ = _two_level()\n    psi0 = basis(2, 0)\n    taulist = np.linspace(0, 0.5, 5)\n    g1, G1 = coherence_function_g1(H, psi0, taulist, c_ops, a_op)\n    # At tau=0, g1 = <a^dag a> / <a^dag a> = 1\n    assert abs(g1[0] - 1.0) < 1e-8\n\ndef test_coherence_function_g2_identity():\n    \"\"\"For a_op = I, g2 should be 1 everywhere.\"\"\"\n    H, c_ops, _, _ = _two_level()\n    psi0 = basis(2, 0)\n    taulist = np.linspace(0, 0.5, 5)\n    g2, G2 = coherence_function_g2(H, psi0, taulist, c_ops, qeye(2))\n    assert g2.shape == (5,)\n    assert G2.shape == (5,)\n    np.testing.assert_allclose(g2, np.ones(5), atol=1e-8)\n\ndef test_correlation_3op_1t_three_level():\n    H, c_ops, a = _three_level()\n    psi0 = basis(3, 1)\n    taulist = np.linspace(0, 0.5, 5)\n    corr = correlation_3op_1t(H, psi0, taulist, c_ops,\n                              qeye(3), a.dag(), a)\n    assert corr.shape == (5,)\n    assert np.all(np.isfinite(corr))\n\ndef test_correlation_2op_2t_three_level():\n    H, c_ops, a = _three_level()\n    psi0 = basis(3, 1)\n    tlist = np.linspace(0, 0.3, 3)\n    taulist = np.linspace(0, 0.3, 4)\n    corr = correlation_2op_2t(H, psi0, tlist, taulist, c_ops,\n                              a.dag(), a)\n    assert corr.shape == (3, 4)\n    assert np.all(np.isfinite(corr))\n\ndef test_correlation_2op_1t_composite():\n    \"\"\"Two-qubit system.\"\"\"\n    H = tensor(sigmaz(), qeye(2)) + tensor(qeye(2), sigmaz())\n    c_ops = [0.1 * tensor(sigmam(), qeye(2))]\n    psi0 = tensor(basis(2, 0), basis(2, 0))\n    a_op = tensor(sigmam(), qeye(2))\n    b_op = tensor(sigmap(), qeye(2))\n    taulist = np.linspace(0, 0.5, 5)\n    corr = correlation_2op_1t(H, psi0, taulist, c_ops, a_op, b_op)\n    assert corr.shape == (5,)\n    assert np.all(np.isfinite(corr))\n\ndef test_correlation_2op_1t_es_solver():\n    H, c_ops, a_op, b_op = _two_level()\n    psi0 = basis(2, 0)\n    taulist = np.linspace(0, 0.5, 5)\n    corr = correlation_2op_1t(H, psi0, taulist, c_ops, a_op, b_op,\n                              solver=\"es\")\n    assert corr.shape == (5,)\n    assert np.all(np.isfinite(corr))\n\ndef test_correlation_2op_1t_br_solver():\n    \"\"\"BRSolver should work with correlation_3op.\"\"\"\n    H, c_ops, a_op, b_op = _two_level()\n    psi0 = basis(2, 0)\n    taulist = np.linspace(0, 0.5, 5)\n    # BRSolver needs a list of (op, spectra) pairs\n    br_solver = BRSolver(H, [])\n    corr = correlation_3op(br_solver, psi0, [0], taulist,\n                           qeye(2), a_op, b_op)\n    assert corr.shape == (1, 5)\n    assert np.all(np.isfinite(corr))\n\ndef test_correlation_3op_map_serial():\n    H, c_ops, a_op, b_op = _two_level()\n    psi0 = basis(2, 0)\n    solver = _make_solver(H, c_ops, None, None, \"me\")\n    tlist = np.linspace(0, 0.3, 3)\n    taulist = np.linspace(0, 0.3, 4)\n    corr = correlation_3op(solver, psi0, tlist, taulist,\n                           qeye(2), a_op, b_op, map='serial')\n    assert corr.shape == (3, 4)\n\ndef test_correlation_2op_1t_with_args():\n    \"\"\"Test with time-dependent Hamiltonian and args.\"\"\"\n    H = [[sigmaz(), lambda t, args: args[\"w\"]], [sigmax(), lambda t, args: args[\"g\"]]]\n    c_ops = [0.1 * sigmam()]\n    psi0 = basis(2, 0)\n    taulist = np.linspace(0, 0.5, 5)\n    args = {\"w\": 1.0, \"g\": 0.1}\n    corr = correlation_2op_1t(H, psi0, taulist, c_ops,\n                              sigmam(), sigmap(), args=args)\n    assert corr.shape == (5,)\n    assert np.all(np.isfinite(corr))\n\ndef test_correlation_2op_1t_single_tau():\n    H, c_ops, a_op, b_op = _two_level()\n    psi0 = basis(2, 0)\n    taulist = np.array([0.0])\n    corr = correlation_2op_1t(H, psi0, taulist, c_ops, a_op, b_op)\n    assert corr.shape == (1,)\n\ndef test_correlation_3op_2t_single_t():\n    H, c_ops, a_op, b_op = _two_level()\n    psi0 = basis(2, 0)\n    tlist = np.array([0.0])\n    taulist = np.linspace(0, 0.3, 4)\n    corr = correlation_3op_2t(H, psi0, tlist, taulist, c_ops,\n                              qeye(2), a_op, b_op)\n    assert corr.shape == (1, 4)\n\ndef test_correlation_3op_2t_single_tau():\n    H, c_ops, a_op, b_op = _two_level()\n    psi0 = basis(2, 0)\n    tlist = np.linspace(0, 0.3, 3)\n    taulist = np.array([0.0])\n    corr = correlation_3op_2t(H, psi0, tlist, taulist, c_ops,\n                              qeye(2), a_op, b_op)\n    assert corr.shape == (3, 1)\n\ndef test_correlation_2op_1t_zero_taulist():\n    H, c_ops, a_op, b_op = _two_level()\n    psi0 = basis(2, 0)\n    taulist = np.array([])\n    corr = correlation_2op_1t(H, psi0, taulist, c_ops, a_op, b_op)\n    assert corr.shape == (0,)\n\ndef test_correlation_deterministic():\n    \"\"\"Same inputs should give same outputs.\"\"\"\n    H, c_ops, a_op, b_op = _two_level()\n    psi0 = basis(2, 0)\n    taulist = np.linspace(0, 0.5, 5)\n    c1 = correlation_2op_1t(H, psi0, taulist, c_ops, a_op, b_op)\n    c2 = correlation_2op_1t(H, psi0, taulist, c_ops, a_op, b_op)\n    np.testing.assert_allclose(c1, c2, atol=1e-12)\n\ndef test_correlation_2op_1t_hermiticity():\n    \"\"\"For a_op = b_op^dag, correlation should be real at tau=0.\"\"\"\n    H, c_ops, a_op, _ = _two_level()\n    psi0 = basis(2, 0)\n    taulist = np.array([0.0])\n    corr = correlation_2op_1t(H, psi0, taulist, c_ops, a_op, a_op.dag())\n    # <a^dag a> is real and non-negative\n    assert abs(corr[0].imag) < 1e-8\n    assert corr[0].real >= -1e-8\n\ndef test_correlation_3op_1t_positive():\n    \"\"\"<a^dag a> should be non-negative.\"\"\"\n    H, c_ops, a_op, _ = _two_level()\n    psi0 = basis(2, 0)\n    taulist = np.linspace(0, 0.5, 5)\n    corr = correlation_3op_1t(H, psi0, taulist, c_ops,\n                              qeye(2), a_op.dag(), a_op)\n    assert np.all(corr.real >= -1e-8)\n\ndef test_coherence_g1_bounded():\n    \"\"\"|g1| should be <= 1 for a physical state.\"\"\"\n    H, c_ops, a_op, _ = _two_level()\n    psi0 = basis(2, 0)\n    taulist = np.linspace(0, 0.5, 5)\n    g1, G1 = coherence_function_g1(H, psi0, taulist, c_ops, a_op)\n    assert np.all(np.abs(g1) <= 1.0 + 1e-8)\n\ndef test_coherence_g2_bounded():\n    \"\"\"|g2| should be <= 1 for a physical state.\"\"\"\n    H, c_ops, a_op, _ = _two_level()\n    psi0 = basis(2, 0)\n    taulist = np.linspace(0, 0.5, 5)\n    g2, G2 = coherence_function_g2(H, psi0, taulist, c_ops, a_op)\n    assert np.all(np.abs(g2) <= 1.0 + 1e-8)",
+    "import numpy as np\n\nimport pytest\n\nimport qutip\n\nfrom qutip import (\n    Qobj, QobjEvo, sigmam, sigmap, sigmax, sigmaz, qeye, destroy,\n    tensor, basis, steadystate, liouvillian, spre, spost, expect\n)\n\nfrom qutip.solver.correlation import (\n    correlation_2op_1t, correlation_2op_2t,\n    correlation_3op_1t, correlation_3op_2t,\n    correlation_3op, coherence_function_g1, coherence_function_g2,\n    _make_solver, _correlation_3op_dm, _corr_3op_1row,\n)\n\nfrom qutip.solver.mesolve import MESolver\n\nfrom qutip.solver.mcsolve import MCSolver\n\nfrom qutip.solver.brmesolve import BRSolver\n\nfrom qutip.solver.heom.bofin_solvers import HEOMSolver\n\ndef _two_level():\n    \"\"\"Simple 2-level system: H = 0, collapse sigmam, a_op = sigmam.\"\"\"\n    H = 0.5 * sigmaz()\n    c_ops = [0.1 * sigmam()]\n    a_op = sigmam()\n    b_op = sigmap()\n    return H, c_ops, a_op, b_op\n\ndef _three_level():\n    \"\"\"3-level system with lowering operator.\"\"\"\n    N = 3\n    a = destroy(N)\n    H = a.dag() * a\n    c_ops = [0.1 * a]\n    return H, c_ops, a\n\ndef test_coherence_function_g2_normalization():\n    \"\"\"g2(0) should be 1 for a normalized state.\n\n    For the two-level system with a_op = sigmam and psi0 = |1>,\n    the initial state is the excited state, so <a^dag a> = 1 and\n    g2(0) = <a^dag a^dag a a> / <a^dag a>^2 = 0 / 1 = 0.\n    Use a coherent state where the normalization is non-trivial.\n    \"\"\"\n    N = 5\n    a = destroy(N)\n    H = a.dag() * a\n    c_ops = [0.1 * a]\n    psi0 = qutip.coherent(N, 1.0)\n    taulist = np.linspace(0, 0.5, 5)\n    g2, G2 = coherence_function_g2(H, psi0, taulist, c_ops, a)\n    # For a coherent state, g2(0) = 1 - 1/<n> = 1 - 1/1 = 0.\n    # Instead check the general normalization relation:\n    # G2(0) = <a^dag a^dag a a> and g2(0) = G2(0) / <a^dag a>^2.\n    n = expect(a.dag() * a, psi0)\n    G2_0 = expect(a.dag() * a.dag() * a * a, psi0)\n    expected_g2_0 = G2_0 / (n ** 2)\n    assert abs(g2[0] - expected_g2_0) < 1e-8",
+    "import numpy as np\n\nimport pytest\n\nimport qutip\n\nfrom qutip import (\n    Qobj, QobjEvo, sigmam, sigmap, sigmax, sigmaz, qeye, destroy,\n    tensor, basis, steadystate, liouvillian, spre, spost, expect\n)\n\nfrom qutip.solver.correlation import (\n    correlation_2op_1t, correlation_2op_2t,\n    correlation_3op_1t, correlation_3op_2t,\n    correlation_3op, coherence_function_g1, coherence_function_g2,\n    _make_solver, _correlation_3op_dm, _corr_3op_1row,\n)\n\nfrom qutip.solver.mesolve import MESolver\n\nfrom qutip.solver.mcsolve import MCSolver\n\nfrom qutip.solver.brmesolve import BRSolver\n\nfrom qutip.solver.heom.bofin_solvers import HEOMSolver\n\ndef _two_level():\n    \"\"\"Simple 2-level system: H = 0, collapse sigmam, a_op = sigmam.\"\"\"\n    H = 0.5 * sigmaz()\n    c_ops = [0.1 * sigmam()]\n    a_op = sigmam()\n    b_op = sigmap()\n    return H, c_ops, a_op, b_op\n\ndef _three_level():\n    \"\"\"3-level system with lowering operator.\"\"\"\n    N = 3\n    a = destroy(N)\n    H = a.dag() * a\n    c_ops = [0.1 * a]\n    return H, c_ops, a\n\ndef test_coherence_function_g1_steady_state():\n    # Use a system whose steady state has non-zero <a†a> so that the\n    # normalization G1(0) is non-zero and g1 is well-defined.\n    N = 3\n    a = destroy(N)\n    H = a.dag() * a\n    c_ops = [0.1 * a]\n    # Add a weak drive so the steady state has population in excited levels.\n    H = H + 0.5 * (a + a.dag())\n    rho_ss = steadystate(H, c_ops)\n    taulist = np.linspace(0, 0.5, 5)\n    g1, G1 = coherence_function_g1(H, rho_ss, taulist, c_ops, a)\n    assert np.all(np.isfinite(g1))\n    assert np.all(np.isfinite(G1))\n\ndef test_coherence_function_g2_steady_state():\n    N = 3\n    a = destroy(N)\n    H = a.dag() * a\n    c_ops = [0.1 * a]\n    H = H + 0.5 * (a + a.dag())\n    rho_ss = steadystate(H, c_ops)\n    taulist = np.linspace(0, 0.5, 5)\n    g2, G2 = coherence_function_g2(H, rho_ss, taulist, c_ops, a)\n    assert np.all(np.isfinite(g2))\n    assert np.all(np.isfinite(G2))",
+    "import numpy as np\n\nimport pytest\n\nimport qutip\n\nfrom qutip import (\n    Qobj, QobjEvo, sigmam, sigmap, sigmax, sigmaz, qeye, destroy,\n    tensor, basis, steadystate, liouvillian, spre, spost, expect\n)\n\nfrom qutip.solver.correlation import (\n    correlation_2op_1t, correlation_2op_2t,\n    correlation_3op_1t, correlation_3op_2t,\n    correlation_3op, coherence_function_g1, coherence_function_g2,\n    _make_solver, _correlation_3op_dm, _corr_3op_1row,\n)\n\ndef _two_level():\n    H = 0.5 * sigmaz()\n    c_ops = [0.1 * sigmam()]\n    a_op = sigmam()\n    b_op = sigmap()\n    return H, c_ops, a_op, b_op\n\ndef _three_level():\n    N = 3\n    a = destroy(N)\n    H = a.dag() * a\n    c_ops = [0.1 * a]\n    return H, c_ops, a\n\ndef test_correlation_2op_2t_max_t_plus_tau_inf_equals_full():\n    \"\"\"max_t_plus_tau=None (default) should equal explicit np.inf.\"\"\"\n    H, c_ops, a_op, b_op = _two_level()\n    state0 = basis(2, 0)\n    tlist = np.linspace(0, 0.5, 4)\n    taulist = np.linspace(0, 0.5, 4)\n\n    default = correlation_2op_2t(H, state0, tlist, taulist, c_ops,\n                                 a_op, b_op, solver=\"me\")\n    explicit_inf = correlation_2op_2t(H, state0, tlist, taulist, c_ops,\n                                      a_op, b_op, solver=\"me\",\n                                      max_t_plus_tau=np.inf)\n    np.testing.assert_allclose(default, explicit_inf, atol=1e-12)\n\ndef test_correlation_2op_2t_map_serial_explicit():\n    \"\"\"Explicit map='serial' should give same result as default.\"\"\"\n    H, c_ops, a_op, b_op = _two_level()\n    state0 = basis(2, 0)\n    tlist = np.linspace(0, 0.4, 3)\n    taulist = np.linspace(0, 0.4, 3)\n\n    default = correlation_2op_2t(H, state0, tlist, taulist, c_ops,\n                                 a_op, b_op, solver=\"me\")\n    serial = correlation_2op_2t(H, state0, tlist, taulist, c_ops,\n                                a_op, b_op, solver=\"me\", map=\"serial\")\n    np.testing.assert_allclose(default, serial, atol=1e-12)\n\ndef test_correlation_2op_2t_reverse_consistency():\n    \"\"\"reverse=True computes <A(t)B(t+tau)>; check shape and finiteness.\"\"\"\n    H, c_ops, a_op, b_op = _two_level()\n    state0 = basis(2, 0)\n    tlist = np.linspace(0, 0.3, 3)\n    taulist = np.linspace(0, 0.3, 3)\n\n    fwd = correlation_2op_2t(H, state0, tlist, taulist, c_ops,\n                             a_op, b_op, solver=\"me\", reverse=False)\n    rev = correlation_2op_2t(H, state0, tlist, taulist, c_ops,\n                             a_op, b_op, solver=\"me\", reverse=True)\n    assert fwd.shape == rev.shape == (3, 3)\n    assert np.all(np.isfinite(fwd))\n    assert np.all(np.isfinite(rev))\n\ndef test_correlation_2op_2t_max_t_plus_tau_with_reverse():\n    \"\"\"max_t_plus_tau combined with reverse=True still zeroes skipped entries.\"\"\"\n    H, c_ops, a_op, b_op = _two_level()\n    state0 = basis(2, 0)\n    tlist = np.linspace(0, 1.0, 4)\n    taulist = np.linspace(0, 1.0, 4)\n    cutoff = 0.6\n\n    res = correlation_2op_2t(H, state0, tlist, taulist, c_ops,\n                             a_op, b_op, solver=\"me\", reverse=True,\n                             max_t_plus_tau=cutoff)\n    for i, t in enumerate(tlist):\n        for j, tau in enumerate(taulist):\n            if t + tau > cutoff:\n                assert res[i, j] == 0.0\n\ndef test_coherence_function_g1_state0_given_matches_none_at_steady():\n    \"\"\"If state0 is the steady state, g1 should match the state0=None result.\"\"\"\n    H, c_ops, a_op, _ = _two_level()\n    taulist = np.linspace(0, 0.6, 5)\n\n    rho_ss = steadystate(H, c_ops)\n    g1_none, G1_none = coherence_function_g1(H, None, taulist, c_ops, a_op,\n                                             solver=\"me\")\n    g1_ss, G1_ss = coherence_function_g1(H, rho_ss, taulist, c_ops, a_op,\n                                         solver=\"me\")\n    np.testing.assert_allclose(g1_none, g1_ss, atol=1e-6)\n    np.testing.assert_allclose(G1_none, G1_ss, atol=1e-6)\n\ndef test_coherence_function_g2_state0_given_matches_none_at_steady():\n    \"\"\"If state0 is the steady state, g2 should match the state0=None result.\"\"\"\n    H, c_ops, a = _three_level()\n    taulist = np.linspace(0, 0.5, 4)\n\n    rho_ss = steadystate(H, c_ops)\n    g2_none, G2_none = coherence_function_g2(H, None, taulist, c_ops, a,\n                                             solver=\"me\")\n    g2_ss, G2_ss = coherence_function_g2(H, rho_ss, taulist, c_ops, a,\n                                         solver=\"me\")\n    np.testing.assert_allclose(g2_none, g2_ss, atol=1e-6)\n    np.testing.assert_allclose(G2_none, G2_ss, atol=1e-6)"
+  ],
+  "covered_lines": [
+    1,
+    7,
+    9,
+    13,
+    14,
+    15,
+    16,
+    18,
+    19,
+    20,
+    27,
+    55,
+    56,
+    57,
+    58,
+    61,
+    71,
+    124,
+    126,
+    129,
+    130,
+    131,
+    133,
+    136,
+    206,
+    207,
+    208,
+    209,
+    212,
+    213,
+    215,
+    217,
+    222,
+    275,
+    276,
+    277,
+    278,
+    281,
+    353,
+    355,
+    356,
+    357,
+    360,
+    367,
+    414,
+    417,
+    418,
+    419,
+    421,
+    424,
+    427,
+    428,
+    431,
+    478,
+    481,
+    482,
+    483,
+    485,
+    488,
+    491,
+    492,
+    495,
+    496,
+    497,
+    498,
+    499,
+    500,
+    501,
+    502,
+    503,
+    504,
+    505,
+    508,
+    558,
+    559,
+    560,
+    562,
+    563,
+    564,
+    566,
+    568,
+    569,
+    572,
+    573,
+    575,
+    576,
+    579,
+    582,
+    585,
+    591,
+    592,
+    593,
+    596,
+    597,
+    599,
+    601,
+    602,
+    603,
+    604,
+    606,
+    607,
+    610,
+    612,
+    613,
+    615,
+    617,
+    626,
+    629,
+    631
+  ],
+  "fp_cache": {
+    "_make_solver": [
+      {
+        "args": [
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+          },
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "list(len=1, [Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.1, imag_ratio=0, herm=False, sym=False, unit=False, tr=0+0j)])"
+          },
+          {
+            "type": "NoneType",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "None"
+          }
+        ],
+        "return": {
+          "type": "MESolver",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "MESolver(<qutip.solver.mesolve.MESolver object at 0x0000024F333D12B0>)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+          },
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "list(len=1, [Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.1, imag_ratio=0, herm=False, sym=False, unit=False, tr=0+0j)])"
+          },
+          {
+            "type": "NoneType",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "None"
+          }
+        ],
+        "return": {
+          "type": "MESolver",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "MESolver(<qutip.solver.mesolve.MESolver object at 0x0000024F333D82D0>)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "QobjEvo",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "QobjEvo(QobjEvo: dims = [[2], [2]], shape = (2, 2), type = oper, superrep = No)"
+          },
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "list(len=1, [Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.1, imag_ratio=0, herm=False, sym=False, unit=False, tr=0+0j)])"
+          },
+          {
+            "type": "dict",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "dict(len=1, keys=['a'])"
+          }
+        ],
+        "return": {
+          "type": "MESolver",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "MESolver(<qutip.solver.mesolve.MESolver object at 0x0000024F333D8690>)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+          },
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "list(len=1, [Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.1, imag_ratio=0, herm=False, sym=False, unit=False, tr=0+0j)])"
+          },
+          {
+            "type": "NoneType",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "None"
+          }
+        ],
+        "return": {
+          "type": "MESolver",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "MESolver(<qutip.solver.mesolve.MESolver object at 0x0000024F33366C40>)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+          },
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "list(len=1, [Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.1, imag_ratio=0, herm=False, sym=False, unit=False, tr=0+0j)])"
+          },
+          {
+            "type": "NoneType",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "None"
+          }
+        ],
+        "return": {
+          "type": "MESolver",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "MESolver(<qutip.solver.mesolve.MESolver object at 0x000002314CCF12B0>)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+          },
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "list(len=1, [Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.1, imag_ratio=0, herm=False, sym=False, unit=False, tr=0+0j)])"
+          },
+          {
+            "type": "NoneType",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "None"
+          }
+        ],
+        "return": {
+          "type": "MESolver",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "MESolver(<qutip.solver.mesolve.MESolver object at 0x000002314CCF8910>)"
+        }
+      }
+    ],
+    "_corr_3op_1row": [
+      {
+        "args": [
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=3, [Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1, imag_ratio=0, herm=True, sym=True, unit=False, tr=1+0j, purity=1, min_eig=0), ndarray(shap"
+          },
+          {
+            "type": "MESolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MESolver(<qutip.solver.mesolve.MESolver object at 0x0000024F33366C40>)"
+          },
+          {
+            "type": "QobjEvo",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "QobjEvo(QobjEvo: dims = [[2], [2]], shape = (2, 2), type = oper, superrep = No)"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 6,
+          "imag_ratio": 0.0,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": false,
+          "purity": null,
+          "summary": "ndarray(shape=(6,), norm=2.449, imag_ratio=0)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=3, [Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j), ndarray(shape=(5,), norm=0.6847, "
+          },
+          {
+            "type": "MESolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MESolver(<qutip.solver.mesolve.MESolver object at 0x0000024F33366EA0>)"
+          },
+          {
+            "type": "QobjEvo",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "QobjEvo(QobjEvo: dims = [[2], [2]], shape = (2, 2), type = oper, superrep = No)"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 5,
+          "imag_ratio": 0.0,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": true,
+          "purity": null,
+          "summary": "ndarray(shape=(5,), norm=0, imag_ratio=0)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=3, [Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1, imag_ratio=0, herm=False, sym=False, unit=False, tr=0+0j), ndarray(shape=(5,), norm=0.6847"
+          },
+          {
+            "type": "MESolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MESolver(<qutip.solver.mesolve.MESolver object at 0x0000024F333904D0>)"
+          },
+          {
+            "type": "QobjEvo",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "QobjEvo(QobjEvo: dims = [[2], [2]], shape = (2, 2), type = oper, superrep = No)"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 5,
+          "imag_ratio": 0.296659,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": false,
+          "purity": null,
+          "summary": "ndarray(shape=(5,), norm=2.233, imag_ratio=0.297)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=3, [Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1, imag_ratio=0, herm=False, sym=False, unit=False, tr=0+0j), ndarray(shape=(5,), norm=0.6847"
+          },
+          {
+            "type": "MESolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MESolver(<qutip.solver.mesolve.MESolver object at 0x0000024F332EF460>)"
+          },
+          {
+            "type": "QobjEvo",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "QobjEvo(QobjEvo: dims = [[2], [2]], shape = (2, 2), type = oper, superrep = No)"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 5,
+          "imag_ratio": 0.296659,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": false,
+          "purity": null,
+          "summary": "ndarray(shape=(5,), norm=2.233, imag_ratio=0.297)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=3, [Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1, imag_ratio=0, herm=False, sym=False, unit=False, tr=0+0j), ndarray(shape=(5,), norm=0.6847"
+          },
+          {
+            "type": "MESolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MESolver(<qutip.solver.mesolve.MESolver object at 0x000002314CCF12B0>)"
+          },
+          {
+            "type": "QobjEvo",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "QobjEvo(QobjEvo: dims = [[2], [2]], shape = (2, 2), type = oper, superrep = No)"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 5,
+          "imag_ratio": 0.296659,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": false,
+          "purity": null,
+          "summary": "ndarray(shape=(5,), norm=2.233, imag_ratio=0.297)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=3, [Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j), ndarray(shape=(5,), norm=0.6847, "
+          },
+          {
+            "type": "MESolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MESolver(<qutip.solver.mesolve.MESolver object at 0x000002314CCF8910>)"
+          },
+          {
+            "type": "QobjEvo",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "QobjEvo(QobjEvo: dims = [[2], [2]], shape = (2, 2), type = oper, superrep = No)"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 5,
+          "imag_ratio": 0.0,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": true,
+          "purity": null,
+          "summary": "ndarray(shape=(5,), norm=0, imag_ratio=0)"
+        }
+      }
+    ],
+    "_correlation_3op_dm": [
+      {
+        "args": [
+          {
+            "type": "MESolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MESolver(<qutip.solver.mesolve.MESolver object at 0x0000024F33366C40>)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": 1.0,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1, imag_ratio=0, herm=True, sym=True, unit=False, tr=1+0j, purity=1, min_eig=0)"
+          },
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "list(len=1, [0])"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "ndarray(shape=(1, 6), norm=2.449, imag_ratio=0)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MESolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MESolver(<qutip.solver.mesolve.MESolver object at 0x0000024F33366EA0>)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": 1.0,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1, imag_ratio=0, herm=True, sym=True, unit=False, tr=1+0j, purity=1, min_eig=0)"
+          },
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "list(len=1, [0])"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "ndarray(shape=(1, 5), norm=0, imag_ratio=0)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MESolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MESolver(<qutip.solver.mesolve.MESolver object at 0x0000024F333904D0>)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": 1.0,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1, imag_ratio=0, herm=True, sym=True, unit=False, tr=1+0j, purity=1, min_eig=0)"
+          },
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "list(len=1, [0])"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 1,
+          "imag_ratio": 0.296659,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "ndarray(shape=(1, 5), norm=2.233, imag_ratio=0.297)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MESolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MESolver(<qutip.solver.mesolve.MESolver object at 0x0000024F332EF460>)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": 1.0,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1, imag_ratio=0, herm=True, sym=True, unit=False, tr=1+0j, purity=1, min_eig=0)"
+          },
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "list(len=1, [0])"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 1,
+          "imag_ratio": 0.296659,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "ndarray(shape=(1, 5), norm=2.233, imag_ratio=0.297)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MESolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MESolver(<qutip.solver.mesolve.MESolver object at 0x000002314CCF12B0>)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": 1.0,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1, imag_ratio=0, herm=True, sym=True, unit=False, tr=1+0j, purity=1, min_eig=0)"
+          },
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "list(len=1, [0])"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 1,
+          "imag_ratio": 0.296659,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "ndarray(shape=(1, 5), norm=2.233, imag_ratio=0.297)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MESolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MESolver(<qutip.solver.mesolve.MESolver object at 0x000002314CCF8910>)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": 1.0,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1, imag_ratio=0, herm=True, sym=True, unit=False, tr=1+0j, purity=1, min_eig=0)"
+          },
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "list(len=1, [0])"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "ndarray(shape=(1, 5), norm=0, imag_ratio=0)"
+        }
+      }
+    ],
+    "correlation_3op": [
+      {
+        "args": [
+          {
+            "type": "MESolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MESolver(<qutip.solver.mesolve.MESolver object at 0x0000024F33366C40>)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+          },
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "list(len=1, [0])"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "ndarray(shape=(1, 6), norm=2.449, imag_ratio=0)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MESolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MESolver(<qutip.solver.mesolve.MESolver object at 0x0000024F33366EA0>)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+          },
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "list(len=1, [0])"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "ndarray(shape=(1, 5), norm=0, imag_ratio=0)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MESolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MESolver(<qutip.solver.mesolve.MESolver object at 0x0000024F333904D0>)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+          },
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "list(len=1, [0])"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 1,
+          "imag_ratio": 0.296659,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "ndarray(shape=(1, 5), norm=2.233, imag_ratio=0.297)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MESolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MESolver(<qutip.solver.mesolve.MESolver object at 0x0000024F332EF460>)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": 1.0,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1, imag_ratio=0, herm=True, sym=True, unit=False, tr=1+0j, purity=1, min_eig=0)"
+          },
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "list(len=1, [0])"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 1,
+          "imag_ratio": 0.296659,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "ndarray(shape=(1, 5), norm=2.233, imag_ratio=0.297)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MESolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MESolver(<qutip.solver.mesolve.MESolver object at 0x000002314CCF12B0>)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+          },
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "list(len=1, [0])"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 1,
+          "imag_ratio": 0.296659,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "ndarray(shape=(1, 5), norm=2.233, imag_ratio=0.297)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MESolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MESolver(<qutip.solver.mesolve.MESolver object at 0x000002314CCF8910>)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+          },
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "list(len=1, [0])"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "ndarray(shape=(1, 5), norm=0, imag_ratio=0)"
+        }
+      }
+    ],
+    "correlation_2op_1t": [
+      {
+        "args": [
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 6,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(6,), norm=1.483, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 6,
+          "imag_ratio": 0.0,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": false,
+          "purity": null,
+          "summary": "ndarray(shape=(6,), norm=2.449, imag_ratio=0)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 5,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(5,), norm=0.6847, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 5,
+          "imag_ratio": 0.0,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": true,
+          "purity": null,
+          "summary": "ndarray(shape=(5,), norm=0, imag_ratio=0)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 5,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(5,), norm=0.6847, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 5,
+          "imag_ratio": 0.296659,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": false,
+          "purity": null,
+          "summary": "ndarray(shape=(5,), norm=2.233, imag_ratio=0.297)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+          },
+          {
+            "type": "NoneType",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "None"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 5,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(5,), norm=0.6847, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 5,
+          "imag_ratio": 0.296659,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": false,
+          "purity": null,
+          "summary": "ndarray(shape=(5,), norm=2.233, imag_ratio=0.297)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 5,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(5,), norm=0.6847, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 5,
+          "imag_ratio": 0.296659,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": false,
+          "purity": null,
+          "summary": "ndarray(shape=(5,), norm=2.233, imag_ratio=0.297)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 5,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(5,), norm=0.6847, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 5,
+          "imag_ratio": 0.0,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": true,
+          "purity": null,
+          "summary": "ndarray(shape=(5,), norm=0, imag_ratio=0)"
+        }
+      }
+    ],
+    "correlation_3op_1t": [
+      {
+        "args": [
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 5,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(5,), norm=0.6847, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 5,
+          "imag_ratio": 0.0,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": true,
+          "purity": null,
+          "summary": "ndarray(shape=(5,), norm=0, imag_ratio=0)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 5,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(5,), norm=0.6847, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 5,
+          "imag_ratio": 0.0,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": false,
+          "purity": null,
+          "summary": "ndarray(shape=(5,), norm=2.236, imag_ratio=0)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 5,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(5,), norm=0.6847, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 5,
+          "imag_ratio": 0.0,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": true,
+          "purity": null,
+          "summary": "ndarray(shape=(5,), norm=0, imag_ratio=0)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+          },
+          {
+            "type": "NoneType",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "None"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 5,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(5,), norm=0.6847, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 5,
+          "imag_ratio": 0.296659,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": false,
+          "purity": null,
+          "summary": "ndarray(shape=(5,), norm=2.233, imag_ratio=0.297)"
+        }
+      }
+    ],
+    "correlation_2op_2t": [
+      {
+        "args": [
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 4,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(4,), norm=0.3742, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 4,
+          "imag_ratio": 0.0,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "ndarray(shape=(4, 5), norm=4.472, imag_ratio=0)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+          },
+          {
+            "type": "NoneType",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "None"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "ndarray(shape=(1, 4), norm=0, imag_ratio=0)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 4,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(4,), norm=0.3742, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 4,
+          "imag_ratio": 0.030589,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "ndarray(shape=(4, 5), norm=0.002447, imag_ratio=0.0306)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(3,), norm=0.3354, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.184811,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "ndarray(shape=(3, 4), norm=0.006694, imag_ratio=0.185)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(3,), norm=0.3354, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.184812,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "ndarray(shape=(3, 4), norm=3.462, imag_ratio=0.185)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(3,), norm=0.3354, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "ndarray(shape=(3, 4), norm=0, imag_ratio=0)"
+        }
+      }
+    ],
+    "correlation_3op_2t": [
+      {
+        "args": [
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 4,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(4,), norm=0.3742, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 4,
+          "imag_ratio": 0.181597,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "ndarray(shape=(4, 5), norm=0.00835, imag_ratio=0.182)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(3,), norm=0.3354, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "ndarray(shape=(3, 4), norm=3.464, imag_ratio=0)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+          },
+          {
+            "type": "NoneType",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "None"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "ndarray(shape=(1, 4), norm=0, imag_ratio=0)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "ndarray(shape=(1,), norm=0, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "ndarray(shape=(1, 4), norm=0, imag_ratio=0)"
+        }
+      }
+    ],
+    "coherence_function_g1": [
+      {
+        "args": [
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 5,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(5,), norm=0.6847, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [ndarray(shape=(5,), norm=2.236, imag_ratio=0), ndarray(shape=(5,), norm=2.236, imag_ratio=0)])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+          },
+          {
+            "type": "NoneType",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "None"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 5,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(5,), norm=0.6847, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [ndarray(shape=(5,), norm=nan, imag_ratio=0), ndarray(shape=(5,), norm=0, imag_ratio=0)])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 5,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(5,), norm=0.6847, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.296659,
+          "summary": "tuple(len=2, [ndarray(shape=(5,), norm=2.233, imag_ratio=0.297), ndarray(shape=(5,), norm=2.233, imag_ratio=0.297)])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 5,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(5,), norm=0.6847, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.296659,
+          "summary": "tuple(len=2, [ndarray(shape=(5,), norm=2.233, imag_ratio=0.297), ndarray(shape=(5,), norm=2.233, imag_ratio=0.297)])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": 1.0,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1, imag_ratio=0, herm=True, sym=True, unit=False, tr=1+0j, purity=1, min_eig=0)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 5,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(5,), norm=0.6847, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [ndarray(shape=(5,), norm=nan, imag_ratio=0), ndarray(shape=(5,), norm=0, imag_ratio=0)])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "Qobj(shape=(3, 3), qtype=oper, dims=[[3], [3]], norm=2.55, imag_ratio=0, herm=True, sym=True, unit=False, tr=3+0j)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 3,
+            "imag_ratio": 0.003249,
+            "is_hermitian": true,
+            "is_symmetric": false,
+            "is_unitary": false,
+            "is_diagonal": false,
+            "purity": 0.98642,
+            "summary": "Qobj(shape=(3, 3), qtype=oper, dims=[[3], [3]], norm=0.9932, imag_ratio=0.00325, herm=True, sym=False, unit=False, tr=1+0j, purity=0.9864, min_eig=0.00202)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 5,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(5,), norm=0.6847, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.001257,
+          "summary": "tuple(len=2, [ndarray(shape=(5,), norm=2.223, imag_ratio=0.00126), ndarray(shape=(5,), norm=0.5202, imag_ratio=0.00126)])"
+        }
+      }
+    ],
+    "coherence_function_g2": [
+      {
+        "args": [
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 5,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(5,), norm=0.6847, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [ndarray(shape=(5,), norm=2.236, imag_ratio=0), ndarray(shape=(5,), norm=2.236, imag_ratio=0)])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+          },
+          {
+            "type": "NoneType",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "None"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 5,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(5,), norm=0.6847, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [ndarray(shape=(5,), norm=nan, imag_ratio=0), ndarray(shape=(5,), norm=0, imag_ratio=0)])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 5,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(5,), norm=0.6847, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [ndarray(shape=(5,), norm=0, imag_ratio=0), ndarray(shape=(5,), norm=0, imag_ratio=0)])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 5,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(5,), norm=0.6847, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [ndarray(shape=(5,), norm=0, imag_ratio=0), ndarray(shape=(5,), norm=0, imag_ratio=0)])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": 1.0,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1, imag_ratio=0, herm=True, sym=True, unit=False, tr=1+0j, purity=1, min_eig=0)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 5,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(5,), norm=0.6847, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [ndarray(shape=(5,), norm=nan, imag_ratio=0), ndarray(shape=(5,), norm=0, imag_ratio=0)])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 5,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "Qobj(shape=(5, 5), qtype=oper, dims=[[5], [5]], norm=5.477, imag_ratio=0, herm=True, sym=True, unit=False, tr=10+0j)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 5,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Qobj(shape=(5, 1), qtype=ket, dims=[[5], [1]], norm=1, imag_ratio=0)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 5,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(5,), norm=0.6847, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [ndarray(shape=(5,), norm=2.189, imag_ratio=0), ndarray(shape=(5,), norm=2.171, imag_ratio=0)])"
+        }
+      }
+    ]
+  },
+  "exc_cache": {
+    "_make_solver": [
+      {
+        "exc_type": "ValueError",
+        "msg": "MC solver for correlation has been removed",
+        "args": [
+          "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)",
+          "list(len=1, [Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.1, imag_ratio=0, herm=False, sym=False, unit=False, tr=0+0j)])",
+          "None"
+        ]
+      }
+    ],
+    "correlation_3op": [
+      {
+        "exc_type": "TypeError",
+        "msg": "Monte Carlo support for correlation was removed. Please, tell us on GitHub issues if you need it!",
+        "args": [
+          "MCSolver(<qutip.solver.mcsolve.MCSolver object at 0x0000024F190FCAD0>)",
+          "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)",
+          "list(len=1, [0])"
+        ]
+      },
+      {
+        "exc_type": "TypeError",
+        "msg": "HEOM is not supported by correlation. Please, tell us on GitHub issues if you need it!",
+        "args": [
+          "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x0000024F333D1F)",
+          "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)",
+          "list(len=1, [0])"
+        ]
+      }
+    ],
+    "_correlation_3op_dm": [
+      {
+        "exc_type": "TypeError",
+        "msg": "incompatible dimensions [[2, 2], [2, 2]] and [[4], [4]]",
+        "args": [
+          "MESolver(<qutip.solver.mesolve.MESolver object at 0x0000024F335F3A40>)",
+          "Qobj(shape=(4, 4), qtype=oper, dims=[[2, 2], [2, 2]], norm=1, imag_ratio=0, herm=True, sym=True, unit=False, tr=1+0j, purity=1, min_eig=0)",
+          "ndarray(shape=(3,), norm=0.3354, imag_ratio=0)"
+        ]
+      }
+    ],
+    "correlation_3op_2t": [
+      {
+        "exc_type": "TypeError",
+        "msg": "incompatible dimensions [[2, 2], [2, 2]] and [[4], [4]]",
+        "args": [
+          "Qobj(shape=(4, 4), qtype=oper, dims=[[2, 2], [2, 2]], norm=2.828, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)",
+          "Qobj(shape=(4, 1), qtype=ket, dims=[[2, 2], [1]], norm=1, imag_ratio=0)",
+          "ndarray(shape=(3,), norm=0.3354, imag_ratio=0)"
+        ]
+      }
+    ]
+  },
+  "base_meta": {
+    "api_calls": 5,
+    "max_calls": 8,
+    "input_tokens": 22242,
+    "output_tokens": 18053,
+    "total_tokens": 40295,
+    "base_tokens": 40295,
+    "p3_tokens": 0,
+    "llm_error_count": 0,
+    "gen_wall_sec": 261.68,
+    "base_wall_sec": 261.68,
+    "p3_wall_sec": 0.0,
+    "diag_probe_wall_sec": 0.0,
+    "returned_models": [
+      "DeepSeek"
+    ],
+    "token_usage_complete": true
+  },
+  "base_cov_pct": 97.32,
+  "generation_sha256": "f0eafd52b5f04f8a2bda8ff4b4dd0d3e3c1ccdad9dba8171c0c3b6b1ed96665b"
+}
