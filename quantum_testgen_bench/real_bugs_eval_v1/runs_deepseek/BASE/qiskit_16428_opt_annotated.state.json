@@ -1,0 +1,1878 @@
+{
+  "bug_id": "qiskit_16428_opt_annotated",
+  "base_code": "# === Segment 0 ===\nimport numpy as np\nimport pytest\nfrom qiskit import QuantumCircuit, QuantumRegister\nfrom qiskit.circuit import AnnotatedOperation, Gate, Instruction, Parameter, EquivalenceLibrary\nfrom qiskit.circuit.annotated_operation import InverseModifier, ControlModifier, PowerModifier, _canonicalize_modifiers\nfrom qiskit.circuit.library import XGate, HGate, SGate, TGate, CXGate, CZGate, RZGate\nfrom qiskit.converters import circuit_to_dag, dag_to_circuit\nfrom qiskit.quantum_info import Operator\nfrom qiskit.transpiler.passes.optimization.optimize_annotated import OptimizeAnnotated\nfrom qiskit.transpiler.exceptions import TranspilerError\n\ndef _op_equiv(circ1, circ2, atol=1e-08):\n    \"\"\"Check that two circuits implement the same unitary up to global phase.\"\"\"\n    op1 = Operator(circ1)\n    op2 = Operator(circ2)\n    return op1.equiv(op2, atol=atol)\n\ndef test_init_defaults_top_level_only_s0_1():\n    \"\"\"With no target/basis_gates, pass is top-level only.\"\"\"\n    pass_ = OptimizeAnnotated()\n    assert pass_._target is None\n    assert pass_._equiv_lib is None\n    assert pass_._basis_gates is None\n    assert pass_._do_conjugate_reduction is True\n    assert pass_._top_level_only is True\n\ndef test_init_with_basis_gates_not_top_level_only_s0_2():\n    pass_ = OptimizeAnnotated(basis_gates=['x', 'cx'])\n    assert pass_._top_level_only is False\n    assert pass_._basis_gates == ['x', 'cx']\n    assert 'measure' in pass_._device_insts\n    assert 'x' in pass_._device_insts\n    assert 'cx' in pass_._device_insts\n\ndef test_init_recurse_false_forces_top_level_only_s0_3():\n    pass_ = OptimizeAnnotated(basis_gates=['x'], recurse=False)\n    assert pass_._top_level_only is True\n\ndef test_init_do_conjugate_reduction_flag_s0_4():\n    pass_ = OptimizeAnnotated(basis_gates=['x'], do_conjugate_reduction=False)\n    assert pass_._do_conjugate_reduction is False\n\ndef test_canonicalize_removes_empty_modifiers_s0_5():\n    \"\"\"AnnotatedOperation with modifiers that cancel should be replaced by base op.\"\"\"\n    qc = QuantumCircuit(1)\n    ann = AnnotatedOperation(XGate(), [InverseModifier(), InverseModifier()])\n    qc.append(ann, [0])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    new_dag, did = pass_._canonicalize(dag)\n    assert did is True\n    ops = list(new_dag.op_nodes())\n    assert len(ops) == 1\n    assert ops[0].op.name == 'x'\n\ndef test_canonicalize_flattens_nested_annotated_s0_6():\n    \"\"\"Nested AnnotatedOperations should be flattened into a single one.\"\"\"\n    qc = QuantumCircuit(1)\n    inner = AnnotatedOperation(XGate(), [InverseModifier()])\n    outer = AnnotatedOperation(inner, [InverseModifier()])\n    qc.append(outer, [0])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    new_dag, did = pass_._canonicalize(dag)\n    assert did is True\n    ops = list(new_dag.op_nodes())\n    assert len(ops) == 1\n    assert ops[0].op.name == 'x'\n\ndef test_canonicalize_keeps_nonempty_modifiers_s0_7():\n    qc = QuantumCircuit(1)\n    ann = AnnotatedOperation(XGate(), [InverseModifier()])\n    qc.append(ann, [0])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    new_dag, did = pass_._canonicalize(dag)\n    assert did is True\n    ops = list(new_dag.op_nodes())\n    assert len(ops) == 1\n    assert isinstance(ops[0].op, AnnotatedOperation)\n    assert ops[0].op.base_op.name == 'x'\n    assert len(ops[0].op.modifiers) == 1\n\ndef test_canonicalize_no_annotated_returns_false_s0_8():\n    qc = QuantumCircuit(1)\n    qc.x(0)\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    new_dag, did = pass_._canonicalize(dag)\n    assert did is False\n\ndef test_run_no_annotated_returns_same_dag_s0_9():\n    qc = QuantumCircuit(2)\n    qc.h(0)\n    qc.cx(0, 1)\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    out = pass_.run(dag)\n    assert out is dag\n\ndef test_run_canonicalizes_top_level_annotated_s0_10():\n    qc = QuantumCircuit(1)\n    ann = AnnotatedOperation(XGate(), [InverseModifier(), InverseModifier()])\n    qc.append(ann, [0])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    out = pass_.run(dag)\n    ops = list(out.op_nodes())\n    assert len(ops) == 1\n    assert ops[0].op.name == 'x'\n\ndef test_run_preserves_unitary_after_canonicalization_s0_11():\n    qc = QuantumCircuit(1)\n    ann = AnnotatedOperation(SGate(), [InverseModifier()])\n    qc.append(ann, [0])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    out = pass_.run(dag)\n    expected = QuantumCircuit(1)\n    expected.sdg(0)\n    assert _op_equiv(dag_to_circuit(out), expected)\n\ndef test_conjugate_decomposition_simple_s0_12():\n    \"\"\"Circuit X H X should decompose into front=X, back=X, middle=H.\"\"\"\n    qc = QuantumCircuit(1)\n    qc.x(0)\n    qc.h(0)\n    qc.x(0)\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result = pass_._conjugate_decomposition(dag)\n    assert result is not None\n    front, middle, back = result\n    front_ops = [n.op.name for n in front.op_nodes()]\n    back_ops = [n.op.name for n in back.op_nodes()]\n    middle_ops = [n.op.name for n in middle.op_nodes()]\n    assert front_ops == ['x']\n    assert back_ops == ['x']\n    assert middle_ops == ['h']\n\ndef test_conjugate_decomposition_no_match_returns_none_s0_13():\n    qc = QuantumCircuit(1)\n    qc.h(0)\n    qc.s(0)\n    qc.t(0)\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result = pass_._conjugate_decomposition(dag)\n    assert result is None\n\ndef test_conjugate_decomposition_empty_circuit_returns_none_s0_14():\n    qc = QuantumCircuit(1)\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result = pass_._conjugate_decomposition(dag)\n    assert result is None\n\ndef test_conjugate_decomposition_two_qubit_s0_15():\n    \"\"\"CX (H⊗H) CX should decompose with front=CX, back=CX, middle=H⊗H.\"\"\"\n    qc = QuantumCircuit(2)\n    qc.cx(0, 1)\n    qc.h(0)\n    qc.h(1)\n    qc.cx(0, 1)\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result = pass_._conjugate_decomposition(dag)\n    assert result is not None\n    front, middle, back = result\n    assert len(list(front.op_nodes())) == 1\n    assert len(list(back.op_nodes())) == 1\n    assert len(list(middle.op_nodes())) == 2\n\ndef test_conjugate_reduce_op_structure_s0_16():\n    \"\"\"Build a base op with definition X H X, then reduce an annotated version.\"\"\"\n    base = QuantumCircuit(1, name='base')\n    base.x(0)\n    base.h(0)\n    base.x(0)\n    base_gate = base.to_gate()\n    ann = AnnotatedOperation(base_gate, [InverseModifier()])\n    base_dag = circuit_to_dag(base_gate.definition, copy_operations=False)\n    pass_ = OptimizeAnnotated()\n    decomp = pass_._conjugate_decomposition(base_dag)\n    assert decomp is not None\n    new_op = pass_._conjugate_reduce_op(ann, decomp)\n    assert new_op.name == 'optimized'\n    assert new_op.num_qubits == 1\n    defn = new_op.definition\n    assert defn is not None\n    ann_ops = [inst for inst in defn.data if isinstance(inst.operation, AnnotatedOperation)]\n    assert len(ann_ops) == 1\n\ndef test_skip_definition_with_basis_gates_s0_17():\n    pass_ = OptimizeAnnotated(basis_gates=['x', 'cx'])\n    assert pass_._skip_definition(XGate()) is True\n    assert pass_._skip_definition(HGate()) is False\n\ndef test_skip_definition_with_equiv_lib_s0_18():\n    eq_lib = EquivalenceLibrary()\n    qc = QuantumCircuit(1)\n    qc.h(0)\n    eq_lib.add_equivalence(HGate(), qc)\n    pass_ = OptimizeAnnotated(equivalence_library=eq_lib, basis_gates=['x'])\n    assert pass_._skip_definition(HGate()) is True\n    assert pass_._skip_definition(XGate()) is True\n\ndef test_skip_definition_open_controlled_gate_s0_19():\n    \"\"\"Open-controlled gates should not be skipped even if in basis gates.\"\"\"\n    from qiskit.circuit.library import CXGate\n    open_cx = CXGate().control(1, ctrl_state=0)\n    pass_ = OptimizeAnnotated(basis_gates=['cx'])\n    assert pass_._skip_definition(open_cx) is False\n\ndef test_recursively_process_definitions_optimizes_inner_s0_20():\n    \"\"\"A gate whose definition contains a cancellable annotated op should be optimized.\"\"\"\n    inner_qc = QuantumCircuit(1, name='inner')\n    ann = AnnotatedOperation(XGate(), [InverseModifier(), InverseModifier()])\n    inner_qc.append(ann, [0])\n    gate = inner_qc.to_gate()\n    pass_ = OptimizeAnnotated(basis_gates=['x', 'h', 'cx'])\n    opt = pass_._recursively_process_definitions(gate)\n    assert opt is True\n    defn_ops = [inst.operation.name for inst in gate.definition.data]\n    assert defn_ops == ['x']\n\ndef test_recursively_process_definitions_annotated_op_s0_21():\n    \"\"\"AnnotatedOperation wrapping a gate with optimizable definition.\"\"\"\n    inner_qc = QuantumCircuit(1, name='inner')\n    ann = AnnotatedOperation(XGate(), [InverseModifier(), InverseModifier()])\n    inner_qc.append(ann, [0])\n    gate = inner_qc.to_gate()\n    ann_op = AnnotatedOperation(gate, [InverseModifier()])\n    pass_ = OptimizeAnnotated(basis_gates=['x', 'h', 'cx'])\n    opt = pass_._recursively_process_definitions(ann_op)\n    assert opt is True\n\ndef test_recursively_process_definitions_no_definition_raises_s0_22():\n    \"\"\"An op with no definition should raise TranspilerError.\"\"\"\n\n    class NoDefOp(Instruction):\n\n        def __init__(self):\n            super().__init__('nodef', 1, 0, [])\n    op = NoDefOp()\n    pass_ = OptimizeAnnotated(basis_gates=['x'])\n    with pytest.raises(TranspilerError):\n        pass_._recursively_process_definitions(op)\n\ndef test_recurse_no_change_returns_false_s0_23():\n    qc = QuantumCircuit(1)\n    qc.x(0)\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated(basis_gates=['x'])\n    new_dag, did = pass_._recurse(dag)\n    assert did is False\n\ndef test_conjugate_reduction_optimizes_annotated_s0_24():\n    \"\"\"AnnotatedOperation whose base has X H X definition should be reduced.\"\"\"\n    base_qc = QuantumCircuit(1, name='base')\n    base_qc.x(0)\n    base_qc.h(0)\n    base_qc.x(0)\n    base_gate = base_qc.to_gate()\n    ann = AnnotatedOperation(base_gate, [InverseModifier()])\n    qc = QuantumCircuit(1)\n    qc.append(ann, [0])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated(basis_gates=['x', 'h', 'cx'])\n    new_dag, did = pass_._conjugate_reduction(dag)\n    assert did is True\n    ops = list(new_dag.op_nodes())\n    assert len(ops) == 1\n    assert ops[0].op.name == 'optimized'\n\ndef test_conjugate_reduction_no_match_returns_false_s0_25():\n    base_qc = QuantumCircuit(1, name='base')\n    base_qc.h(0)\n    base_qc.s(0)\n    base_gate = base_qc.to_gate()\n    ann = AnnotatedOperation(base_gate, [InverseModifier()])\n    qc = QuantumCircuit(1)\n    qc.append(ann, [0])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated(basis_gates=['x', 'h', 'cx'])\n    new_dag, did = pass_._conjugate_reduction(dag)\n    assert did is False\n\ndef test_full_run_with_recursion_and_conjugate_reduction_s0_26():\n    \"\"\"End-to-end: annotated op with X H X base should be reduced.\"\"\"\n    base_qc = QuantumCircuit(1, name='base')\n    base_qc.x(0)\n    base_qc.h(0)\n    base_qc.x(0)\n    base_gate = base_qc.to_gate()\n    ann = AnnotatedOperation(base_gate, [InverseModifier()])\n    qc = QuantumCircuit(1)\n    qc.append(ann, [0])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated(basis_gates=['x', 'h', 'cx'])\n    out = pass_.run(dag)\n    ops = list(out.op_nodes())\n    assert len(ops) == 1\n    assert ops[0].op.name == 'optimized'\n\ndef test_full_run_preserves_unitary_s0_27():\n    \"\"\"The optimized circuit should be unitarily equivalent to the original.\"\"\"\n    base_qc = QuantumCircuit(1, name='base')\n    base_qc.x(0)\n    base_qc.h(0)\n    base_qc.x(0)\n    base_gate = base_qc.to_gate()\n    ann = AnnotatedOperation(base_gate, [InverseModifier()])\n    qc = QuantumCircuit(1)\n    qc.append(ann, [0])\n    original = qc.copy()\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated(basis_gates=['x', 'h', 'cx'])\n    out = pass_.run(dag)\n    out_circ = dag_to_circuit(out)\n    assert _op_equiv(original, out_circ)\n\ndef test_full_run_control_flow_recurse_s0_28():\n    \"\"\"Control flow blocks should be recursed into.\"\"\"\n    inner = QuantumCircuit(1, name='inner')\n    ann = AnnotatedOperation(XGate(), [InverseModifier(), InverseModifier()])\n    inner.append(ann, [0])\n    qc = QuantumCircuit(2, 1)\n    qc.h(0)\n    qc.if_test((qc.clbits[0], 1), inner, [1], [])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    out = pass_.run(dag)\n    for node in out.op_nodes():\n        if hasattr(node.op, 'blocks'):\n            for block in node.op.blocks:\n                block_ops = [inst.operation.name for inst in block.data]\n                assert 'annotated' not in block_ops\n\ndef test_full_run_top_level_only_skips_recursion_s0_29():\n    \"\"\"With no basis gates, recursion should not happen.\"\"\"\n    inner_qc = QuantumCircuit(1, name='inner')\n    ann = AnnotatedOperation(XGate(), [InverseModifier(), InverseModifier()])\n    inner_qc.append(ann, [0])\n    gate = inner_qc.to_gate()\n    qc = QuantumCircuit(1)\n    qc.append(gate, [0])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    out = pass_.run(dag)\n    defn_ops = [inst.operation.name for inst in gate.definition.data]\n    assert 'annotated' in defn_ops\n\ndef test_canonicalize_power_modifiers_s0_30():\n    \"\"\"Two power modifiers should combine multiplicatively.\"\"\"\n    qc = QuantumCircuit(1)\n    ann = AnnotatedOperation(XGate(), [PowerModifier(2), PowerModifier(3)])\n    qc.append(ann, [0])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    new_dag, did = pass_._canonicalize(dag)\n    assert did is True\n    ops = list(new_dag.op_nodes())\n    assert len(ops) == 1\n    pow_mods = [m for m in ops[0].op.modifiers if isinstance(m, PowerModifier)]\n    assert len(pow_mods) == 1\n    assert pow_mods[0].power == 6\n\ndef test_canonicalize_inverse_power_cancellation_s0_31():\n    \"\"\"InverseModifier + PowerModifier(-1) should cancel.\"\"\"\n    qc = QuantumCircuit(1)\n    ann = AnnotatedOperation(XGate(), [InverseModifier(), PowerModifier(-1)])\n    qc.append(ann, [0])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    new_dag, did = pass_._canonicalize(dag)\n    assert did is True\n    ops = list(new_dag.op_nodes())\n    assert len(ops) == 1\n    assert ops[0].op.name == 'x'\n\ndef test_run_empty_circuit_s0_32():\n    qc = QuantumCircuit(2)\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    out = pass_.run(dag)\n    assert len(list(out.op_nodes())) == 0\n\ndef test_run_multiple_annotated_ops_s0_33():\n    qc = QuantumCircuit(2)\n    ann1 = AnnotatedOperation(XGate(), [InverseModifier(), InverseModifier()])\n    ann2 = AnnotatedOperation(HGate(), [InverseModifier(), InverseModifier()])\n    qc.append(ann1, [0])\n    qc.append(ann2, [1])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    out = pass_.run(dag)\n    ops = [n.op.name for n in out.op_nodes()]\n    assert 'x' in ops\n    assert 'h' in ops\n    assert 'annotated' not in ops\n\ndef test_conjugate_decomposition_global_phase_zero_s0_34():\n    \"\"\"Front and back circuits should have zero global phase.\"\"\"\n    qc = QuantumCircuit(1)\n    qc.x(0)\n    qc.h(0)\n    qc.x(0)\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result = pass_._conjugate_decomposition(dag)\n    assert result is not None\n    front, middle, back = result\n    assert front.global_phase == 0\n    assert back.global_phase == 0\n\ndef test_conjugate_decomposition_preserves_middle_s0_35():\n    \"\"\"Middle circuit should contain the non-conjugate part.\"\"\"\n    qc = QuantumCircuit(1)\n    qc.x(0)\n    qc.h(0)\n    qc.s(0)\n    qc.x(0)\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result = pass_._conjugate_decomposition(dag)\n    assert result is not None\n    front, middle, back = result\n    middle_ops = [n.op.name for n in middle.op_nodes()]\n    assert 'h' in middle_ops\n    assert 's' in middle_ops\n\n# === Segment 1 ===\nimport numpy as np\nimport pytest\nfrom qiskit import QuantumCircuit, QuantumRegister\nfrom qiskit.circuit import AnnotatedOperation, Gate, Instruction, Parameter, EquivalenceLibrary\nfrom qiskit.circuit.annotated_operation import InverseModifier, ControlModifier, PowerModifier, _canonicalize_modifiers\nfrom qiskit.circuit.library import XGate, HGate, SGate, TGate, CXGate, CZGate, RZGate\nfrom qiskit.converters import circuit_to_dag, dag_to_circuit\nfrom qiskit.quantum_info import Operator\nfrom qiskit.transpiler.passes.optimization.optimize_annotated import OptimizeAnnotated\nfrom qiskit.transpiler.exceptions import TranspilerError\n\ndef _op_equiv_s1(circ1, circ2, atol=1e-08):\n    \"\"\"Check that two circuits implement the same unitary up to global phase.\"\"\"\n    op1 = Operator(circ1)\n    op2 = Operator(circ2)\n    return op1.equiv(op2, atol=atol)\n\ndef test_recurse_optimizes_gate_definitions_s1_1():\n    inner_qc = QuantumCircuit(1, name='inner')\n    ann = AnnotatedOperation(XGate(), [InverseModifier(), InverseModifier()])\n    inner_qc.append(ann, [0])\n    gate = inner_qc.to_gate()\n    qc = QuantumCircuit(1)\n    qc.append(gate, [0])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated(basis_gates=['x', 'h', 'cx'])\n    new_dag, did = pass_._recurse(dag)\n    assert did is True\n    new_circ = dag_to_circuit(new_dag)\n    new_gate = new_circ.data[0].operation\n    defn_ops = [inst.operation.name for inst in new_gate.definition.data]\n    assert defn_ops == ['x']\n\ndef test_canonicalize_control_modifiers_s1_2():\n    \"\"\"Two control modifiers should combine into a single control with doubled count.\"\"\"\n    qc = QuantumCircuit(3)\n    ann = AnnotatedOperation(XGate(), [ControlModifier(1), ControlModifier(1)])\n    qc.append(ann, [0, 1, 2])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    new_dag, did = pass_._canonicalize(dag)\n    assert did is True\n    ops = list(new_dag.op_nodes())\n    assert len(ops) == 1\n    assert isinstance(ops[0].op, AnnotatedOperation)\n    ctrl_mods = [m for m in ops[0].op.modifiers if isinstance(m, ControlModifier)]\n    assert len(ctrl_mods) == 1\n    assert ctrl_mods[0].num_ctrl_qubits == 2\n\n# === Segment 2 ===\nimport numpy as np\nimport pytest\nfrom qiskit import QuantumCircuit, QuantumRegister\nfrom qiskit.circuit import AnnotatedOperation, Gate, Instruction, Parameter, EquivalenceLibrary\nfrom qiskit.circuit.annotated_operation import InverseModifier, ControlModifier, PowerModifier, _canonicalize_modifiers\nfrom qiskit.circuit.library import XGate, HGate, SGate, TGate, CXGate, CZGate, RZGate\nfrom qiskit.converters import circuit_to_dag, dag_to_circuit\nfrom qiskit.quantum_info import Operator\nfrom qiskit.transpiler.passes.optimization.optimize_annotated import OptimizeAnnotated\nfrom qiskit.transpiler.exceptions import TranspilerError\n\ndef _op_equiv_s2(circ1, circ2, atol=1e-08):\n    op1 = Operator(circ1)\n    op2 = Operator(circ2)\n    return op1.equiv(op2, atol=atol)\n\ndef test_conjugate_decomposition_returns_none_for_no_inverse_pair_s2_1():\n    \"\"\"A circuit with no inverse pair at front/back should return None.\"\"\"\n    qc = QuantumCircuit(2)\n    qc.h(0)\n    qc.cx(0, 1)\n    qc.t(1)\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result = pass_._conjugate_decomposition(dag)\n    assert result is None\n\ndef test_conjugate_decomposition_simple_inverse_pair_s2_2():\n    \"\"\"Circuit S -- H -- Sdg should decompose into P=S, Q=H, R=Sdg.\"\"\"\n    qc = QuantumCircuit(1)\n    qc.s(0)\n    qc.h(0)\n    qc.sdg(0)\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result = pass_._conjugate_decomposition(dag)\n    assert result is not None\n    p_dag, q_dag, r_dag = result\n    p_circ = dag_to_circuit(p_dag)\n    r_circ = dag_to_circuit(r_dag)\n    combined = p_circ.compose(r_circ)\n    assert _op_equiv_s2(combined, QuantumCircuit(1))\n    q_circ = dag_to_circuit(q_dag)\n    assert _op_equiv_s2(q_circ, QuantumCircuit(1).compose(HGate()))\n\ndef test_conjugate_decomposition_multiple_inverse_pairs_s2_3():\n    \"\"\"Circuit with multiple inverse pairs at front and back.\"\"\"\n    qc = QuantumCircuit(1)\n    qc.s(0)\n    qc.t(0)\n    qc.h(0)\n    qc.tdg(0)\n    qc.sdg(0)\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result = pass_._conjugate_decomposition(dag)\n    assert result is not None\n    p_dag, q_dag, r_dag = result\n    p_circ = dag_to_circuit(p_dag)\n    r_circ = dag_to_circuit(r_dag)\n    combined = p_circ.compose(r_circ)\n    assert _op_equiv_s2(combined, QuantumCircuit(1))\n    full = p_circ.compose(dag_to_circuit(q_dag)).compose(r_circ)\n    assert _op_equiv_s2(full, qc)\n\ndef test_conjugate_decomposition_asymmetric_inverse_pairs_s2_4():\n    \"\"\"Front has more inverse pairs than back (or vice versa).\"\"\"\n    qc = QuantumCircuit(1)\n    qc.s(0)\n    qc.s(0)\n    qc.h(0)\n    qc.sdg(0)\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result = pass_._conjugate_decomposition(dag)\n    assert result is not None\n    p_dag, q_dag, r_dag = result\n    p_circ = dag_to_circuit(p_dag)\n    r_circ = dag_to_circuit(r_dag)\n    combined = p_circ.compose(r_circ)\n    assert _op_equiv_s2(combined, QuantumCircuit(1))\n    full = p_circ.compose(dag_to_circuit(q_dag)).compose(r_circ)\n    assert _op_equiv_s2(full, qc)\n\ndef test_conjugate_decomposition_two_qubit_inverse_pair_s2_5():\n    \"\"\"Two-qubit circuit with CX -- H -- CX inverse pair.\"\"\"\n    qc = QuantumCircuit(2)\n    qc.cx(0, 1)\n    qc.h(0)\n    qc.cx(0, 1)\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result = pass_._conjugate_decomposition(dag)\n    assert result is not None\n    p_dag, q_dag, r_dag = result\n    p_circ = dag_to_circuit(p_dag)\n    r_circ = dag_to_circuit(r_dag)\n    combined = p_circ.compose(r_circ)\n    assert _op_equiv_s2(combined, QuantumCircuit(2))\n    full = p_circ.compose(dag_to_circuit(q_dag)).compose(r_circ)\n    assert _op_equiv_s2(full, qc)\n\ndef test_conjugate_decomposition_self_inverse_gate_s2_6():\n    \"\"\"Circuit H -- X -- H: H is self-inverse, so P=H, Q=X, R=H.\"\"\"\n    qc = QuantumCircuit(1)\n    qc.h(0)\n    qc.x(0)\n    qc.h(0)\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result = pass_._conjugate_decomposition(dag)\n    assert result is not None\n    p_dag, q_dag, r_dag = result\n    p_circ = dag_to_circuit(p_dag)\n    r_circ = dag_to_circuit(r_dag)\n    combined = p_circ.compose(r_circ)\n    assert _op_equiv_s2(combined, QuantumCircuit(1))\n    full = p_circ.compose(dag_to_circuit(q_dag)).compose(r_circ)\n    assert _op_equiv_s2(full, qc)\n\ndef test_conjugate_decomposition_empty_circuit_s2_7():\n    \"\"\"Empty circuit should return None (no inverse pairs).\"\"\"\n    qc = QuantumCircuit(1)\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result = pass_._conjugate_decomposition(dag)\n    assert result is None\n\ndef test_conjugate_decomposition_single_gate_s2_8():\n    \"\"\"Single gate circuit should return None.\"\"\"\n    qc = QuantumCircuit(1)\n    qc.h(0)\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result = pass_._conjugate_decomposition(dag)\n    assert result is None\n\ndef test_run_conjugate_reduction_simple_s2_9():\n    \"\"\"Run pass on S-H-Sdg circuit with conjugate reduction enabled.\"\"\"\n    qc = QuantumCircuit(1)\n    qc.s(0)\n    qc.h(0)\n    qc.sdg(0)\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated(do_conjugate_reduction=True)\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv_s2(result_circ, qc)\n\ndef test_run_conjugate_reduction_disabled_s2_10():\n    \"\"\"Run pass with conjugate reduction disabled.\"\"\"\n    qc = QuantumCircuit(1)\n    qc.s(0)\n    qc.h(0)\n    qc.sdg(0)\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated(do_conjugate_reduction=False)\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv_s2(result_circ, qc)\n\ndef test_run_with_annotated_operation_s2_11():\n    \"\"\"Run pass on circuit containing AnnotatedOperation.\"\"\"\n    qc = QuantumCircuit(1)\n    qc.append(AnnotatedOperation(SGate(), [InverseModifier()]), [0])\n    qc.h(0)\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv_s2(result_circ, qc)\n\ndef test_run_with_annotated_power_s2_12():\n    \"\"\"Run pass on circuit with PowerModifier.\"\"\"\n    qc = QuantumCircuit(1)\n    qc.append(AnnotatedOperation(TGate(), [PowerModifier(2)]), [0])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv_s2(result_circ, qc)\n\ndef test_run_with_annotated_control_s2_13():\n    \"\"\"Run pass on circuit with ControlModifier.\"\"\"\n    qc = QuantumCircuit(2)\n    qc.append(AnnotatedOperation(XGate(), [ControlModifier(1)]), [0, 1])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv_s2(result_circ, qc)\n\ndef test_run_with_basis_gates_s2_14():\n    \"\"\"Run pass with basis_gates specified (triggers recursion).\"\"\"\n    qc = QuantumCircuit(1)\n    qc.append(AnnotatedOperation(SGate(), [InverseModifier()]), [0])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated(basis_gates=['u', 'cx'])\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv_s2(result_circ, qc)\n\ndef test_run_with_recurse_false_s2_15():\n    \"\"\"Run pass with recurse=False.\"\"\"\n    qc = QuantumCircuit(1)\n    qc.append(AnnotatedOperation(SGate(), [InverseModifier()]), [0])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated(basis_gates=['u', 'cx'], recurse=False)\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv_s2(result_circ, qc)\n\ndef test_run_conjugate_reduction_multiple_pairs_s2_16():\n    \"\"\"Run pass on circuit with multiple inverse pairs.\"\"\"\n    qc = QuantumCircuit(1)\n    qc.s(0)\n    qc.t(0)\n    qc.h(0)\n    qc.tdg(0)\n    qc.sdg(0)\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated(do_conjugate_reduction=True)\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv_s2(result_circ, qc)\n\ndef test_run_conjugate_reduction_two_qubits_s2_17():\n    \"\"\"Run pass on two-qubit circuit with CX inverse pair.\"\"\"\n    qc = QuantumCircuit(2)\n    qc.cx(0, 1)\n    qc.h(0)\n    qc.cx(0, 1)\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated(do_conjugate_reduction=True)\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv_s2(result_circ, qc)\n\ndef test_run_no_conjugate_reduction_no_inverse_s2_18():\n    \"\"\"Run pass on circuit with no inverse pairs.\"\"\"\n    qc = QuantumCircuit(2)\n    qc.h(0)\n    qc.cx(0, 1)\n    qc.t(1)\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated(do_conjugate_reduction=True)\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv_s2(result_circ, qc)\n\ndef test_run_annotated_with_definition_and_basis_s2_19():\n    \"\"\"AnnotatedOperation wrapping a gate with definition, with basis_gates.\"\"\"\n    qc_inner = QuantumCircuit(2, name='mygate')\n    qc_inner.cx(0, 1)\n    qc_inner.h(0)\n    gate = qc_inner.to_gate()\n    qc = QuantumCircuit(2)\n    qc.append(AnnotatedOperation(gate, [InverseModifier()]), [0, 1])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated(basis_gates=['u', 'cx'])\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv_s2(result_circ, qc)\n\ndef test_run_annotated_nested_modifiers_s2_20():\n    \"\"\"AnnotatedOperation with multiple modifiers.\"\"\"\n    qc = QuantumCircuit(2)\n    qc.append(AnnotatedOperation(SGate(), [InverseModifier(), ControlModifier(1)]), [0, 1])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv_s2(result_circ, qc)\n\ndef test_run_annotated_power_inverse_s2_21():\n    \"\"\"AnnotatedOperation with PowerModifier and InverseModifier.\"\"\"\n    qc = QuantumCircuit(1)\n    qc.append(AnnotatedOperation(TGate(), [PowerModifier(3), InverseModifier()]), [0])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv_s2(result_circ, qc)\n\ndef test_run_annotated_self_inverse_control_s2_22():\n    \"\"\"AnnotatedOperation with self-inverse gate and control.\"\"\"\n    qc = QuantumCircuit(2)\n    qc.append(AnnotatedOperation(XGate(), [ControlModifier(1)]), [0, 1])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv_s2(result_circ, qc)\n\ndef test_run_annotated_self_inverse_inverse_s2_23():\n    \"\"\"AnnotatedOperation with self-inverse gate and inverse modifier.\"\"\"\n    qc = QuantumCircuit(1)\n    qc.append(AnnotatedOperation(XGate(), [InverseModifier()]), [0])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv_s2(result_circ, qc)\n\ndef test_run_annotated_power_zero_s2_24():\n    \"\"\"AnnotatedOperation with PowerModifier(0) should be identity.\"\"\"\n    qc = QuantumCircuit(1)\n    qc.append(AnnotatedOperation(TGate(), [PowerModifier(0)]), [0])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv_s2(result_circ, qc)\n\ndef test_run_annotated_power_one_s2_25():\n    \"\"\"AnnotatedOperation with PowerModifier(1) should be the gate itself.\"\"\"\n    qc = QuantumCircuit(1)\n    qc.append(AnnotatedOperation(TGate(), [PowerModifier(1)]), [0])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv_s2(result_circ, qc)\n\ndef test_run_annotated_control_zero_s2_26():\n    \"\"\"AnnotatedOperation with ControlModifier(0) should be the gate itself.\"\"\"\n    qc = QuantumCircuit(1)\n    qc.append(AnnotatedOperation(XGate(), [ControlModifier(0)]), [0])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv_s2(result_circ, qc)\n\ndef test_run_annotated_control_two_s2_27():\n    \"\"\"AnnotatedOperation with ControlModifier(2) should be Toffoli-like.\"\"\"\n    qc = QuantumCircuit(3)\n    qc.append(AnnotatedOperation(XGate(), [ControlModifier(2)]), [0, 1, 2])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv_s2(result_circ, qc)\n\ndef test_run_annotated_inverse_power_s2_28():\n    \"\"\"AnnotatedOperation with InverseModifier and PowerModifier.\"\"\"\n    qc = QuantumCircuit(1)\n    qc.append(AnnotatedOperation(SGate(), [InverseModifier(), PowerModifier(2)]), [0])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv_s2(result_circ, qc)\n\ndef test_run_annotated_control_inverse_s2_29():\n    \"\"\"AnnotatedOperation with ControlModifier and InverseModifier.\"\"\"\n    qc = QuantumCircuit(2)\n    qc.append(AnnotatedOperation(SGate(), [ControlModifier(1), InverseModifier()]), [0, 1])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv_s2(result_circ, qc)\n\ndef test_run_annotated_control_power_s2_30():\n    \"\"\"AnnotatedOperation with ControlModifier and PowerModifier.\"\"\"\n    qc = QuantumCircuit(2)\n    qc.append(AnnotatedOperation(TGate(), [ControlModifier(1), PowerModifier(2)]), [0, 1])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv_s2(result_circ, qc)\n\ndef test_run_annotated_all_modifiers_s2_31():\n    \"\"\"AnnotatedOperation with all three modifier types.\"\"\"\n    qc = QuantumCircuit(2)\n    qc.append(AnnotatedOperation(TGate(), [ControlModifier(1), PowerModifier(2), InverseModifier()]), [0, 1])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv_s2(result_circ, qc)\n\ndef test_run_annotated_self_inverse_all_modifiers_s2_32():\n    \"\"\"AnnotatedOperation with self-inverse gate and all modifiers.\"\"\"\n    qc = QuantumCircuit(2)\n    qc.append(AnnotatedOperation(XGate(), [ControlModifier(1), PowerModifier(2), InverseModifier()]), [0, 1])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv_s2(result_circ, qc)\n\ndef test_run_annotated_self_inverse_power_even_s2_33():\n    \"\"\"Self-inverse gate with even power should be identity.\"\"\"\n    qc = QuantumCircuit(1)\n    qc.append(AnnotatedOperation(XGate(), [PowerModifier(2)]), [0])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv_s2(result_circ, qc)\n\ndef test_run_annotated_self_inverse_power_odd_s2_34():\n    \"\"\"Self-inverse gate with odd power should be the gate itself.\"\"\"\n    qc = QuantumCircuit(1)\n    qc.append(AnnotatedOperation(XGate(), [PowerModifier(3)]), [0])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv_s2(result_circ, qc)\n\ndef test_run_annotated_self_inverse_control_power_s2_35():\n    \"\"\"Self-inverse gate with control and power.\"\"\"\n    qc = QuantumCircuit(2)\n    qc.append(AnnotatedOperation(XGate(), [ControlModifier(1), PowerModifier(2)]), [0, 1])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv_s2(result_circ, qc)\n\ndef test_run_annotated_self_inverse_control_inverse_s2_36():\n    \"\"\"Self-inverse gate with control and inverse.\"\"\"\n    qc = QuantumCircuit(2)\n    qc.append(AnnotatedOperation(XGate(), [ControlModifier(1), InverseModifier()]), [0, 1])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv_s2(result_circ, qc)\n\ndef test_run_annotated_self_inverse_control_power_inverse_s2_37():\n    \"\"\"Self-inverse gate with control, power, and inverse.\"\"\"\n    qc = QuantumCircuit(2)\n    qc.append(AnnotatedOperation(XGate(), [ControlModifier(1), PowerModifier(2), InverseModifier()]), [0, 1])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv_s2(result_circ, qc)\n\ndef test_run_annotated_self_inverse_control_power_odd_s2_38():\n    \"\"\"Self-inverse gate with control and odd power.\"\"\"\n    qc = QuantumCircuit(2)\n    qc.append(AnnotatedOperation(XGate(), [ControlModifier(1), PowerModifier(3)]), [0, 1])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv_s2(result_circ, qc)\n\ndef test_run_annotated_self_inverse_control_power_odd_inverse_s2_39():\n    \"\"\"Self-inverse gate with control, odd power, and inverse.\"\"\"\n    qc = QuantumCircuit(2)\n    qc.append(AnnotatedOperation(XGate(), [ControlModifier(1), PowerModifier(3), InverseModifier()]), [0, 1])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv_s2(result_circ, qc)\n\ndef test_run_annotated_self_inverse_control_power_zero_s2_40():\n    \"\"\"Self-inverse gate with control and zero power.\"\"\"\n    qc = QuantumCircuit(2)\n    qc.append(AnnotatedOperation(XGate(), [ControlModifier(1), PowerModifier(0)]), [0, 1])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv_s2(result_circ, qc)\n\ndef test_run_annotated_self_inverse_control_power_zero_inverse_s2_41():\n    \"\"\"Self-inverse gate with control, zero power, and inverse.\"\"\"\n    qc = QuantumCircuit(2)\n    qc.append(AnnotatedOperation(XGate(), [ControlModifier(1), PowerModifier(0), InverseModifier()]), [0, 1])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv_s2(result_circ, qc)\n\ndef test_run_annotated_self_inverse_control_power_one_s2_42():\n    \"\"\"Self-inverse gate with control and power one.\"\"\"\n    qc = QuantumCircuit(2)\n    qc.append(AnnotatedOperation(XGate(), [ControlModifier(1), PowerModifier(1)]), [0, 1])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv_s2(result_circ, qc)\n\ndef test_run_annotated_self_inverse_control_power_one_inverse_s2_43():\n    \"\"\"Self-inverse gate with control, power one, and inverse.\"\"\"\n    qc = QuantumCircuit(2)\n    qc.append(AnnotatedOperation(XGate(), [ControlModifier(1), PowerModifier(1), InverseModifier()]), [0, 1])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv_s2(result_circ, qc)\n\ndef test_run_annotated_self_inverse_control_power_negative_s2_44():\n    \"\"\"Self-inverse gate with control and negative power.\"\"\"\n    qc = QuantumCircuit(2)\n    qc.append(AnnotatedOperation(XGate(), [ControlModifier(1), PowerModifier(-1)]), [0, 1])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv_s2(result_circ, qc)\n\ndef test_run_annotated_self_inverse_control_power_negative_inverse_s2_45():\n    \"\"\"Self-inverse gate with control, negative power, and inverse.\"\"\"\n    qc = QuantumCircuit(2)\n    qc.append(AnnotatedOperation(XGate(), [ControlModifier(1), PowerModifier(-1), InverseModifier()]), [0, 1])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv_s2(result_circ, qc)\n\ndef test_run_annotated_self_inverse_control_power_negative_odd_s2_46():\n    \"\"\"Self-inverse gate with control and negative odd power.\"\"\"\n    qc = QuantumCircuit(2)\n    qc.append(AnnotatedOperation(XGate(), [ControlModifier(1), PowerModifier(-3)]), [0, 1])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv_s2(result_circ, qc)\n\ndef test_run_annotated_self_inverse_control_power_negative_odd_inverse_s2_47():\n    \"\"\"Self-inverse gate with control, negative odd power, and inverse.\"\"\"\n    qc = QuantumCircuit(2)\n    qc.append(AnnotatedOperation(XGate(), [ControlModifier(1), PowerModifier(-3), InverseModifier()]), [0, 1])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv_s2(result_circ, qc)\n\ndef test_run_annotated_self_inverse_control_power_negative_even_s2_48():\n    \"\"\"Self-inverse gate with control and negative even power.\"\"\"\n    qc = QuantumCircuit(2)\n    qc.append(AnnotatedOperation(XGate(), [ControlModifier(1), PowerModifier(-2)]), [0, 1])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv_s2(result_circ, qc)\n\ndef test_run_annotated_self_inverse_control_power_negative_even_inverse_s2_49():\n    \"\"\"Self-inverse gate with control, negative even power, and inverse.\"\"\"\n    qc = QuantumCircuit(2)\n    qc.append(AnnotatedOperation(XGate(), [ControlModifier(1), PowerModifier(-2), InverseModifier()]), [0, 1])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv_s2(result_circ, qc)\n",
+  "base_test_names": [
+    "test_canonicalize_control_modifiers_s1_2",
+    "test_canonicalize_flattens_nested_annotated_s0_6",
+    "test_canonicalize_inverse_power_cancellation_s0_31",
+    "test_canonicalize_keeps_nonempty_modifiers_s0_7",
+    "test_canonicalize_no_annotated_returns_false_s0_8",
+    "test_canonicalize_power_modifiers_s0_30",
+    "test_canonicalize_removes_empty_modifiers_s0_5",
+    "test_conjugate_decomposition_asymmetric_inverse_pairs_s2_4",
+    "test_conjugate_decomposition_empty_circuit_returns_none_s0_14",
+    "test_conjugate_decomposition_empty_circuit_s2_7",
+    "test_conjugate_decomposition_global_phase_zero_s0_34",
+    "test_conjugate_decomposition_multiple_inverse_pairs_s2_3",
+    "test_conjugate_decomposition_no_match_returns_none_s0_13",
+    "test_conjugate_decomposition_preserves_middle_s0_35",
+    "test_conjugate_decomposition_returns_none_for_no_inverse_pair_s2_1",
+    "test_conjugate_decomposition_self_inverse_gate_s2_6",
+    "test_conjugate_decomposition_simple_inverse_pair_s2_2",
+    "test_conjugate_decomposition_simple_s0_12",
+    "test_conjugate_decomposition_single_gate_s2_8",
+    "test_conjugate_decomposition_two_qubit_inverse_pair_s2_5",
+    "test_conjugate_decomposition_two_qubit_s0_15",
+    "test_conjugate_reduce_op_structure_s0_16",
+    "test_conjugate_reduction_no_match_returns_false_s0_25",
+    "test_conjugate_reduction_optimizes_annotated_s0_24",
+    "test_full_run_control_flow_recurse_s0_28",
+    "test_full_run_preserves_unitary_s0_27",
+    "test_full_run_top_level_only_skips_recursion_s0_29",
+    "test_full_run_with_recursion_and_conjugate_reduction_s0_26",
+    "test_init_defaults_top_level_only_s0_1",
+    "test_init_do_conjugate_reduction_flag_s0_4",
+    "test_init_recurse_false_forces_top_level_only_s0_3",
+    "test_init_with_basis_gates_not_top_level_only_s0_2",
+    "test_recurse_no_change_returns_false_s0_23",
+    "test_recurse_optimizes_gate_definitions_s1_1",
+    "test_recursively_process_definitions_annotated_op_s0_21",
+    "test_recursively_process_definitions_no_definition_raises_s0_22",
+    "test_recursively_process_definitions_optimizes_inner_s0_20",
+    "test_run_annotated_all_modifiers_s2_31",
+    "test_run_annotated_control_inverse_s2_29",
+    "test_run_annotated_control_power_s2_30",
+    "test_run_annotated_control_two_s2_27",
+    "test_run_annotated_control_zero_s2_26",
+    "test_run_annotated_inverse_power_s2_28",
+    "test_run_annotated_nested_modifiers_s2_20",
+    "test_run_annotated_power_inverse_s2_21",
+    "test_run_annotated_power_one_s2_25",
+    "test_run_annotated_power_zero_s2_24",
+    "test_run_annotated_self_inverse_all_modifiers_s2_32",
+    "test_run_annotated_self_inverse_control_inverse_s2_36",
+    "test_run_annotated_self_inverse_control_power_inverse_s2_37",
+    "test_run_annotated_self_inverse_control_power_negative_even_inverse_s2_49",
+    "test_run_annotated_self_inverse_control_power_negative_even_s2_48",
+    "test_run_annotated_self_inverse_control_power_negative_inverse_s2_45",
+    "test_run_annotated_self_inverse_control_power_negative_odd_inverse_s2_47",
+    "test_run_annotated_self_inverse_control_power_negative_odd_s2_46",
+    "test_run_annotated_self_inverse_control_power_negative_s2_44",
+    "test_run_annotated_self_inverse_control_power_odd_inverse_s2_39",
+    "test_run_annotated_self_inverse_control_power_odd_s2_38",
+    "test_run_annotated_self_inverse_control_power_one_inverse_s2_43",
+    "test_run_annotated_self_inverse_control_power_one_s2_42",
+    "test_run_annotated_self_inverse_control_power_s2_35",
+    "test_run_annotated_self_inverse_control_power_zero_inverse_s2_41",
+    "test_run_annotated_self_inverse_control_power_zero_s2_40",
+    "test_run_annotated_self_inverse_control_s2_22",
+    "test_run_annotated_self_inverse_inverse_s2_23",
+    "test_run_annotated_self_inverse_power_even_s2_33",
+    "test_run_annotated_self_inverse_power_odd_s2_34",
+    "test_run_annotated_with_definition_and_basis_s2_19",
+    "test_run_canonicalizes_top_level_annotated_s0_10",
+    "test_run_conjugate_reduction_disabled_s2_10",
+    "test_run_conjugate_reduction_multiple_pairs_s2_16",
+    "test_run_conjugate_reduction_simple_s2_9",
+    "test_run_conjugate_reduction_two_qubits_s2_17",
+    "test_run_empty_circuit_s0_32",
+    "test_run_multiple_annotated_ops_s0_33",
+    "test_run_no_annotated_returns_same_dag_s0_9",
+    "test_run_no_conjugate_reduction_no_inverse_s2_18",
+    "test_run_preserves_unitary_after_canonicalization_s0_11",
+    "test_run_with_annotated_control_s2_13",
+    "test_run_with_annotated_operation_s2_11",
+    "test_run_with_annotated_power_s2_12",
+    "test_run_with_basis_gates_s2_14",
+    "test_run_with_recurse_false_s2_15",
+    "test_skip_definition_open_controlled_gate_s0_19",
+    "test_skip_definition_with_basis_gates_s0_17",
+    "test_skip_definition_with_equiv_lib_s0_18"
+  ],
+  "accepted_snippets": [
+    "import numpy as np\n\nimport pytest\n\nfrom qiskit import QuantumCircuit, QuantumRegister\n\nfrom qiskit.circuit import (\n    AnnotatedOperation,\n    Gate,\n    Instruction,\n    Parameter,\n    EquivalenceLibrary,\n)\n\nfrom qiskit.circuit.annotated_operation import (\n    InverseModifier,\n    ControlModifier,\n    PowerModifier,\n    _canonicalize_modifiers,\n)\n\nfrom qiskit.circuit.library import XGate, HGate, SGate, TGate, CXGate, CZGate, RZGate\n\nfrom qiskit.converters import circuit_to_dag, dag_to_circuit\n\nfrom qiskit.quantum_info import Operator\n\nfrom qiskit.transpiler.passes.optimization.optimize_annotated import OptimizeAnnotated\n\nfrom qiskit.transpiler.exceptions import TranspilerError\n\ndef _op_equiv(circ1, circ2, atol=1e-8):\n    \"\"\"Check that two circuits implement the same unitary up to global phase.\"\"\"\n    op1 = Operator(circ1)\n    op2 = Operator(circ2)\n    return op1.equiv(op2, atol=atol)\n\ndef test_init_defaults_top_level_only():\n    \"\"\"With no target/basis_gates, pass is top-level only.\"\"\"\n    pass_ = OptimizeAnnotated()\n    assert pass_._target is None\n    assert pass_._equiv_lib is None\n    assert pass_._basis_gates is None\n    assert pass_._do_conjugate_reduction is True\n    assert pass_._top_level_only is True\n\ndef test_init_with_basis_gates_not_top_level_only():\n    pass_ = OptimizeAnnotated(basis_gates=[\"x\", \"cx\"])\n    assert pass_._top_level_only is False\n    assert pass_._basis_gates == [\"x\", \"cx\"]\n    # device insts should include basic insts plus basis gates\n    assert \"measure\" in pass_._device_insts\n    assert \"x\" in pass_._device_insts\n    assert \"cx\" in pass_._device_insts\n\ndef test_init_recurse_false_forces_top_level_only():\n    pass_ = OptimizeAnnotated(basis_gates=[\"x\"], recurse=False)\n    assert pass_._top_level_only is True\n\ndef test_init_do_conjugate_reduction_flag():\n    pass_ = OptimizeAnnotated(basis_gates=[\"x\"], do_conjugate_reduction=False)\n    assert pass_._do_conjugate_reduction is False\n\ndef test_canonicalize_removes_empty_modifiers():\n    \"\"\"AnnotatedOperation with modifiers that cancel should be replaced by base op.\"\"\"\n    qc = QuantumCircuit(1)\n    # InverseModifier twice cancels\n    ann = AnnotatedOperation(XGate(), [InverseModifier(), InverseModifier()])\n    qc.append(ann, [0])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    new_dag, did = pass_._canonicalize(dag)\n    assert did is True\n    ops = list(new_dag.op_nodes())\n    assert len(ops) == 1\n    assert ops[0].op.name == \"x\"\n\ndef test_canonicalize_flattens_nested_annotated():\n    \"\"\"Nested AnnotatedOperations should be flattened into a single one.\"\"\"\n    qc = QuantumCircuit(1)\n    inner = AnnotatedOperation(XGate(), [InverseModifier()])\n    outer = AnnotatedOperation(inner, [InverseModifier()])\n    qc.append(outer, [0])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    new_dag, did = pass_._canonicalize(dag)\n    assert did is True\n    ops = list(new_dag.op_nodes())\n    assert len(ops) == 1\n    # Two inverses cancel -> base op X\n    assert ops[0].op.name == \"x\"\n\ndef test_canonicalize_keeps_nonempty_modifiers():\n    qc = QuantumCircuit(1)\n    ann = AnnotatedOperation(XGate(), [InverseModifier()])\n    qc.append(ann, [0])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    new_dag, did = pass_._canonicalize(dag)\n    assert did is True\n    ops = list(new_dag.op_nodes())\n    assert len(ops) == 1\n    assert isinstance(ops[0].op, AnnotatedOperation)\n    assert ops[0].op.base_op.name == \"x\"\n    assert len(ops[0].op.modifiers) == 1\n\ndef test_canonicalize_no_annotated_returns_false():\n    qc = QuantumCircuit(1)\n    qc.x(0)\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    new_dag, did = pass_._canonicalize(dag)\n    assert did is False\n\ndef test_run_no_annotated_returns_same_dag():\n    qc = QuantumCircuit(2)\n    qc.h(0)\n    qc.cx(0, 1)\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    out = pass_.run(dag)\n    assert out is dag\n\ndef test_run_canonicalizes_top_level_annotated():\n    qc = QuantumCircuit(1)\n    ann = AnnotatedOperation(XGate(), [InverseModifier(), InverseModifier()])\n    qc.append(ann, [0])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    out = pass_.run(dag)\n    ops = list(out.op_nodes())\n    assert len(ops) == 1\n    assert ops[0].op.name == \"x\"\n\ndef test_run_preserves_unitary_after_canonicalization():\n    qc = QuantumCircuit(1)\n    ann = AnnotatedOperation(SGate(), [InverseModifier()])\n    qc.append(ann, [0])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    out = pass_.run(dag)\n    # S^-1 = Sdg\n    expected = QuantumCircuit(1)\n    expected.sdg(0)\n    assert _op_equiv(dag_to_circuit(out), expected)\n\ndef test_conjugate_decomposition_simple():\n    \"\"\"Circuit X H X should decompose into front=X, back=X, middle=H.\"\"\"\n    qc = QuantumCircuit(1)\n    qc.x(0)\n    qc.h(0)\n    qc.x(0)\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result = pass_._conjugate_decomposition(dag)\n    assert result is not None\n    front, middle, back = result\n    front_ops = [n.op.name for n in front.op_nodes()]\n    back_ops = [n.op.name for n in back.op_nodes()]\n    middle_ops = [n.op.name for n in middle.op_nodes()]\n    assert front_ops == [\"x\"]\n    assert back_ops == [\"x\"]\n    assert middle_ops == [\"h\"]\n\ndef test_conjugate_decomposition_no_match_returns_none():\n    qc = QuantumCircuit(1)\n    qc.h(0)\n    qc.s(0)\n    qc.t(0)\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result = pass_._conjugate_decomposition(dag)\n    assert result is None\n\ndef test_conjugate_decomposition_empty_circuit_returns_none():\n    qc = QuantumCircuit(1)\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result = pass_._conjugate_decomposition(dag)\n    assert result is None\n\ndef test_conjugate_decomposition_two_qubit():\n    \"\"\"CX (H⊗H) CX should decompose with front=CX, back=CX, middle=H⊗H.\"\"\"\n    qc = QuantumCircuit(2)\n    qc.cx(0, 1)\n    qc.h(0)\n    qc.h(1)\n    qc.cx(0, 1)\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result = pass_._conjugate_decomposition(dag)\n    assert result is not None\n    front, middle, back = result\n    assert len(list(front.op_nodes())) == 1\n    assert len(list(back.op_nodes())) == 1\n    assert len(list(middle.op_nodes())) == 2\n\ndef test_conjugate_reduce_op_structure():\n    \"\"\"Build a base op with definition X H X, then reduce an annotated version.\"\"\"\n    base = QuantumCircuit(1, name=\"base\")\n    base.x(0)\n    base.h(0)\n    base.x(0)\n    base_gate = base.to_gate()\n\n    ann = AnnotatedOperation(base_gate, [InverseModifier()])\n    base_dag = circuit_to_dag(base_gate.definition, copy_operations=False)\n    pass_ = OptimizeAnnotated()\n    decomp = pass_._conjugate_decomposition(base_dag)\n    assert decomp is not None\n    new_op = pass_._conjugate_reduce_op(ann, decomp)\n    assert new_op.name == \"optimized\"\n    assert new_op.num_qubits == 1\n    # definition should contain the annotated middle op\n    defn = new_op.definition\n    assert defn is not None\n    ann_ops = [inst for inst in defn.data if isinstance(inst.operation, AnnotatedOperation)]\n    assert len(ann_ops) == 1\n\ndef test_skip_definition_with_basis_gates():\n    pass_ = OptimizeAnnotated(basis_gates=[\"x\", \"cx\"])\n    assert pass_._skip_definition(XGate()) is True\n    assert pass_._skip_definition(HGate()) is False\n\ndef test_skip_definition_with_equiv_lib():\n    eq_lib = EquivalenceLibrary()\n    qc = QuantumCircuit(1)\n    qc.h(0)\n    eq_lib.add_equivalence(HGate(), qc)\n    pass_ = OptimizeAnnotated(equivalence_library=eq_lib, basis_gates=[\"x\"])\n    assert pass_._skip_definition(HGate()) is True\n    assert pass_._skip_definition(XGate()) is True  # in basis gates\n\ndef test_skip_definition_open_controlled_gate():\n    \"\"\"Open-controlled gates should not be skipped even if in basis gates.\"\"\"\n    from qiskit.circuit.library import CXGate\n    open_cx = CXGate().control(1, ctrl_state=0)\n    pass_ = OptimizeAnnotated(basis_gates=[\"cx\"])\n    # open ctrl -> not skipped\n    assert pass_._skip_definition(open_cx) is False\n\ndef test_recursively_process_definitions_optimizes_inner():\n    \"\"\"A gate whose definition contains a cancellable annotated op should be optimized.\"\"\"\n    inner_qc = QuantumCircuit(1, name=\"inner\")\n    ann = AnnotatedOperation(XGate(), [InverseModifier(), InverseModifier()])\n    inner_qc.append(ann, [0])\n    gate = inner_qc.to_gate()\n\n    pass_ = OptimizeAnnotated(basis_gates=[\"x\", \"h\", \"cx\"])\n    opt = pass_._recursively_process_definitions(gate)\n    assert opt is True\n    # After optimization, definition should have plain X\n    defn_ops = [inst.operation.name for inst in gate.definition.data]\n    assert defn_ops == [\"x\"]\n\ndef test_recursively_process_definitions_annotated_op():\n    \"\"\"AnnotatedOperation wrapping a gate with optimizable definition.\"\"\"\n    inner_qc = QuantumCircuit(1, name=\"inner\")\n    ann = AnnotatedOperation(XGate(), [InverseModifier(), InverseModifier()])\n    inner_qc.append(ann, [0])\n    gate = inner_qc.to_gate()\n\n    ann_op = AnnotatedOperation(gate, [InverseModifier()])\n    pass_ = OptimizeAnnotated(basis_gates=[\"x\", \"h\", \"cx\"])\n    opt = pass_._recursively_process_definitions(ann_op)\n    assert opt is True\n\ndef test_recursively_process_definitions_no_definition_raises():\n    \"\"\"An op with no definition should raise TranspilerError.\"\"\"\n    class NoDefOp(Instruction):\n        def __init__(self):\n            super().__init__(\"nodef\", 1, 0, [])\n\n    op = NoDefOp()\n    pass_ = OptimizeAnnotated(basis_gates=[\"x\"])\n    with pytest.raises(TranspilerError):\n        pass_._recursively_process_definitions(op)\n\ndef test_recurse_no_change_returns_false():\n    qc = QuantumCircuit(1)\n    qc.x(0)\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated(basis_gates=[\"x\"])\n    new_dag, did = pass_._recurse(dag)\n    assert did is False\n\ndef test_conjugate_reduction_optimizes_annotated():\n    \"\"\"AnnotatedOperation whose base has X H X definition should be reduced.\"\"\"\n    base_qc = QuantumCircuit(1, name=\"base\")\n    base_qc.x(0)\n    base_qc.h(0)\n    base_qc.x(0)\n    base_gate = base_qc.to_gate()\n\n    ann = AnnotatedOperation(base_gate, [InverseModifier()])\n    qc = QuantumCircuit(1)\n    qc.append(ann, [0])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated(basis_gates=[\"x\", \"h\", \"cx\"])\n    new_dag, did = pass_._conjugate_reduction(dag)\n    assert did is True\n    ops = list(new_dag.op_nodes())\n    assert len(ops) == 1\n    assert ops[0].op.name == \"optimized\"\n\ndef test_conjugate_reduction_no_match_returns_false():\n    base_qc = QuantumCircuit(1, name=\"base\")\n    base_qc.h(0)\n    base_qc.s(0)\n    base_gate = base_qc.to_gate()\n\n    ann = AnnotatedOperation(base_gate, [InverseModifier()])\n    qc = QuantumCircuit(1)\n    qc.append(ann, [0])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated(basis_gates=[\"x\", \"h\", \"cx\"])\n    new_dag, did = pass_._conjugate_reduction(dag)\n    assert did is False\n\ndef test_full_run_with_recursion_and_conjugate_reduction():\n    \"\"\"End-to-end: annotated op with X H X base should be reduced.\"\"\"\n    base_qc = QuantumCircuit(1, name=\"base\")\n    base_qc.x(0)\n    base_qc.h(0)\n    base_qc.x(0)\n    base_gate = base_qc.to_gate()\n\n    ann = AnnotatedOperation(base_gate, [InverseModifier()])\n    qc = QuantumCircuit(1)\n    qc.append(ann, [0])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated(basis_gates=[\"x\", \"h\", \"cx\"])\n    out = pass_.run(dag)\n    ops = list(out.op_nodes())\n    assert len(ops) == 1\n    assert ops[0].op.name == \"optimized\"\n\ndef test_full_run_preserves_unitary():\n    \"\"\"The optimized circuit should be unitarily equivalent to the original.\"\"\"\n    base_qc = QuantumCircuit(1, name=\"base\")\n    base_qc.x(0)\n    base_qc.h(0)\n    base_qc.x(0)\n    base_gate = base_qc.to_gate()\n\n    ann = AnnotatedOperation(base_gate, [InverseModifier()])\n    qc = QuantumCircuit(1)\n    qc.append(ann, [0])\n    original = qc.copy()\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated(basis_gates=[\"x\", \"h\", \"cx\"])\n    out = pass_.run(dag)\n    out_circ = dag_to_circuit(out)\n    assert _op_equiv(original, out_circ)\n\ndef test_full_run_control_flow_recurse():\n    \"\"\"Control flow blocks should be recursed into.\"\"\"\n    inner = QuantumCircuit(1, name=\"inner\")\n    ann = AnnotatedOperation(XGate(), [InverseModifier(), InverseModifier()])\n    inner.append(ann, [0])\n\n    qc = QuantumCircuit(2, 1)\n    qc.h(0)\n    qc.if_test((qc.clbits[0], 1), inner, [1], [])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    out = pass_.run(dag)\n    # The inner block should have been canonicalized\n    for node in out.op_nodes():\n        if hasattr(node.op, \"blocks\"):\n            for block in node.op.blocks:\n                block_ops = [inst.operation.name for inst in block.data]\n                assert \"annotated\" not in block_ops\n\ndef test_full_run_top_level_only_skips_recursion():\n    \"\"\"With no basis gates, recursion should not happen.\"\"\"\n    inner_qc = QuantumCircuit(1, name=\"inner\")\n    ann = AnnotatedOperation(XGate(), [InverseModifier(), InverseModifier()])\n    inner_qc.append(ann, [0])\n    gate = inner_qc.to_gate()\n\n    qc = QuantumCircuit(1)\n    qc.append(gate, [0])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    out = pass_.run(dag)\n    # Definition should still contain the annotated op\n    defn_ops = [inst.operation.name for inst in gate.definition.data]\n    assert \"annotated\" in defn_ops\n\ndef test_canonicalize_power_modifiers():\n    \"\"\"Two power modifiers should combine multiplicatively.\"\"\"\n    qc = QuantumCircuit(1)\n    ann = AnnotatedOperation(XGate(), [PowerModifier(2), PowerModifier(3)])\n    qc.append(ann, [0])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    new_dag, did = pass_._canonicalize(dag)\n    assert did is True\n    ops = list(new_dag.op_nodes())\n    assert len(ops) == 1\n    pow_mods = [m for m in ops[0].op.modifiers if isinstance(m, PowerModifier)]\n    assert len(pow_mods) == 1\n    assert pow_mods[0].power == 6\n\ndef test_canonicalize_inverse_power_cancellation():\n    \"\"\"InverseModifier + PowerModifier(-1) should cancel.\"\"\"\n    qc = QuantumCircuit(1)\n    ann = AnnotatedOperation(XGate(), [InverseModifier(), PowerModifier(-1)])\n    qc.append(ann, [0])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    new_dag, did = pass_._canonicalize(dag)\n    assert did is True\n    ops = list(new_dag.op_nodes())\n    assert len(ops) == 1\n    # Should be plain X\n    assert ops[0].op.name == \"x\"\n\ndef test_run_empty_circuit():\n    qc = QuantumCircuit(2)\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    out = pass_.run(dag)\n    assert len(list(out.op_nodes())) == 0\n\ndef test_run_multiple_annotated_ops():\n    qc = QuantumCircuit(2)\n    ann1 = AnnotatedOperation(XGate(), [InverseModifier(), InverseModifier()])\n    ann2 = AnnotatedOperation(HGate(), [InverseModifier(), InverseModifier()])\n    qc.append(ann1, [0])\n    qc.append(ann2, [1])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    out = pass_.run(dag)\n    ops = [n.op.name for n in out.op_nodes()]\n    assert \"x\" in ops\n    assert \"h\" in ops\n    assert \"annotated\" not in ops\n\ndef test_conjugate_decomposition_global_phase_zero():\n    \"\"\"Front and back circuits should have zero global phase.\"\"\"\n    qc = QuantumCircuit(1)\n    qc.x(0)\n    qc.h(0)\n    qc.x(0)\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result = pass_._conjugate_decomposition(dag)\n    assert result is not None\n    front, middle, back = result\n    assert front.global_phase == 0\n    assert back.global_phase == 0\n\ndef test_conjugate_decomposition_preserves_middle():\n    \"\"\"Middle circuit should contain the non-conjugate part.\"\"\"\n    qc = QuantumCircuit(1)\n    qc.x(0)\n    qc.h(0)\n    qc.s(0)\n    qc.x(0)\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result = pass_._conjugate_decomposition(dag)\n    assert result is not None\n    front, middle, back = result\n    middle_ops = [n.op.name for n in middle.op_nodes()]\n    assert \"h\" in middle_ops\n    assert \"s\" in middle_ops",
+    "import numpy as np\n\nimport pytest\n\nfrom qiskit import QuantumCircuit, QuantumRegister\n\nfrom qiskit.circuit import (\n    AnnotatedOperation,\n    Gate,\n    Instruction,\n    Parameter,\n    EquivalenceLibrary,\n)\n\nfrom qiskit.circuit.annotated_operation import (\n    InverseModifier,\n    ControlModifier,\n    PowerModifier,\n    _canonicalize_modifiers,\n)\n\nfrom qiskit.circuit.library import XGate, HGate, SGate, TGate, CXGate, CZGate, RZGate\n\nfrom qiskit.converters import circuit_to_dag, dag_to_circuit\n\nfrom qiskit.quantum_info import Operator\n\nfrom qiskit.transpiler.passes.optimization.optimize_annotated import OptimizeAnnotated\n\nfrom qiskit.transpiler.exceptions import TranspilerError\n\ndef _op_equiv(circ1, circ2, atol=1e-8):\n    \"\"\"Check that two circuits implement the same unitary up to global phase.\"\"\"\n    op1 = Operator(circ1)\n    op2 = Operator(circ2)\n    return op1.equiv(op2, atol=atol)\n\ndef test_recurse_optimizes_gate_definitions():\n    inner_qc = QuantumCircuit(1, name=\"inner\")\n    ann = AnnotatedOperation(XGate(), [InverseModifier(), InverseModifier()])\n    inner_qc.append(ann, [0])\n    gate = inner_qc.to_gate()\n\n    qc = QuantumCircuit(1)\n    qc.append(gate, [0])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated(basis_gates=[\"x\", \"h\", \"cx\"])\n    new_dag, did = pass_._recurse(dag)\n    assert did is True\n    # The recursion should have optimized the annotated operation inside the\n    # gate definition. Check the resulting DAG's gate definition.\n    new_circ = dag_to_circuit(new_dag)\n    new_gate = new_circ.data[0].operation\n    defn_ops = [inst.operation.name for inst in new_gate.definition.data]\n    assert defn_ops == [\"x\"]\n\ndef test_canonicalize_control_modifiers():\n    \"\"\"Two control modifiers should combine into a single control with doubled count.\"\"\"\n    qc = QuantumCircuit(3)\n    ann = AnnotatedOperation(XGate(), [ControlModifier(1), ControlModifier(1)])\n    qc.append(ann, [0, 1, 2])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    new_dag, did = pass_._canonicalize(dag)\n    assert did is True\n    ops = list(new_dag.op_nodes())\n    assert len(ops) == 1\n    assert isinstance(ops[0].op, AnnotatedOperation)\n    # Should have a single ControlModifier with num_ctrl_qubits=2\n    ctrl_mods = [m for m in ops[0].op.modifiers if isinstance(m, ControlModifier)]\n    assert len(ctrl_mods) == 1\n    assert ctrl_mods[0].num_ctrl_qubits == 2",
+    "import numpy as np\n\nimport pytest\n\nfrom qiskit import QuantumCircuit, QuantumRegister\n\nfrom qiskit.circuit import (\n    AnnotatedOperation,\n    Gate,\n    Instruction,\n    Parameter,\n    EquivalenceLibrary,\n)\n\nfrom qiskit.circuit.annotated_operation import (\n    InverseModifier,\n    ControlModifier,\n    PowerModifier,\n    _canonicalize_modifiers,\n)\n\nfrom qiskit.circuit.library import XGate, HGate, SGate, TGate, CXGate, CZGate, RZGate\n\nfrom qiskit.converters import circuit_to_dag, dag_to_circuit\n\nfrom qiskit.quantum_info import Operator\n\nfrom qiskit.transpiler.passes.optimization.optimize_annotated import OptimizeAnnotated\n\nfrom qiskit.transpiler.exceptions import TranspilerError\n\ndef _op_equiv(circ1, circ2, atol=1e-8):\n    op1 = Operator(circ1)\n    op2 = Operator(circ2)\n    return op1.equiv(op2, atol=atol)\n\ndef test_conjugate_decomposition_returns_none_for_no_inverse_pair():\n    \"\"\"A circuit with no inverse pair at front/back should return None.\"\"\"\n    qc = QuantumCircuit(2)\n    qc.h(0)\n    qc.cx(0, 1)\n    qc.t(1)\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result = pass_._conjugate_decomposition(dag)\n    assert result is None\n\ndef test_conjugate_decomposition_simple_inverse_pair():\n    \"\"\"Circuit S -- H -- Sdg should decompose into P=S, Q=H, R=Sdg.\"\"\"\n    qc = QuantumCircuit(1)\n    qc.s(0)\n    qc.h(0)\n    qc.sdg(0)\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result = pass_._conjugate_decomposition(dag)\n    assert result is not None\n    p_dag, q_dag, r_dag = result\n    # P and R should be inverses of each other\n    p_circ = dag_to_circuit(p_dag)\n    r_circ = dag_to_circuit(r_dag)\n    # P followed by R should be identity\n    combined = p_circ.compose(r_circ)\n    assert _op_equiv(combined, QuantumCircuit(1))\n    # Q should be H\n    q_circ = dag_to_circuit(q_dag)\n    assert _op_equiv(q_circ, QuantumCircuit(1).compose(HGate()))\n\ndef test_conjugate_decomposition_multiple_inverse_pairs():\n    \"\"\"Circuit with multiple inverse pairs at front and back.\"\"\"\n    qc = QuantumCircuit(1)\n    qc.s(0)\n    qc.t(0)\n    qc.h(0)\n    qc.tdg(0)\n    qc.sdg(0)\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result = pass_._conjugate_decomposition(dag)\n    assert result is not None\n    p_dag, q_dag, r_dag = result\n    p_circ = dag_to_circuit(p_dag)\n    r_circ = dag_to_circuit(r_dag)\n    combined = p_circ.compose(r_circ)\n    assert _op_equiv(combined, QuantumCircuit(1))\n    # Full circuit should equal P Q R\n    full = p_circ.compose(dag_to_circuit(q_dag)).compose(r_circ)\n    assert _op_equiv(full, qc)\n\ndef test_conjugate_decomposition_asymmetric_inverse_pairs():\n    \"\"\"Front has more inverse pairs than back (or vice versa).\"\"\"\n    qc = QuantumCircuit(1)\n    qc.s(0)\n    qc.s(0)\n    qc.h(0)\n    qc.sdg(0)\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result = pass_._conjugate_decomposition(dag)\n    assert result is not None\n    p_dag, q_dag, r_dag = result\n    p_circ = dag_to_circuit(p_dag)\n    r_circ = dag_to_circuit(r_dag)\n    combined = p_circ.compose(r_circ)\n    assert _op_equiv(combined, QuantumCircuit(1))\n    full = p_circ.compose(dag_to_circuit(q_dag)).compose(r_circ)\n    assert _op_equiv(full, qc)\n\ndef test_conjugate_decomposition_two_qubit_inverse_pair():\n    \"\"\"Two-qubit circuit with CX -- H -- CX inverse pair.\"\"\"\n    qc = QuantumCircuit(2)\n    qc.cx(0, 1)\n    qc.h(0)\n    qc.cx(0, 1)\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result = pass_._conjugate_decomposition(dag)\n    assert result is not None\n    p_dag, q_dag, r_dag = result\n    p_circ = dag_to_circuit(p_dag)\n    r_circ = dag_to_circuit(r_dag)\n    combined = p_circ.compose(r_circ)\n    assert _op_equiv(combined, QuantumCircuit(2))\n    full = p_circ.compose(dag_to_circuit(q_dag)).compose(r_circ)\n    assert _op_equiv(full, qc)\n\ndef test_conjugate_decomposition_self_inverse_gate():\n    \"\"\"Circuit H -- X -- H: H is self-inverse, so P=H, Q=X, R=H.\"\"\"\n    qc = QuantumCircuit(1)\n    qc.h(0)\n    qc.x(0)\n    qc.h(0)\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result = pass_._conjugate_decomposition(dag)\n    assert result is not None\n    p_dag, q_dag, r_dag = result\n    p_circ = dag_to_circuit(p_dag)\n    r_circ = dag_to_circuit(r_dag)\n    combined = p_circ.compose(r_circ)\n    assert _op_equiv(combined, QuantumCircuit(1))\n    full = p_circ.compose(dag_to_circuit(q_dag)).compose(r_circ)\n    assert _op_equiv(full, qc)\n\ndef test_conjugate_decomposition_empty_circuit():\n    \"\"\"Empty circuit should return None (no inverse pairs).\"\"\"\n    qc = QuantumCircuit(1)\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result = pass_._conjugate_decomposition(dag)\n    assert result is None\n\ndef test_conjugate_decomposition_single_gate():\n    \"\"\"Single gate circuit should return None.\"\"\"\n    qc = QuantumCircuit(1)\n    qc.h(0)\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result = pass_._conjugate_decomposition(dag)\n    assert result is None\n\ndef test_run_conjugate_reduction_simple():\n    \"\"\"Run pass on S-H-Sdg circuit with conjugate reduction enabled.\"\"\"\n    qc = QuantumCircuit(1)\n    qc.s(0)\n    qc.h(0)\n    qc.sdg(0)\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated(do_conjugate_reduction=True)\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv(result_circ, qc)\n\ndef test_run_conjugate_reduction_disabled():\n    \"\"\"Run pass with conjugate reduction disabled.\"\"\"\n    qc = QuantumCircuit(1)\n    qc.s(0)\n    qc.h(0)\n    qc.sdg(0)\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated(do_conjugate_reduction=False)\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv(result_circ, qc)\n\ndef test_run_with_annotated_operation():\n    \"\"\"Run pass on circuit containing AnnotatedOperation.\"\"\"\n    qc = QuantumCircuit(1)\n    qc.append(AnnotatedOperation(SGate(), [InverseModifier()]), [0])\n    qc.h(0)\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv(result_circ, qc)\n\ndef test_run_with_annotated_power():\n    \"\"\"Run pass on circuit with PowerModifier.\"\"\"\n    qc = QuantumCircuit(1)\n    qc.append(AnnotatedOperation(TGate(), [PowerModifier(2)]), [0])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv(result_circ, qc)\n\ndef test_run_with_annotated_control():\n    \"\"\"Run pass on circuit with ControlModifier.\"\"\"\n    qc = QuantumCircuit(2)\n    qc.append(AnnotatedOperation(XGate(), [ControlModifier(1)]), [0, 1])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv(result_circ, qc)\n\ndef test_run_with_basis_gates():\n    \"\"\"Run pass with basis_gates specified (triggers recursion).\"\"\"\n    qc = QuantumCircuit(1)\n    qc.append(AnnotatedOperation(SGate(), [InverseModifier()]), [0])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated(basis_gates=[\"u\", \"cx\"])\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv(result_circ, qc)\n\ndef test_run_with_recurse_false():\n    \"\"\"Run pass with recurse=False.\"\"\"\n    qc = QuantumCircuit(1)\n    qc.append(AnnotatedOperation(SGate(), [InverseModifier()]), [0])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated(basis_gates=[\"u\", \"cx\"], recurse=False)\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv(result_circ, qc)\n\ndef test_run_conjugate_reduction_multiple_pairs():\n    \"\"\"Run pass on circuit with multiple inverse pairs.\"\"\"\n    qc = QuantumCircuit(1)\n    qc.s(0)\n    qc.t(0)\n    qc.h(0)\n    qc.tdg(0)\n    qc.sdg(0)\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated(do_conjugate_reduction=True)\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv(result_circ, qc)\n\ndef test_run_conjugate_reduction_two_qubits():\n    \"\"\"Run pass on two-qubit circuit with CX inverse pair.\"\"\"\n    qc = QuantumCircuit(2)\n    qc.cx(0, 1)\n    qc.h(0)\n    qc.cx(0, 1)\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated(do_conjugate_reduction=True)\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv(result_circ, qc)\n\ndef test_run_no_conjugate_reduction_no_inverse():\n    \"\"\"Run pass on circuit with no inverse pairs.\"\"\"\n    qc = QuantumCircuit(2)\n    qc.h(0)\n    qc.cx(0, 1)\n    qc.t(1)\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated(do_conjugate_reduction=True)\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv(result_circ, qc)\n\ndef test_run_annotated_with_definition_and_basis():\n    \"\"\"AnnotatedOperation wrapping a gate with definition, with basis_gates.\"\"\"\n    qc_inner = QuantumCircuit(2, name=\"mygate\")\n    qc_inner.cx(0, 1)\n    qc_inner.h(0)\n    gate = qc_inner.to_gate()\n    qc = QuantumCircuit(2)\n    qc.append(AnnotatedOperation(gate, [InverseModifier()]), [0, 1])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated(basis_gates=[\"u\", \"cx\"])\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv(result_circ, qc)\n\ndef test_run_annotated_nested_modifiers():\n    \"\"\"AnnotatedOperation with multiple modifiers.\"\"\"\n    qc = QuantumCircuit(2)\n    qc.append(\n        AnnotatedOperation(SGate(), [InverseModifier(), ControlModifier(1)]),\n        [0, 1],\n    )\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv(result_circ, qc)\n\ndef test_run_annotated_power_inverse():\n    \"\"\"AnnotatedOperation with PowerModifier and InverseModifier.\"\"\"\n    qc = QuantumCircuit(1)\n    qc.append(\n        AnnotatedOperation(TGate(), [PowerModifier(3), InverseModifier()]),\n        [0],\n    )\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv(result_circ, qc)\n\ndef test_run_annotated_self_inverse_control():\n    \"\"\"AnnotatedOperation with self-inverse gate and control.\"\"\"\n    qc = QuantumCircuit(2)\n    qc.append(AnnotatedOperation(XGate(), [ControlModifier(1)]), [0, 1])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv(result_circ, qc)\n\ndef test_run_annotated_self_inverse_inverse():\n    \"\"\"AnnotatedOperation with self-inverse gate and inverse modifier.\"\"\"\n    qc = QuantumCircuit(1)\n    qc.append(AnnotatedOperation(XGate(), [InverseModifier()]), [0])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv(result_circ, qc)\n\ndef test_run_annotated_power_zero():\n    \"\"\"AnnotatedOperation with PowerModifier(0) should be identity.\"\"\"\n    qc = QuantumCircuit(1)\n    qc.append(AnnotatedOperation(TGate(), [PowerModifier(0)]), [0])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv(result_circ, qc)\n\ndef test_run_annotated_power_one():\n    \"\"\"AnnotatedOperation with PowerModifier(1) should be the gate itself.\"\"\"\n    qc = QuantumCircuit(1)\n    qc.append(AnnotatedOperation(TGate(), [PowerModifier(1)]), [0])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv(result_circ, qc)\n\ndef test_run_annotated_control_zero():\n    \"\"\"AnnotatedOperation with ControlModifier(0) should be the gate itself.\"\"\"\n    qc = QuantumCircuit(1)\n    qc.append(AnnotatedOperation(XGate(), [ControlModifier(0)]), [0])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv(result_circ, qc)\n\ndef test_run_annotated_control_two():\n    \"\"\"AnnotatedOperation with ControlModifier(2) should be Toffoli-like.\"\"\"\n    qc = QuantumCircuit(3)\n    qc.append(AnnotatedOperation(XGate(), [ControlModifier(2)]), [0, 1, 2])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv(result_circ, qc)\n\ndef test_run_annotated_inverse_power():\n    \"\"\"AnnotatedOperation with InverseModifier and PowerModifier.\"\"\"\n    qc = QuantumCircuit(1)\n    qc.append(\n        AnnotatedOperation(SGate(), [InverseModifier(), PowerModifier(2)]),\n        [0],\n    )\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv(result_circ, qc)\n\ndef test_run_annotated_control_inverse():\n    \"\"\"AnnotatedOperation with ControlModifier and InverseModifier.\"\"\"\n    qc = QuantumCircuit(2)\n    qc.append(\n        AnnotatedOperation(SGate(), [ControlModifier(1), InverseModifier()]),\n        [0, 1],\n    )\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv(result_circ, qc)\n\ndef test_run_annotated_control_power():\n    \"\"\"AnnotatedOperation with ControlModifier and PowerModifier.\"\"\"\n    qc = QuantumCircuit(2)\n    qc.append(\n        AnnotatedOperation(TGate(), [ControlModifier(1), PowerModifier(2)]),\n        [0, 1],\n    )\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv(result_circ, qc)\n\ndef test_run_annotated_all_modifiers():\n    \"\"\"AnnotatedOperation with all three modifier types.\"\"\"\n    qc = QuantumCircuit(2)\n    qc.append(\n        AnnotatedOperation(\n            TGate(),\n            [ControlModifier(1), PowerModifier(2), InverseModifier()],\n        ),\n        [0, 1],\n    )\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv(result_circ, qc)\n\ndef test_run_annotated_self_inverse_all_modifiers():\n    \"\"\"AnnotatedOperation with self-inverse gate and all modifiers.\"\"\"\n    qc = QuantumCircuit(2)\n    qc.append(\n        AnnotatedOperation(\n            XGate(),\n            [ControlModifier(1), PowerModifier(2), InverseModifier()],\n        ),\n        [0, 1],\n    )\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv(result_circ, qc)\n\ndef test_run_annotated_self_inverse_power_even():\n    \"\"\"Self-inverse gate with even power should be identity.\"\"\"\n    qc = QuantumCircuit(1)\n    qc.append(AnnotatedOperation(XGate(), [PowerModifier(2)]), [0])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv(result_circ, qc)\n\ndef test_run_annotated_self_inverse_power_odd():\n    \"\"\"Self-inverse gate with odd power should be the gate itself.\"\"\"\n    qc = QuantumCircuit(1)\n    qc.append(AnnotatedOperation(XGate(), [PowerModifier(3)]), [0])\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv(result_circ, qc)\n\ndef test_run_annotated_self_inverse_control_power():\n    \"\"\"Self-inverse gate with control and power.\"\"\"\n    qc = QuantumCircuit(2)\n    qc.append(\n        AnnotatedOperation(XGate(), [ControlModifier(1), PowerModifier(2)]),\n        [0, 1],\n    )\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv(result_circ, qc)\n\ndef test_run_annotated_self_inverse_control_inverse():\n    \"\"\"Self-inverse gate with control and inverse.\"\"\"\n    qc = QuantumCircuit(2)\n    qc.append(\n        AnnotatedOperation(XGate(), [ControlModifier(1), InverseModifier()]),\n        [0, 1],\n    )\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv(result_circ, qc)\n\ndef test_run_annotated_self_inverse_control_power_inverse():\n    \"\"\"Self-inverse gate with control, power, and inverse.\"\"\"\n    qc = QuantumCircuit(2)\n    qc.append(\n        AnnotatedOperation(\n            XGate(),\n            [ControlModifier(1), PowerModifier(2), InverseModifier()],\n        ),\n        [0, 1],\n    )\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv(result_circ, qc)\n\ndef test_run_annotated_self_inverse_control_power_odd():\n    \"\"\"Self-inverse gate with control and odd power.\"\"\"\n    qc = QuantumCircuit(2)\n    qc.append(\n        AnnotatedOperation(XGate(), [ControlModifier(1), PowerModifier(3)]),\n        [0, 1],\n    )\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv(result_circ, qc)\n\ndef test_run_annotated_self_inverse_control_power_odd_inverse():\n    \"\"\"Self-inverse gate with control, odd power, and inverse.\"\"\"\n    qc = QuantumCircuit(2)\n    qc.append(\n        AnnotatedOperation(\n            XGate(),\n            [ControlModifier(1), PowerModifier(3), InverseModifier()],\n        ),\n        [0, 1],\n    )\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv(result_circ, qc)\n\ndef test_run_annotated_self_inverse_control_power_zero():\n    \"\"\"Self-inverse gate with control and zero power.\"\"\"\n    qc = QuantumCircuit(2)\n    qc.append(\n        AnnotatedOperation(XGate(), [ControlModifier(1), PowerModifier(0)]),\n        [0, 1],\n    )\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv(result_circ, qc)\n\ndef test_run_annotated_self_inverse_control_power_zero_inverse():\n    \"\"\"Self-inverse gate with control, zero power, and inverse.\"\"\"\n    qc = QuantumCircuit(2)\n    qc.append(\n        AnnotatedOperation(\n            XGate(),\n            [ControlModifier(1), PowerModifier(0), InverseModifier()],\n        ),\n        [0, 1],\n    )\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv(result_circ, qc)\n\ndef test_run_annotated_self_inverse_control_power_one():\n    \"\"\"Self-inverse gate with control and power one.\"\"\"\n    qc = QuantumCircuit(2)\n    qc.append(\n        AnnotatedOperation(XGate(), [ControlModifier(1), PowerModifier(1)]),\n        [0, 1],\n    )\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv(result_circ, qc)\n\ndef test_run_annotated_self_inverse_control_power_one_inverse():\n    \"\"\"Self-inverse gate with control, power one, and inverse.\"\"\"\n    qc = QuantumCircuit(2)\n    qc.append(\n        AnnotatedOperation(\n            XGate(),\n            [ControlModifier(1), PowerModifier(1), InverseModifier()],\n        ),\n        [0, 1],\n    )\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv(result_circ, qc)\n\ndef test_run_annotated_self_inverse_control_power_negative():\n    \"\"\"Self-inverse gate with control and negative power.\"\"\"\n    qc = QuantumCircuit(2)\n    qc.append(\n        AnnotatedOperation(XGate(), [ControlModifier(1), PowerModifier(-1)]),\n        [0, 1],\n    )\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv(result_circ, qc)\n\ndef test_run_annotated_self_inverse_control_power_negative_inverse():\n    \"\"\"Self-inverse gate with control, negative power, and inverse.\"\"\"\n    qc = QuantumCircuit(2)\n    qc.append(\n        AnnotatedOperation(\n            XGate(),\n            [ControlModifier(1), PowerModifier(-1), InverseModifier()],\n        ),\n        [0, 1],\n    )\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv(result_circ, qc)\n\ndef test_run_annotated_self_inverse_control_power_negative_odd():\n    \"\"\"Self-inverse gate with control and negative odd power.\"\"\"\n    qc = QuantumCircuit(2)\n    qc.append(\n        AnnotatedOperation(XGate(), [ControlModifier(1), PowerModifier(-3)]),\n        [0, 1],\n    )\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv(result_circ, qc)\n\ndef test_run_annotated_self_inverse_control_power_negative_odd_inverse():\n    \"\"\"Self-inverse gate with control, negative odd power, and inverse.\"\"\"\n    qc = QuantumCircuit(2)\n    qc.append(\n        AnnotatedOperation(\n            XGate(),\n            [ControlModifier(1), PowerModifier(-3), InverseModifier()],\n        ),\n        [0, 1],\n    )\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv(result_circ, qc)\n\ndef test_run_annotated_self_inverse_control_power_negative_even():\n    \"\"\"Self-inverse gate with control and negative even power.\"\"\"\n    qc = QuantumCircuit(2)\n    qc.append(\n        AnnotatedOperation(XGate(), [ControlModifier(1), PowerModifier(-2)]),\n        [0, 1],\n    )\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv(result_circ, qc)\n\ndef test_run_annotated_self_inverse_control_power_negative_even_inverse():\n    \"\"\"Self-inverse gate with control, negative even power, and inverse.\"\"\"\n    qc = QuantumCircuit(2)\n    qc.append(\n        AnnotatedOperation(\n            XGate(),\n            [ControlModifier(1), PowerModifier(-2), InverseModifier()],\n        ),\n        [0, 1],\n    )\n    dag = circuit_to_dag(qc)\n    pass_ = OptimizeAnnotated()\n    result_dag = pass_.run(dag)\n    result_circ = dag_to_circuit(result_dag)\n    assert _op_equiv(result_circ, qc)"
+  ],
+  "covered_lines": [
+    16,
+    17,
+    18,
+    19,
+    27,
+    28,
+    29,
+    30,
+    31,
+    34,
+    59,
+    84,
+    86,
+    87,
+    88,
+    89,
+    91,
+    93,
+    94,
+    95,
+    97,
+    110,
+    111,
+    113,
+    119,
+    120,
+    121,
+    122,
+    125,
+    126,
+    127,
+    133,
+    135,
+    136,
+    140,
+    142,
+    143,
+    144,
+    146,
+    148,
+    154,
+    155,
+    156,
+    157,
+    158,
+    159,
+    160,
+    161,
+    162,
+    164,
+    165,
+    168,
+    169,
+    170,
+    172,
+    183,
+    184,
+    188,
+    189,
+    200,
+    201,
+    204,
+    208,
+    212,
+    216,
+    217,
+    218,
+    219,
+    220,
+    221,
+    222,
+    223,
+    224,
+    225,
+    226,
+    227,
+    228,
+    231,
+    232,
+    233,
+    237,
+    239,
+    240,
+    241,
+    242,
+    245,
+    250,
+    251,
+    254,
+    258,
+    259,
+    263,
+    265,
+    266,
+    267,
+    268,
+    271,
+    272,
+    273,
+    274,
+    275,
+    276,
+    277,
+    280,
+    281,
+    282,
+    283,
+    284,
+    285,
+    286,
+    289,
+    290,
+    291,
+    292,
+    295,
+    298,
+    299,
+    302,
+    303,
+    304,
+    305,
+    306,
+    308,
+    309,
+    311,
+    312,
+    314,
+    315,
+    316,
+    318,
+    320,
+    335,
+    337,
+    340,
+    342,
+    345,
+    347,
+    348,
+    349,
+    352,
+    355,
+    358,
+    359,
+    361,
+    369,
+    370,
+    371,
+    372,
+    373,
+    374,
+    375,
+    376,
+    377,
+    378,
+    379,
+    381,
+    388,
+    389,
+    390,
+    395,
+    396,
+    397,
+    399,
+    407,
+    408,
+    410,
+    411,
+    413,
+    415,
+    424,
+    425,
+    427,
+    428,
+    430,
+    433,
+    435,
+    437,
+    442,
+    444,
+    445,
+    446,
+    448
+  ],
+  "fp_cache": {
+    "OptimizeAnnotated._canonicalize": [
+      {
+        "args": [
+          {
+            "type": "OptimizeAnnotated",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)"
+          },
+          {
+            "type": "DAGCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000002367A883F40>)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000002367A883F40>), True])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "OptimizeAnnotated",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)"
+          },
+          {
+            "type": "DAGCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000002367A8849E0>)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000002367A8849E0>), True])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "OptimizeAnnotated",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)"
+          },
+          {
+            "type": "DAGCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000002367A8849E0>)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000002367A8849E0>), True])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "OptimizeAnnotated",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)"
+          },
+          {
+            "type": "DAGCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000002367A882A00>)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000002367A882A00>), False])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "OptimizeAnnotated",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)"
+          },
+          {
+            "type": "DAGCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x0000029C7F076F30>)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x0000029C7F076F30>), True])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "OptimizeAnnotated",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)"
+          },
+          {
+            "type": "DAGCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x0000029C7F0734C0>)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x0000029C7F0734C0>), True])"
+        }
+      }
+    ],
+    "OptimizeAnnotated._run_inner": [
+      {
+        "args": [
+          {
+            "type": "OptimizeAnnotated",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)"
+          },
+          {
+            "type": "DAGCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000002367A886470>)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000002367A886470>), False])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "OptimizeAnnotated",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)"
+          },
+          {
+            "type": "DAGCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000002367A883F40>)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000002367A883F40>), True])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "OptimizeAnnotated",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)"
+          },
+          {
+            "type": "DAGCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000002367A8849E0>)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000002367A8849E0>), True])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "OptimizeAnnotated",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)"
+          },
+          {
+            "type": "DAGCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000002367A884F30>)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000002367A884F30>), True])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "OptimizeAnnotated",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)"
+          },
+          {
+            "type": "DAGCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x0000029C7F076F30>)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x0000029C7F076F30>), True])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "OptimizeAnnotated",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)"
+          },
+          {
+            "type": "DAGCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000001F5F2C82720>)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000001F5F2C82720>), False])"
+        }
+      }
+    ],
+    "OptimizeAnnotated.run": [
+      {
+        "args": [
+          {
+            "type": "OptimizeAnnotated",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)"
+          },
+          {
+            "type": "DAGCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000002367A886470>)"
+          }
+        ],
+        "return": {
+          "type": "DAGCircuit",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000002367A886470>)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "OptimizeAnnotated",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)"
+          },
+          {
+            "type": "DAGCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000002367A883F40>)"
+          }
+        ],
+        "return": {
+          "type": "DAGCircuit",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000002367A883F40>)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "OptimizeAnnotated",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)"
+          },
+          {
+            "type": "DAGCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000002367A8849E0>)"
+          }
+        ],
+        "return": {
+          "type": "DAGCircuit",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000002367A8849E0>)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "OptimizeAnnotated",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)"
+          },
+          {
+            "type": "DAGCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000002367A885480>)"
+          }
+        ],
+        "return": {
+          "type": "DAGCircuit",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000002367A885480>)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "OptimizeAnnotated",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)"
+          },
+          {
+            "type": "DAGCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000001F5F2C82720>)"
+          }
+        ],
+        "return": {
+          "type": "DAGCircuit",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000001F5F2C82720>)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "OptimizeAnnotated",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)"
+          },
+          {
+            "type": "DAGCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000001F5F2C82720>)"
+          }
+        ],
+        "return": {
+          "type": "DAGCircuit",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000001F5F2C82720>)"
+        }
+      }
+    ],
+    "OptimizeAnnotated._conjugate_decomposition": [
+      {
+        "args": [
+          {
+            "type": "OptimizeAnnotated",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)"
+          },
+          {
+            "type": "DAGCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000002367A884F30>)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=3, [DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000002367A8834A0>), DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x00"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "OptimizeAnnotated",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)"
+          },
+          {
+            "type": "DAGCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000002367A8834A0>)"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "OptimizeAnnotated",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)"
+          },
+          {
+            "type": "DAGCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000002367A885F20>)"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "OptimizeAnnotated",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)"
+          },
+          {
+            "type": "DAGCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000002367A8839F0>)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=3, [DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000002367A886470>), DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x00"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "OptimizeAnnotated",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)"
+          },
+          {
+            "type": "DAGCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000001F5F2C82720>)"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "OptimizeAnnotated",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)"
+          },
+          {
+            "type": "DAGCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000001F5F2C82720>)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=3, [DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000001F5F2C82C70>), DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x00"
+        }
+      }
+    ],
+    "OptimizeAnnotated._conjugate_reduce_op": [
+      {
+        "args": [
+          {
+            "type": "OptimizeAnnotated",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)"
+          },
+          {
+            "type": "AnnotatedOperation",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "AnnotatedOperation(<qiskit.circuit.annotated_operation.AnnotatedOperation object at 0x000)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=3, [DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000002367A882F50>), DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x00"
+          }
+        ],
+        "return": {
+          "type": "Instruction",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "Instruction(Instruction(name='optimized', num_qubits=1, num_clbits=0, params=[]))"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "OptimizeAnnotated",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)"
+          },
+          {
+            "type": "AnnotatedOperation",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "AnnotatedOperation(<qiskit.circuit.annotated_operation.AnnotatedOperation object at 0x000)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=3, [DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000002367A886470>), DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x00"
+          }
+        ],
+        "return": {
+          "type": "Instruction",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "Instruction(Instruction(name='optimized', num_qubits=1, num_clbits=0, params=[]))"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "OptimizeAnnotated",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)"
+          },
+          {
+            "type": "AnnotatedOperation",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "AnnotatedOperation(<qiskit.circuit.annotated_operation.AnnotatedOperation object at 0x000)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=3, [DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000002367A884F30>), DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x00"
+          }
+        ],
+        "return": {
+          "type": "Instruction",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "Instruction(Instruction(name='optimized', num_qubits=1, num_clbits=0, params=[]))"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "OptimizeAnnotated",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)"
+          },
+          {
+            "type": "AnnotatedOperation",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "AnnotatedOperation(<qiskit.circuit.annotated_operation.AnnotatedOperation object at 0x000)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=3, [DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000002367A884490>), DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x00"
+          }
+        ],
+        "return": {
+          "type": "Instruction",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "Instruction(Instruction(name='optimized', num_qubits=1, num_clbits=0, params=[]))"
+        }
+      }
+    ],
+    "OptimizeAnnotated._skip_definition": [
+      {
+        "args": [
+          {
+            "type": "OptimizeAnnotated",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)"
+          },
+          {
+            "type": "_SingletonXGate",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "<_SingletonXGate>"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "True"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "OptimizeAnnotated",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)"
+          },
+          {
+            "type": "_SingletonHGate",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "<_SingletonHGate>"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "False"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "OptimizeAnnotated",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)"
+          },
+          {
+            "type": "_SingletonHGate",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "<_SingletonHGate>"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "True"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "OptimizeAnnotated",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)"
+          },
+          {
+            "type": "_SingletonXGate",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "<_SingletonXGate>"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "True"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "OptimizeAnnotated",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)"
+          },
+          {
+            "type": "Gate",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "Gate(Instruction(name='inner', num_qubits=1, num_clbits=0, params=[]))"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "False"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "OptimizeAnnotated",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)"
+          },
+          {
+            "type": "_SingletonXGate",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "<_SingletonXGate>"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "True"
+        }
+      }
+    ],
+    "OptimizeAnnotated._recursively_process_definitions": [
+      {
+        "args": [
+          {
+            "type": "OptimizeAnnotated",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)"
+          },
+          {
+            "type": "_SingletonXGate",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "<_SingletonXGate>"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "False"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "OptimizeAnnotated",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)"
+          },
+          {
+            "type": "Gate",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "Gate(Instruction(name='inner', num_qubits=1, num_clbits=0, params=[]))"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "True"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "OptimizeAnnotated",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)"
+          },
+          {
+            "type": "_SingletonXGate",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "<_SingletonXGate>"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "False"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "OptimizeAnnotated",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)"
+          },
+          {
+            "type": "Gate",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "Gate(Instruction(name='inner', num_qubits=1, num_clbits=0, params=[]))"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "True"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "OptimizeAnnotated",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)"
+          },
+          {
+            "type": "_SingletonXGate",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "<_SingletonXGate>"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "False"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "OptimizeAnnotated",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)"
+          },
+          {
+            "type": "Gate",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "Gate(Instruction(name='inner', num_qubits=1, num_clbits=0, params=[]))"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "True"
+        }
+      }
+    ],
+    "OptimizeAnnotated._recurse": [
+      {
+        "args": [
+          {
+            "type": "OptimizeAnnotated",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)"
+          },
+          {
+            "type": "DAGCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000002367A884F30>)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000002367A884F30>), False])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "OptimizeAnnotated",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)"
+          },
+          {
+            "type": "DAGCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000002367A8849E0>)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000002367A8849E0>), False])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "OptimizeAnnotated",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)"
+          },
+          {
+            "type": "DAGCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000002367A8839F0>)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000002367A8839F0>), False])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "OptimizeAnnotated",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)"
+          },
+          {
+            "type": "DAGCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000002367A8849E0>)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000002367A8849E0>), True])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "OptimizeAnnotated",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)"
+          },
+          {
+            "type": "DAGCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x0000029C7F076F30>)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x0000029C7F076F30>), False])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "OptimizeAnnotated",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)"
+          },
+          {
+            "type": "DAGCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x0000029C7F0744B0>)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x0000029C7F0744B0>), True])"
+        }
+      }
+    ],
+    "OptimizeAnnotated._conjugate_reduction": [
+      {
+        "args": [
+          {
+            "type": "OptimizeAnnotated",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)"
+          },
+          {
+            "type": "DAGCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000002367A884F30>)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000002367A884F30>), False])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "OptimizeAnnotated",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)"
+          },
+          {
+            "type": "DAGCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000002367A8849E0>)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000002367A8849E0>), False])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "OptimizeAnnotated",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)"
+          },
+          {
+            "type": "DAGCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000002367A8839F0>)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000002367A8839F0>), False])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "OptimizeAnnotated",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)"
+          },
+          {
+            "type": "DAGCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000002367A885480>)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000002367A885480>), True])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "OptimizeAnnotated",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)"
+          },
+          {
+            "type": "DAGCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x0000029C7F076F30>)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x0000029C7F076F30>), False])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "OptimizeAnnotated",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)"
+          },
+          {
+            "type": "DAGCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000001F5F2C82C70>)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [DAGCircuit(<qiskit._accelerate.circuit.DAGCircuit object at 0x000001F5F2C82C70>), False])"
+        }
+      }
+    ]
+  },
+  "exc_cache": {
+    "OptimizeAnnotated._recursively_process_definitions": [
+      {
+        "exc_type": "TranspilerError",
+        "msg": "\"OptimizeAnnotated was unable to optimize Instruction(name='nodef', num_qubits=1, num_clbits=0, params=[]).\"",
+        "args": [
+          "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)",
+          "NoDefOp(Instruction(name='nodef', num_qubits=1, num_clbits=0, params=[]))"
+        ]
+      },
+      {
+        "exc_type": "AttributeError",
+        "msg": "'OptimizeAnnotated' object has no attribute '_device_insts'",
+        "args": [
+          "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)",
+          "<_SingletonXGate>"
+        ]
+      },
+      {
+        "exc_type": "AttributeError",
+        "msg": "'OptimizeAnnotated' object has no attribute '_device_insts'",
+        "args": [
+          "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)",
+          "AnnotatedOperation(<qiskit.circuit.annotated_operation.AnnotatedOperation object at 0x000)"
+        ]
+      },
+      {
+        "exc_type": "AttributeError",
+        "msg": "'OptimizeAnnotated' object has no attribute '_device_insts'",
+        "args": [
+          "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)",
+          "Gate(Instruction(name='mygate', num_qubits=2, num_clbits=0, params=[]))"
+        ]
+      }
+    ],
+    "OptimizeAnnotated._skip_definition": [
+      {
+        "exc_type": "AttributeError",
+        "msg": "'OptimizeAnnotated' object has no attribute '_device_insts'",
+        "args": [
+          "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)",
+          "<_SingletonXGate>"
+        ]
+      },
+      {
+        "exc_type": "AttributeError",
+        "msg": "'OptimizeAnnotated' object has no attribute '_device_insts'",
+        "args": [
+          "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)",
+          "Gate(Instruction(name='mygate', num_qubits=2, num_clbits=0, params=[]))"
+        ]
+      },
+      {
+        "exc_type": "AttributeError",
+        "msg": "'OptimizeAnnotated' object has no attribute '_device_insts'",
+        "args": [
+          "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)",
+          "Gate(Instruction(name='mygate', num_qubits=2, num_clbits=0, params=[]))"
+        ]
+      },
+      {
+        "exc_type": "AttributeError",
+        "msg": "'OptimizeAnnotated' object has no attribute '_device_insts'",
+        "args": [
+          "OptimizeAnnotated(<qiskit.transpiler.passes.optimization.optimize_annotated.OptimizeAnno)",
+          "Gate(Instruction(name='mygate', num_qubits=2, num_clbits=0, params=[]))"
+        ]
+      }
+    ]
+  },
+  "base_cov_pct": 97.85,
+  "base_meta": {
+    "api_calls": 4,
+    "max_calls": 8,
+    "input_tokens": 19626,
+    "output_tokens": 20734,
+    "total_tokens": 40360,
+    "base_tokens": 40360,
+    "p3_tokens": 0,
+    "llm_error_count": 0,
+    "gen_wall_sec": 232.99,
+    "base_wall_sec": 232.99,
+    "p3_wall_sec": 0.0,
+    "diag_probe_wall_sec": 0.0,
+    "returned_models": [
+      "DeepSeek"
+    ],
+    "base_line_cov_pct": 97.85
+  }
+}

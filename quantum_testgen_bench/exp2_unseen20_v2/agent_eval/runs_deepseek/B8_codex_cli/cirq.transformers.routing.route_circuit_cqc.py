@@ -1,0 +1,689 @@
+# Copyright 2026
+"""Comprehensive deterministic pytest suite for
+``cirq.transformers.routing.route_circuit_cqc``.
+
+All symbols are imported from the real installed package.
+"""
+
+from __future__ import annotations
+
+import networkx as nx
+import pytest
+
+import cirq
+from cirq.transformers.routing import mapping_manager
+from cirq.transformers.routing.route_circuit_cqc import (
+    RouteCQC,
+    _disjoint_nc2_combinations,
+)
+
+# ---------------------------------------------------------------------------
+# Helpers / fixtures
+# ---------------------------------------------------------------------------
+
+LINE_QUBITS = cirq.LineQubit.range(4)
+
+
+def line_graph(n: int = 4) -> nx.Graph:
+    qs = cirq.LineQubit.range(n)
+    g = nx.Graph()
+    g.add_edges_from((qs[i], qs[i + 1]) for i in range(n - 1))
+    return g
+
+
+def directed_line_graph(n: int = 4) -> nx.DiGraph:
+    qs = cirq.LineQubit.range(n)
+    g = nx.DiGraph()
+    g.add_edges_from((qs[i], qs[i + 1]) for i in range(n - 1))
+    return g
+
+
+class _IdentityMapper(cirq.AbstractInitialMapper):
+    """Deterministic initial mapper that maps every logical qubit to itself."""
+
+    def __init__(self, qubits):
+        self._qubits = list(qubits)
+
+    def initial_mapping(self, circuit):
+        return {q: q for q in self._qubits}
+
+
+def make_mapping_manager(graph: nx.Graph, n: int = 4) -> mapping_manager.MappingManager:
+    qs = cirq.LineQubit.range(n)
+    return mapping_manager.MappingManager(graph, {q: q for q in qs})
+
+
+# ---------------------------------------------------------------------------
+# _disjoint_nc2_combinations
+# ---------------------------------------------------------------------------
+
+
+def test_disjoint_nc2_combinations_documented_example():
+    q = list(range(5))
+    result = _disjoint_nc2_combinations([(q[0], q[1]), (q[2], q[3]), (q[1], q[4])])
+    assert result == [((q[0], q[1]), (q[2], q[3])), ((q[2], q[3]), (q[1], q[4]))]
+
+
+def test_disjoint_nc2_combinations_empty():
+    assert _disjoint_nc2_combinations([]) == []
+
+
+def test_disjoint_nc2_combinations_single_pair():
+    assert _disjoint_nc2_combinations([(0, 1)]) == []
+
+
+def test_disjoint_nc2_combinations_all_overlapping():
+    # Every pair shares a qubit -> no disjoint combinations.
+    assert _disjoint_nc2_combinations([(0, 1), (1, 2)]) == []
+
+
+def test_disjoint_nc2_combinations_some_disjoint():
+    result = _disjoint_nc2_combinations([(0, 1), (1, 2), (3, 4)])
+    assert result == [((0, 1), (3, 4)), ((1, 2), (3, 4))]
+
+
+def test_disjoint_nc2_combinations_return_types():
+    result = _disjoint_nc2_combinations([(0, 1), (2, 3)])
+    assert isinstance(result, list)
+    assert all(isinstance(p, tuple) and len(p) == 2 for p in result)
+    # inner entries are the original 2-tuples
+    assert result == [((0, 1), (2, 3))]
+
+
+def test_disjoint_nc2_combinations_preserves_order_of_combinations():
+    result = _disjoint_nc2_combinations([(0, 1), (2, 3), (4, 5)])
+    # itertools.combinations order with all disjoint: 3 combos.
+    assert result == [((0, 1), (2, 3)), ((0, 1), (4, 5)), ((2, 3), (4, 5))]
+
+
+# ---------------------------------------------------------------------------
+# RouteCQC.__init__ / __eq__ / __repr__
+# ---------------------------------------------------------------------------
+
+
+def test_init_stores_device_graph():
+    g = line_graph(4)
+    router = RouteCQC(g)
+    assert router.device_graph is g
+
+
+def test_eq_equal_graphs_different_objects():
+    a = RouteCQC(line_graph(4))
+    b = RouteCQC(line_graph(4))
+    assert a == b
+    assert not (a != b)
+
+
+def test_eq_different_topology():
+    a = RouteCQC(line_graph(4))
+    b = RouteCQC(nx.Graph([(LINE_QUBITS[0], LINE_QUBITS[1])]))
+    assert a != b
+
+
+def test_eq_undirected_vs_directed_is_false():
+    a = RouteCQC(line_graph(3))
+    b = RouteCQC(directed_line_graph(3))
+    assert a != b
+
+
+def test_eq_with_non_routecqc_raises_attribute_error():
+    router = RouteCQC(line_graph(3))
+    with pytest.raises(AttributeError):
+        _ = router == 5
+
+
+def test_repr_contains_class_name_and_adjacency():
+    router = RouteCQC(line_graph(3))
+    text = repr(router)
+    assert text.startswith("cirq.RouteCQC(nx.Graph(")
+    assert "LineQubit(0)" in text
+
+
+# ---------------------------------------------------------------------------
+# route_circuit : basic contract
+# ---------------------------------------------------------------------------
+
+
+def test_route_circuit_returns_triple_of_expected_types():
+    router = RouteCQC(line_graph(4))
+    circuit = cirq.Circuit(cirq.CNOT(LINE_QUBITS[0], LINE_QUBITS[3]))
+    result = router.route_circuit(circuit)
+    assert isinstance(result, tuple) and len(result) == 3
+    routed, initial_map, swap_map = result
+    assert isinstance(routed, cirq.AbstractCircuit)
+    assert isinstance(initial_map, dict)
+    assert isinstance(swap_map, dict)
+    for k, v in initial_map.items():
+        assert isinstance(k, cirq.Qid) and isinstance(v, cirq.Qid)
+
+
+def test_route_circuit_makes_all_two_qubit_ops_adjacent():
+    qs = cirq.LineQubit.range(5)
+    device = line_graph(5)
+    circuit = cirq.Circuit(
+        cirq.CNOT(qs[0], qs[4]),
+        cirq.CNOT(qs[1], qs[3]),
+        cirq.CNOT(qs[2], qs[0]),
+    )
+    router = RouteCQC(device)
+    routed, _, _ = router.route_circuit(circuit)
+    for op in routed.all_operations():
+        if cirq.num_qubits(op) == 2:
+            a, b = op.qubits
+            assert device.has_edge(a, b)
+
+
+def test_route_circuit_preserves_unitary_up_to_permutation():
+    qs = cirq.LineQubit.range(4)
+    device = line_graph(4)
+    circuit = cirq.Circuit(
+        cirq.H(qs[0]),
+        cirq.CNOT(qs[0], qs[3]),
+        cirq.CNOT(qs[3], qs[1]),
+        cirq.X(qs[2]),
+    )
+    router = RouteCQC(device)
+    routed, initial_map, swap_map = router.route_circuit(circuit)
+    cirq.testing.assert_circuits_have_same_unitary_given_final_permutation(
+        routed, circuit.transform_qubits(initial_map), swap_map
+    )
+
+
+def test_route_circuit_does_not_mutate_input():
+    qs = cirq.LineQubit.range(4)
+    circuit = cirq.Circuit(cirq.CNOT(qs[0], qs[3]))
+    before = circuit.copy()
+    RouteCQC(line_graph(4)).route_circuit(circuit)
+    assert circuit == before
+
+
+def test_route_circuit_already_adjacent_needs_no_swaps_with_identity_mapper():
+    qs = cirq.LineQubit.range(4)
+    circuit = cirq.Circuit(cirq.CNOT(qs[0], qs[1]), cirq.CNOT(qs[2], qs[3]))
+    routed, initial_map, _ = RouteCQC(line_graph(4)).route_circuit(
+        circuit, initial_mapper=_IdentityMapper(qs)
+    )
+    assert initial_map == {q: q for q in qs}
+    assert list(routed.all_operations()) == list(circuit.all_operations())
+
+
+
+# ---------------------------------------------------------------------------
+# tag_inserted_swaps / lookahead_radius
+# ---------------------------------------------------------------------------
+
+
+def test_tag_inserted_swaps_adds_routing_swap_tag():
+    qs = cirq.LineQubit.range(4)
+    circuit = cirq.Circuit(cirq.CNOT(qs[0], qs[3]))
+    routed, _, _ = RouteCQC(line_graph(4)).route_circuit(
+        circuit, initial_mapper=_IdentityMapper(qs), tag_inserted_swaps=True
+    )
+    tags = [t for op in routed.all_operations() for t in op.tags]
+    assert any(isinstance(t, cirq.RoutingSwapTag) for t in tags)
+
+
+def test_no_tag_when_tag_inserted_swaps_false():
+    qs = cirq.LineQubit.range(4)
+    circuit = cirq.Circuit(cirq.CNOT(qs[0], qs[3]))
+    routed, _, _ = RouteCQC(line_graph(4)).route_circuit(
+        circuit, initial_mapper=_IdentityMapper(qs), tag_inserted_swaps=False
+    )
+    tags = [t for op in routed.all_operations() for t in op.tags]
+    assert not any(isinstance(t, cirq.RoutingSwapTag) for t in tags)
+
+
+@pytest.mark.parametrize("radius", [0, 1, 8, 100])
+def test_lookahead_radius_values_still_route(radius):
+    qs = cirq.LineQubit.range(5)
+    device = line_graph(5)
+    circuit = cirq.Circuit(cirq.CNOT(qs[0], qs[4]), cirq.CNOT(qs[1], qs[3]))
+    routed, _, _ = RouteCQC(device).route_circuit(circuit, lookahead_radius=radius)
+    for op in routed.all_operations():
+        if cirq.num_qubits(op) == 2:
+            assert device.has_edge(*op.qubits)
+
+
+# ---------------------------------------------------------------------------
+# Error conditions and measurements
+# ---------------------------------------------------------------------------
+
+
+def test_three_qubit_gate_raises_value_error():
+    qs = cirq.LineQubit.range(3)
+    circuit = cirq.Circuit(cirq.CCX(qs[0], qs[1], qs[2]))
+    with pytest.raises(ValueError, match="only have ops that act on 1 or 2 qubits"):
+        RouteCQC(line_graph(4)).route_circuit(circuit)
+
+
+def test_three_qubit_measurement_is_allowed():
+    qs = cirq.LineQubit.range(3)
+    circuit = cirq.Circuit(cirq.measure(qs[0], qs[1], qs[2], key="m"))
+    routed, _, _ = RouteCQC(line_graph(4)).route_circuit(circuit)
+    assert isinstance(routed, cirq.AbstractCircuit)
+
+
+def test_intermediate_three_qubit_measurement_custom_key_raises():
+    qs = cirq.LineQubit.range(3)
+    circuit = cirq.Circuit(
+        cirq.measure(qs[0], qs[1], qs[2], key="custom"), cirq.X(qs[0])
+    )
+    with pytest.raises(ValueError, match="custom key are not supported"):
+        RouteCQC(line_graph(4)).route_circuit(circuit)
+
+
+def test_intermediate_three_qubit_measurement_default_key_is_split():
+    qs = cirq.LineQubit.range(3)
+    circuit = cirq.Circuit(cirq.measure(qs[0], qs[1], qs[2]), cirq.X(qs[0]))
+    routed, _, _ = RouteCQC(line_graph(4)).route_circuit(circuit)
+    measures = [op for op in routed.all_operations() if cirq.is_measurement(op)]
+    # The 3-qubit measurement must have been split into three 1-qubit measurements.
+    assert len(measures) == 3
+    assert all(cirq.num_qubits(op) == 1 for op in measures)
+
+
+def test_final_three_qubit_measurement_is_kept_intact():
+    qs = cirq.LineQubit.range(3)
+    circuit = cirq.Circuit(cirq.X(qs[0]), cirq.measure(qs[0], qs[1], qs[2], key="m"))
+    routed, _, _ = RouteCQC(line_graph(4)).route_circuit(circuit)
+    measures = [op for op in routed.all_operations() if cirq.is_measurement(op)]
+    assert len(measures) == 1
+    assert cirq.num_qubits(measures[0]) == 3
+
+
+# ---------------------------------------------------------------------------
+# __call__
+# ---------------------------------------------------------------------------
+
+
+def test_call_returns_equivalent_circuit():
+    qs = cirq.LineQubit.range(4)
+    circuit = cirq.Circuit(cirq.CNOT(qs[0], qs[3]))
+    router = RouteCQC(line_graph(4))
+    called = router(circuit, initial_mapper=_IdentityMapper(qs))
+    routed, _, _ = router.route_circuit(circuit, initial_mapper=_IdentityMapper(qs))
+    assert called == routed
+
+
+def test_call_propagates_value_error():
+    qs = cirq.LineQubit.range(3)
+    circuit = cirq.Circuit(cirq.CCX(qs[0], qs[1], qs[2]))
+    with pytest.raises(ValueError):
+        RouteCQC(line_graph(4))(circuit)
+
+
+def test_call_accepts_tag_inserted_swaps():
+    qs = cirq.LineQubit.range(4)
+    circuit = cirq.Circuit(cirq.CNOT(qs[0], qs[3]))
+    called = RouteCQC(line_graph(4))(
+        circuit, initial_mapper=_IdentityMapper(qs), tag_inserted_swaps=True
+    )
+    assert any(
+        isinstance(t, cirq.RoutingSwapTag)
+        for op in called.all_operations()
+        for t in op.tags
+    )
+
+
+# ---------------------------------------------------------------------------
+# _get_one_and_two_qubit_ops_as_timesteps
+# ---------------------------------------------------------------------------
+
+
+def test_get_one_and_two_qubit_ops_as_timesteps_basic():
+    qs = cirq.LineQubit.range(4)
+    circuit = cirq.Circuit(
+        cirq.X(qs[0]),
+        cirq.CNOT(qs[0], qs[1]),
+        cirq.CNOT(qs[2], qs[3]),
+        cirq.Y(qs[1]),
+    )
+    two_qubit_ops, single_qubit_ops = RouteCQC._get_one_and_two_qubit_ops_as_timesteps(circuit)
+    assert isinstance(two_qubit_ops, list) and isinstance(single_qubit_ops, list)
+    assert len(two_qubit_ops) == len(single_qubit_ops)
+    # First timestep has the two disjoint CNOTs.
+    first_two = two_qubit_ops[0]
+    assert len(first_two) == 2
+    assert all(cirq.num_qubits(op) == 2 for op in first_two)
+    # All single-qubit ops are captured.
+    single_ops = [op for ts in single_qubit_ops for op in ts]
+    assert sorted(str(op) for op in single_ops) == sorted(["X(q(0))", "Y(q(1))"])
+
+
+def test_get_one_and_two_qubit_ops_as_timesteps_intermediate_measure_default_key():
+    qs = cirq.LineQubit.range(3)
+    circuit = cirq.Circuit(
+        cirq.CNOT(qs[0], qs[1]), cirq.measure(qs[0], qs[1], qs[2]), cirq.X(qs[0])
+    )
+    two_qubit_ops, single_qubit_ops = RouteCQC._get_one_and_two_qubit_ops_as_timesteps(circuit)
+    single_ops = [op for ts in single_qubit_ops for op in ts]
+    measure_ops = [op for op in single_ops if cirq.is_measurement(op)]
+    assert len(measure_ops) == 3
+    assert all(cirq.num_qubits(op) == 1 for op in measure_ops)
+
+
+# ---------------------------------------------------------------------------
+# _replace_swaps_with_directional_decomposition
+# ---------------------------------------------------------------------------
+
+
+def test_replace_swaps_unidirectional_uses_hadamard_decomposition():
+    qs = cirq.LineQubit.range(3)
+    router = RouteCQC(directed_line_graph(3))
+    swap = cirq.SWAP(qs[0], qs[1])
+    circuit = cirq.Circuit(swap)
+    out = router._replace_swaps_with_directional_decomposition(circuit, {swap})
+    ops_out = list(out.all_operations())
+    assert len(ops_out) == 7
+    assert ops_out[0] == cirq.CNOT(qs[0], qs[1])
+    assert ops_out[1] == cirq.H(qs[0])
+    assert ops_out[2] == cirq.H(qs[1])
+    assert ops_out[3] == cirq.CNOT(qs[0], qs[1])
+    # The decomposition is unitary-equivalent to a SWAP.
+    cirq.testing.assert_allclose_up_to_global_phase(
+        cirq.Circuit(out.all_operations()).unitary(), circuit.unitary(), atol=1e-6
+    )
+
+
+def test_replace_swaps_reverse_only_edge_uses_correct_control():
+    qs = cirq.LineQubit.range(3)
+    dg = nx.DiGraph()
+    dg.add_edge(qs[1], qs[0])  # only the reverse direction exists
+    router = RouteCQC(dg)
+    swap = cirq.SWAP(qs[0], qs[1])
+    out = router._replace_swaps_with_directional_decomposition(cirq.Circuit(swap), {swap})
+    ops_out = list(out.all_operations())
+    assert len(ops_out) == 7
+    # Control/target must follow the existing edge direction (q1 -> q0).
+    assert ops_out[0] == cirq.CNOT(qs[1], qs[0])
+    assert ops_out[3] == cirq.CNOT(qs[1], qs[0])
+    assert ops_out[6] == cirq.CNOT(qs[1], qs[0])
+
+
+def test_replace_swaps_bidirectional_keeps_swap():
+    qs = cirq.LineQubit.range(3)
+    dg = nx.DiGraph()
+    dg.add_edges_from([(qs[0], qs[1]), (qs[1], qs[0])])
+    router = RouteCQC(dg)
+    swap = cirq.SWAP(qs[0], qs[1])
+    out = router._replace_swaps_with_directional_decomposition(cirq.Circuit(swap), {swap})
+    assert list(out.all_operations()) == [swap]
+
+
+def test_replace_swaps_op_not_in_routing_set_untouched():
+    qs = cirq.LineQubit.range(3)
+    router = RouteCQC(directed_line_graph(3))
+    swap = cirq.SWAP(qs[0], qs[1])
+    out = router._replace_swaps_with_directional_decomposition(cirq.Circuit(swap), set())
+    assert list(out.all_operations()) == [swap]
+
+
+def test_replace_swaps_preserves_tags_on_decomposed_ops():
+    qs = cirq.LineQubit.range(3)
+    router = RouteCQC(directed_line_graph(3))
+    tagged_swap = cirq.SWAP(qs[0], qs[1]).with_tags(cirq.RoutingSwapTag())
+    out = router._replace_swaps_with_directional_decomposition(
+        cirq.Circuit(tagged_swap), {tagged_swap}
+    )
+    assert all(cirq.RoutingSwapTag() in op.tags for op in out.all_operations())
+
+
+# ---------------------------------------------------------------------------
+# Directed graph end-to-end
+# ---------------------------------------------------------------------------
+
+
+def test_directed_device_routing_produces_direction_respecting_cnots():
+    qs = cirq.LineQubit.range(4)
+    dg = directed_line_graph(4)
+    ug = dg.to_undirected()
+    circuit = cirq.Circuit(cirq.CNOT(qs[0], qs[3]))
+    routed, _, _ = RouteCQC(dg).route_circuit(
+        circuit, initial_mapper=cirq.LineInitialMapper(ug)
+    )
+    for op in routed.all_operations():
+        if cirq.num_qubits(op) == 2:
+            # Every 2-qubit op must be executable along an existing directed edge.
+            assert dg.has_edge(*op.qubits)
+
+
+# ---------------------------------------------------------------------------
+# MappingManager-based classmethods
+# ---------------------------------------------------------------------------
+
+
+def test_initial_candidate_swaps_returns_incident_edges():
+    mm = make_mapping_manager(line_graph(4), 4)
+    cands = RouteCQC._initial_candidate_swaps(mm, [(0, 3)])
+    assert isinstance(cands, list)
+    assert all(len(p) == 2 for p in cands)
+    # Candidates are edges incident to the physical images of logical 0 and 3.
+    assert (int(0), int(1)) in [(int(a), int(b)) for a, b in cands] or (
+        (int(1), int(0)) in [(int(a), int(b)) for a, b in cands]
+    )
+
+
+def test_initial_candidate_swaps_directed_uses_undirected_edges():
+    qs = cirq.LineQubit.range(3)
+    dg = nx.DiGraph()
+    dg.add_edges_from([(qs[0], qs[1]), (qs[1], qs[2])])
+    mm = mapping_manager.MappingManager(dg, {q: q for q in qs})
+    cands = {(int(a), int(b)) for a, b in RouteCQC._initial_candidate_swaps(mm, [(0, 2)])}
+    # Undirected edges incident to 0 and 2 -> {0-1, 2-1}.
+    assert cands == {(0, 1), (2, 1)}
+
+
+def test_cost_is_symmetric_and_does_not_change_mapping():
+    mm = make_mapping_manager(line_graph(4), 4)
+    before = list(mm.logical_to_physical)
+    result = RouteCQC._cost(mm, ((0, 1),), [(0, 3)])
+    assert result == (2, 2)
+    assert list(mm.logical_to_physical) == before
+
+
+def test_cost_empty_swaps_reports_plain_distance():
+    mm = make_mapping_manager(line_graph(4), 4)
+    # No swap applied: distance from logical 0 to logical 1 is one edge.
+    assert RouteCQC._cost(mm, (), [(0, 1)]) == (1, 1)
+    assert RouteCQC._cost(mm, (), [(0, 3)]) == (3, 3)
+
+
+def test_choose_single_swap_returns_tuple_of_pairs():
+    mm = make_mapping_manager(line_graph(4), 4)
+    chosen = RouteCQC._choose_single_swap(mm, [[(0, 3)]], 0, 8)
+    assert isinstance(chosen, tuple)
+    assert len(chosen) >= 1
+    assert all(len(p) == 2 for p in chosen)
+
+
+def test_choose_pair_of_swaps_returns_tuple():
+    mm = make_mapping_manager(line_graph(4), 4)
+    chosen = RouteCQC._choose_pair_of_swaps(mm, [[(0, 3)]], 0, 8)
+    assert isinstance(chosen, tuple)
+    assert all(len(p) == 2 for p in chosen)
+
+
+def test_choose_optimal_swap_returns_none_when_ambiguous():
+    mm = make_mapping_manager(line_graph(4), 4)
+    sigma = [((0, 1),), ((2, 3),)]
+    # Tied costs across a lookahead that cannot break the tie -> None.
+    assert RouteCQC._choose_optimal_swap(mm, [[], [], []], 0, 1, sigma) is None
+
+
+def test_choose_optimal_swap_returns_first_when_unresolvable_but_no_lookahead():
+    mm = make_mapping_manager(line_graph(4), 4)
+    sigma = [((0, 1),), ((2, 3),)]
+    # lookahead extends past the number of timesteps -> falls back to first.
+    assert RouteCQC._choose_optimal_swap(mm, [[], [], []], 0, 8, sigma) == ((0, 1),)
+
+
+def test_brute_force_strategy_returns_shortest_path_swaps():
+    mm = make_mapping_manager(line_graph(4), 4)
+    swaps = RouteCQC._brute_force_strategy(mm, [[(0, 3)]], 0)
+    assert swaps == ((0, 1), (0, 2))
+
+
+def test_brute_force_strategy_adjacent_yields_empty():
+    mm = make_mapping_manager(line_graph(4), 4)
+    swaps = RouteCQC._brute_force_strategy(mm, [[(0, 1)]], 0)
+    assert swaps == ()
+
+
+def test_route_returns_routed_ops_and_inserted_swaps():
+    qs = cirq.LineQubit.range(4)
+    mm = make_mapping_manager(line_graph(4), 4)
+    circuit = cirq.Circuit(cirq.CNOT(qs[0], qs[3]))
+    two_qubit_ops, single_qubit_ops = RouteCQC._get_one_and_two_qubit_ops_as_timesteps(circuit)
+    routed_ops, inserted_swaps = RouteCQC._route(
+        mm, two_qubit_ops, single_qubit_ops, lookahead_radius=8
+    )
+    assert isinstance(routed_ops, list)
+    assert all(isinstance(ts, list) for ts in routed_ops)
+    assert isinstance(inserted_swaps, set)
+    assert inserted_swaps  # a swap must have been inserted for this far-apart gate
+    assert all(isinstance(op, cirq.Operation) for op in inserted_swaps)
+
+
+# ---------------------------------------------------------------------------
+# deep unrolling of CircuitOperations
+# ---------------------------------------------------------------------------
+
+
+def test_deep_context_unrolls_circuit_operation():
+    qs = cirq.LineQubit.range(4)
+    device = line_graph(4)
+    sub = cirq.FrozenCircuit(cirq.CNOT(qs[0], qs[1]), cirq.CNOT(qs[1], qs[2]))
+    tagged_op = cirq.CircuitOperation(sub).with_tags("<mapped_circuit_op>")
+    circuit = cirq.Circuit(tagged_op)
+    routed, _, _ = RouteCQC(device).route_circuit(
+        circuit,
+        context=cirq.TransformerContext(deep=True),
+        initial_mapper=cirq.LineInitialMapper(device),
+    )
+    assert not any(
+        cirq.num_qubits(op) > 2 and not cirq.is_measurement(op)
+        for op in routed.all_operations()
+    )
+
+
+def test_three_qubit_circuit_operation_without_deep_raises():
+    qs = cirq.LineQubit.range(4)
+    sub = cirq.FrozenCircuit(cirq.CNOT(qs[0], qs[1]), cirq.CNOT(qs[1], qs[2]))
+    tagged_op = cirq.CircuitOperation(sub).with_tags("<mapped_circuit_op>")
+    circuit = cirq.Circuit(tagged_op)
+    with pytest.raises(ValueError):
+        RouteCQC(line_graph(4)).route_circuit(circuit)
+
+
+# ---------------------------------------------------------------------------
+# Additional deterministic / invariant checks
+# ---------------------------------------------------------------------------
+
+
+def test_disjoint_nc2_combinations_duplicate_pairs():
+    # Identical pairs overlap -> no disjoint combination.
+    assert _disjoint_nc2_combinations([(0, 1), (0, 1)]) == []
+
+
+def test_route_is_deterministic_on_fixed_random_circuit():
+    qs = cirq.LineQubit.range(5)
+    device = line_graph(5)
+    circuit = cirq.testing.random_circuit(
+        qubits=qs, n_moments=8, op_density=0.6, random_state=1234
+    )
+    router = RouteCQC(device)
+    first, _, _ = router.route_circuit(circuit)
+    second, _, _ = router.route_circuit(circuit)
+    assert first == second
+
+
+def test_route_fixed_random_circuit_satisfies_all_invariants():
+    qs = cirq.LineQubit.range(5)
+    device = line_graph(5)
+    circuit = cirq.testing.random_circuit(
+        qubits=qs, n_moments=8, op_density=0.6, random_state=99
+    )
+    routed, initial_map, swap_map = RouteCQC(device).route_circuit(circuit)
+    # Every two-qubit gate is now between adjacent device qubits.
+    assert all(
+        device.has_edge(*op.qubits)
+        for op in routed.all_operations()
+        if cirq.num_qubits(op) == 2
+    )
+    # Unitary preserved up to a final permutation.
+    cirq.testing.assert_circuits_have_same_unitary_given_final_permutation(
+        routed, circuit.transform_qubits(initial_map), swap_map
+    )
+
+
+def test_directed_routing_preserves_unitary_up_to_permutation():
+    qs = cirq.LineQubit.range(4)
+    dg = directed_line_graph(4)
+    ug = dg.to_undirected()
+    circuit = cirq.Circuit(cirq.CNOT(qs[0], qs[3]))
+    routed, initial_map, swap_map = RouteCQC(dg).route_circuit(
+        circuit, initial_mapper=cirq.LineInitialMapper(ug)
+    )
+    cirq.testing.assert_circuits_have_same_unitary_given_final_permutation(
+        routed, circuit.transform_qubits(initial_map), swap_map
+    )
+
+
+def test_initial_mapper_result_is_returned_verbatim():
+    qs = cirq.LineQubit.range(4)
+    circuit = cirq.Circuit(cirq.CNOT(qs[0], qs[1]))
+    mapper = _IdentityMapper(qs)
+    _, initial_map, _ = RouteCQC(line_graph(4)).route_circuit(
+        circuit, initial_mapper=mapper
+    )
+    assert initial_map == mapper.initial_mapping(circuit)
+
+
+def test_route_with_tag_inserted_swaps_tags_returned_swaps():
+    qs = cirq.LineQubit.range(4)
+    device = line_graph(4)
+    mm = make_mapping_manager(device, 4)
+    circuit = cirq.Circuit(cirq.CNOT(qs[0], qs[3]))
+    two_qubit_ops, single_qubit_ops = RouteCQC._get_one_and_two_qubit_ops_as_timesteps(circuit)
+    _, inserted_swaps = RouteCQC._route(
+        mm, two_qubit_ops, single_qubit_ops, lookahead_radius=8, tag_inserted_swaps=True
+    )
+    assert inserted_swaps
+    assert all(cirq.RoutingSwapTag() in op.tags for op in inserted_swaps)
+
+
+def test_ne_operator_is_reflection_of_eq():
+    a = RouteCQC(line_graph(3))
+    b = RouteCQC(line_graph(3))
+    c = RouteCQC(line_graph(4))
+    assert (a == b) and not (a != b)
+    assert (a != c) and not (a == c)
+
+
+def test_grid_device_routing_invariants():
+    q = [cirq.GridQubit(0, 0), cirq.GridQubit(0, 1), cirq.GridQubit(1, 0), cirq.GridQubit(1, 1)]
+    device = nx.Graph([(q[0], q[1]), (q[0], q[2]), (q[1], q[3]), (q[2], q[3])])
+    circuit = cirq.Circuit(cirq.CNOT(q[0], q[3]), cirq.CNOT(q[1], q[2]))
+    router = RouteCQC(device)
+    routed, initial_map, swap_map = router.route_circuit(circuit)
+    assert all(
+        device.has_edge(*op.qubits)
+        for op in routed.all_operations()
+        if cirq.num_qubits(op) == 2
+    )
+    cirq.testing.assert_circuits_have_same_unitary_given_final_permutation(
+        routed, circuit.transform_qubits(initial_map), swap_map
+    )
+    assert routed == router.route_circuit(circuit)[0]
+
+
+def test_route_untagged_inserted_swaps():
+    qs = cirq.LineQubit.range(4)
+    mm = make_mapping_manager(line_graph(4), 4)
+    circuit = cirq.Circuit(cirq.CNOT(qs[0], qs[3]))
+    two_qubit_ops, single_qubit_ops = RouteCQC._get_one_and_two_qubit_ops_as_timesteps(circuit)
+    _, inserted_swaps = RouteCQC._route(
+        mm, two_qubit_ops, single_qubit_ops, lookahead_radius=8, tag_inserted_swaps=False
+    )
+    assert inserted_swaps
+    assert all(not op.tags for op in inserted_swaps)

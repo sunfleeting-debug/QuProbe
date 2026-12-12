@@ -1,0 +1,4890 @@
+{
+  "bug_id": "qutip_heom_final_ado",
+  "base_code": "# === Segment 0 ===\nimport numpy as np\nimport pytest\nimport qutip\nfrom qutip import Qobj, QobjEvo, sigmax, sigmaz, sigmay, identity, destroy, num\nfrom qutip.solver.heom.bofin_solvers import heomsolve, HierarchyADOs, HierarchyADOsState, HEOMResult, HEOMSolver, HSolverDL\nfrom qutip.solver.heom.bofin_baths import BathExponent, BosonicBath, DrudeLorentzBath, FermionicBath\n\ndef _make_bosonic_bath(Q=None, lam=0.1, gamma=0.5, T=1.0, Nk=1):\n    if Q is None:\n        Q = sigmaz()\n    return DrudeLorentzBath(Q=Q, lam=lam, gamma=gamma, Nk=Nk, T=T)\n\ndef _make_heom_solver(max_depth=2, Nk=1, lam=0.1, gamma=0.5, T=1.0):\n    H = 0.5 * sigmaz()\n    bath = _make_bosonic_bath(lam=lam, gamma=gamma, T=T, Nk=Nk)\n    return HEOMSolver(H, bath=bath, max_depth=max_depth)\n\ndef test_hierarchy_ados_labels_and_idx_s0_1():\n    bath = _make_bosonic_bath(Nk=1)\n    ados = HierarchyADOs(bath.exponents, max_depth=2)\n    assert all((sum(lbl) <= 2 for lbl in ados.labels))\n    assert (0,) * len(ados.exponents) in ados.labels\n    for i, lbl in enumerate(ados.labels):\n        assert ados.idx(lbl) == i\n    from qutip import state_number_enumerate\n    expected = list(state_number_enumerate(ados.dims, 2))\n    assert ados.labels == expected\n\ndef test_hierarchy_ados_next_prev_s0_2():\n    bath = _make_bosonic_bath(Nk=1)\n    ados = HierarchyADOs(bath.exponents, max_depth=2)\n    zero = (0,) * len(ados.exponents)\n    nxt = ados.next(zero, 0)\n    assert nxt is not None\n    assert nxt[0] == 1\n    assert ados.prev(nxt, 0) == zero\n    assert ados.prev(zero, 0) is None\n    deep = tuple([2] + [0] * (len(ados.exponents) - 1))\n    assert ados.next(deep, 0) is None\n\ndef test_hierarchy_ados_exps_s0_3():\n    bath = _make_bosonic_bath(Nk=1)\n    ados = HierarchyADOs(bath.exponents, max_depth=2)\n    zero = (0,) * len(ados.exponents)\n    assert ados.exps(zero) == ()\n    one = tuple([1] + [0] * (len(ados.exponents) - 1))\n    exps = ados.exps(one)\n    assert len(exps) == 1\n    assert exps[0] is ados.exponents[0]\n\ndef test_hierarchy_ados_filter_level_s0_4():\n    bath = _make_bosonic_bath(Nk=1)\n    ados = HierarchyADOs(bath.exponents, max_depth=2)\n    lvl0 = ados.filter(level=0)\n    assert lvl0 == [(0,) * len(ados.exponents)]\n    lvl1 = ados.filter(level=1)\n    assert all((sum(lbl) == 1 for lbl in lvl1))\n    assert len(lvl1) == len(ados.exponents)\n\ndef test_hierarchy_ados_filter_errors_s0_5():\n    bath = _make_bosonic_bath(Nk=1)\n    ados = HierarchyADOs(bath.exponents, max_depth=2)\n    with pytest.raises(ValueError):\n        ados.filter(tags=[None, None], dims=[None])\n    with pytest.raises(ValueError):\n        ados.filter(level=1, tags=[None, None, None])\n\ndef test_hierarchy_ados_state_extract_s0_6():\n    bath = _make_bosonic_bath(Nk=1)\n    ados = HierarchyADOs(bath.exponents, max_depth=1)\n    n = 2\n    n_ados = len(ados.labels)\n    rho = Qobj(np.eye(n) / n, dims=[[2], [2]])\n    ado_state = np.zeros((n_ados, n, n), dtype=complex)\n    for i in range(n_ados):\n        ado_state[i] = np.eye(n) * (i + 1)\n    state = HierarchyADOsState(rho, ados, ado_state)\n    extracted = state.extract(0)\n    assert isinstance(extracted, Qobj)\n    assert np.allclose(extracted.full(), np.eye(n))\n    zero_label = (0,) * len(ados.exponents)\n    extracted2 = state.extract(zero_label)\n    assert np.allclose(extracted2.full(), np.eye(n))\n    assert state.max_depth == ados.max_depth\n\ndef test_heomsolver_construction_s0_7():\n    solver = _make_heom_solver(max_depth=2, Nk=1)\n    assert solver.ados.max_depth == 2\n    assert solver._n_ados == len(solver.ados.labels)\n    assert solver._n_exponents == len(solver.ados.exponents)\n    assert solver._sys_shape == 2\n    assert solver._sup_shape == 4\n    assert solver.rhs.dims == [[4 * solver._n_ados], [4 * solver._n_ados]]\n\ndef test_heomsolver_type_error_s0_8():\n    with pytest.raises(TypeError):\n        HEOMSolver('not a qobj', bath=_make_bosonic_bath(), max_depth=1)\n\ndef test_heomsolver_combine_bath_exponents_mismatch_s0_9():\n    bath1 = _make_bosonic_bath(Q=sigmaz(), Nk=1)\n    bath2 = _make_bosonic_bath(Q=identity(3), Nk=1)\n    with pytest.raises(ValueError):\n        HEOMSolver(0.5 * sigmaz(), bath=[bath1, bath2], max_depth=1)\n\ndef test_heomsolver_grad_n_s0_10():\n    solver = _make_heom_solver(max_depth=2, Nk=1)\n    zero = (0,) * len(solver.ados.exponents)\n    op = solver._grad_n(zero)\n    assert op.shape == (solver._sup_shape, solver._sup_shape)\n    assert np.allclose(op.to_array(), 0.0)\n\ndef test_heomsolver_grad_prev_next_bosonic_s0_11():\n    solver = _make_heom_solver(max_depth=2, Nk=1)\n    one = tuple([1] + [0] * (len(solver.ados.exponents) - 1))\n    op_prev = solver._grad_prev(one, 0)\n    assert op_prev.shape == (solver._sup_shape, solver._sup_shape)\n    op_next = solver._grad_next(one, 0)\n    assert op_next.shape == (solver._sup_shape, solver._sup_shape)\n\ndef test_heomsolver_rhs_hermiticity_preservation_s0_12():\n    solver = _make_heom_solver(max_depth=1, Nk=1)\n    n = solver._sys_shape\n    n_ados = solver._n_ados\n    rng = np.random.default_rng(42)\n    A = rng.standard_normal((n, n)) + 1j * rng.standard_normal((n, n))\n    rho = (A + A.conj().T) / 2\n    full = np.zeros((n_ados, n, n), dtype=complex)\n    full[0] = rho\n    vec = full.reshape(-1)\n    rhs_mat = solver.rhs(0).full()\n    out = rhs_mat @ vec\n    out_full = out.reshape((n_ados, n, n))\n    assert np.allclose(out_full[0], out_full[0].conj().T, atol=1e-10)\n\ndef test_heomsolver_prepare_state_errors_s0_13():\n    solver = _make_heom_solver(max_depth=1, Nk=1)\n    with pytest.raises(TypeError):\n        solver._prepare_state(12345)\n    with pytest.raises(ValueError):\n        solver._prepare_state(np.zeros((3, 3, 3), dtype=complex))\n    with pytest.raises(ValueError):\n        solver._prepare_state(Qobj(np.eye(3), dims=[[3], [3]]))\n\ndef test_heomsolver_restore_state_roundtrip_s0_14():\n    solver = _make_heom_solver(max_depth=1, Nk=1)\n    n = solver._sys_shape\n    n_ados = solver._n_ados\n    rho0 = Qobj(np.array([[1, 0], [0, 0]], dtype=complex), dims=[[2], [2]])\n    prepared = solver._prepare_state(rho0)\n    restored = solver._restore_state(prepared)\n    assert isinstance(restored, HierarchyADOsState)\n    assert np.allclose(restored.rho.full(), rho0.full())\n\ndef test_heomsolver_steady_state_time_dependent_error_s0_15():\n    H = QobjEvo([[sigmaz(), lambda t: 1.0]])\n    bath = _make_bosonic_bath(Nk=1)\n    solver = HEOMSolver(H, bath=bath, max_depth=1)\n    with pytest.raises(ValueError):\n        solver.steady_state(use_mkl=False)\n\ndef test_heomsolver_run_store_ados_s0_16():\n    H = 0.5 * sigmaz()\n    bath = _make_bosonic_bath(Nk=1, lam=0.05, gamma=0.5, T=1.0)\n    solver = HEOMSolver(H, bath=bath, max_depth=1, options={'store_ados': True, 'store_states': True})\n    rho0 = Qobj(np.array([[1, 0], [0, 0]], dtype=complex), dims=[[2], [2]])\n    tlist = np.linspace(0, 0.3, 4)\n    res = solver.run(rho0, tlist)\n    assert len(res.ado_states) == 4\n    assert res.final_ado_state is not None\n\ndef test_heomsolver_start_s0_17():\n    solver = _make_heom_solver(max_depth=1, Nk=1)\n    rho0 = Qobj(np.array([[1, 0], [0, 0]], dtype=complex), dims=[[2], [2]])\n    solver.start(rho0, 0.0)\n    assert solver._integrator is not None\n\ndef test_hsolverdl_construction_s0_18():\n    solver = HSolverDL(H_sys=0.5 * sigmaz(), coup_op=sigmaz(), coup_strength=0.05, temperature=1.0, N_cut=1, N_exp=2, cut_freq=0.5)\n    assert solver.coup_strength == 0.05\n    assert solver.cut_freq == 0.5\n    assert solver.temperature == 1.0\n    assert solver.N_exp == 2\n    assert solver.bnd_cut_approx is False\n    assert solver.ados.max_depth == 1\n\ndef test_hsolverdl_bnd_cut_approx_s0_19():\n    solver = HSolverDL(H_sys=0.5 * sigmaz(), coup_op=sigmaz(), coup_strength=0.05, temperature=1.0, N_cut=1, N_exp=2, cut_freq=0.5, bnd_cut_approx=True)\n    assert solver.bnd_cut_approx is True\n\ndef test_heomsolver_environment_api_s0_20():\n    from qutip.core.environment import ExponentialBosonicEnvironment\n    env = ExponentialBosonicEnvironment(ck_real=[0.1], vk_real=[0.5], ck_imag=[0.0], vk_imag=[0.0])\n    H = 0.5 * sigmaz()\n    solver = HEOMSolver(H, bath=(env, sigmaz()), max_depth=1)\n    assert solver._n_exponents >= 1\n\ndef test_heomsolver_invalid_bath_spec_s0_21():\n    with pytest.raises(ValueError):\n        HEOMSolver(0.5 * sigmaz(), bath='not a bath', max_depth=1)\n\ndef test_gather_heom_rhs_s0_22():\n    from qutip.solver.heom.bofin_solvers import _GatherHEOMRHS\n    from qutip.core import data as _data\n    f_idx = lambda x: x\n    gather = _GatherHEOMRHS(f_idx, block=2, nhe=2)\n    op = _data.identity(2, dtype='csr')\n    gather.add_op(0, 0, op)\n    gather.add_op(0, 1, op)\n    result = gather.gather()\n    assert result.shape == (4, 4)\n    arr = result.to_array()\n    assert np.allclose(arr[:2, :2], np.eye(2))\n    assert np.allclose(arr[:2, 2:4], np.eye(2))\n    assert np.allclose(arr[2:, :2], 0.0)\n\n# === Segment 1 ===\nimport numpy as np\nimport pytest\nimport qutip\nfrom qutip import Qobj, sigmaz, sigmax, destroy, num, identity\nfrom qutip.solver.heom.bofin_solvers import heomsolve, HierarchyADOs, HierarchyADOsState, HEOMResult, HEOMSolver, HSolverDL\nfrom qutip.solver.heom.bofin_baths import BathExponent, BosonicBath, DrudeLorentzBath, FermionicBath\n\ndef _make_bosonic_bath_s1(Q=None, lam=0.1, gamma=0.5, T=1.0, Nk=1):\n    if Q is None:\n        Q = sigmaz()\n    return DrudeLorentzBath(Q=Q, lam=lam, gamma=gamma, Nk=Nk, T=T)\n\ndef _make_heom_solver_s1(max_depth=2, Nk=1, lam=0.1, gamma=0.5, T=1.0):\n    H = 0.5 * sigmaz()\n    bath = _make_bosonic_bath_s1(lam=lam, gamma=gamma, T=T, Nk=Nk)\n    return HEOMSolver(H, bath=bath, max_depth=max_depth)\n\ndef test_heomsolve_returns_result_with_expected_structure_s1_1():\n    H = 0.5 * sigmaz()\n    bath = _make_bosonic_bath_s1(lam=0.1, gamma=0.5, T=1.0, Nk=1)\n    rho0 = qutip.ket2dm(qutip.basis(2, 0))\n    tlist = np.linspace(0.0, 0.5, 5)\n    res = heomsolve(H, bath, max_depth=2, state0=rho0, tlist=tlist)\n    assert isinstance(res, HEOMResult)\n    assert len(res.times) == len(tlist)\n    assert np.allclose(res.times, tlist)\n    final = res.states[-1]\n    assert abs(final.tr() - 1.0) < 1e-06\n    assert (res.states[0] - rho0).norm() < 1e-10\n\ndef test_heomsolve_with_e_ops_and_args_s1_2():\n    H = 0.5 * sigmaz()\n    bath = _make_bosonic_bath_s1(lam=0.1, gamma=0.5, T=1.0, Nk=1)\n    rho0 = qutip.ket2dm(qutip.basis(2, 0))\n    tlist = np.linspace(0.0, 0.4, 4)\n    e_ops = [sigmaz()]\n    res = heomsolve(H, bath, max_depth=2, state0=rho0, tlist=tlist, e_ops=e_ops)\n    assert len(res.expect) == 1\n    assert len(res.expect[0]) == len(tlist)\n    assert abs(res.expect[0][0] - 1.0) < 1e-08\n\ndef test_hierarchy_ados_filter_by_level_s1_3():\n    bath = _make_bosonic_bath_s1(lam=0.1, gamma=0.5, T=1.0, Nk=1)\n    solver = HEOMSolver(0.5 * sigmaz(), bath=bath, max_depth=2)\n    ados = solver.ados\n    level0 = ados.filter(level=0)\n    assert level0 == [(0, 0)]\n    level1 = ados.filter(level=1)\n    assert len(level1) == 2\n    for label in level1:\n        assert sum(label) == 1\n    level2 = ados.filter(level=2)\n    assert len(level2) == 3\n    for label in level2:\n        assert sum(label) == 2\n\ndef test_hierarchy_ados_filter_by_tags_s1_4():\n    bath = _make_bosonic_bath_s1(lam=0.1, gamma=0.5, T=1.0, Nk=1)\n    solver = HEOMSolver(0.5 * sigmaz(), bath=bath, max_depth=2)\n    ados = solver.ados\n    tags = [exp.tag for exp in ados.exponents]\n    assert len(tags) == 2\n    filtered = ados.filter(tags=[tags[0]])\n    assert len(filtered) >= 1\n    for label in filtered:\n        assert sum(label) == 1\n    filtered_wild = ados.filter(tags=[None])\n    assert len(filtered_wild) == len(ados.filter(level=1))\n\ndef test_hierarchy_ados_filter_invalid_lengths_s1_5():\n    bath = _make_bosonic_bath_s1(lam=0.1, gamma=0.5, T=1.0, Nk=1)\n    solver = HEOMSolver(0.5 * sigmaz(), bath=bath, max_depth=2)\n    ados = solver.ados\n    tags = [exp.tag for exp in ados.exponents]\n    with pytest.raises(ValueError):\n        ados.filter(tags=tags, dims=[None])\n\n# === Segment 2 ===\nimport numpy as np\nimport pytest\nimport qutip\nfrom qutip import Qobj, sigmaz, sigmax, destroy, num, identity\nfrom qutip.solver.heom.bofin_solvers import heomsolve, HierarchyADOs, HierarchyADOsState, HEOMResult, HEOMSolver, HSolverDL\nfrom qutip.solver.heom.bofin_baths import BathExponent, BosonicBath, DrudeLorentzBath, FermionicBath\n\ndef _make_bosonic_bath_s2(Q=None, lam=0.1, gamma=0.5, T=1.0, Nk=1):\n    if Q is None:\n        Q = sigmaz()\n    return DrudeLorentzBath(Q=Q, lam=lam, gamma=gamma, Nk=Nk, T=T)\n\ndef _make_heom_solver_s2(max_depth=2, Nk=1, lam=0.1, gamma=0.5, T=1.0):\n    H = 0.5 * sigmaz()\n    bath = _make_bosonic_bath_s2(lam=lam, gamma=gamma, T=T, Nk=Nk)\n    return HEOMSolver(H, bath=bath, max_depth=max_depth)\n\ndef test_heomsolve_returns_result_with_expected_structure_s2_1():\n    H = 0.5 * sigmaz()\n    bath = _make_bosonic_bath_s2(lam=0.1, gamma=0.5, T=1.0, Nk=1)\n    rho0 = qutip.ket2dm(qutip.basis(2, 0))\n    tlist = np.linspace(0.0, 0.5, 5)\n    res = heomsolve(H, bath, max_depth=2, state0=rho0, tlist=tlist)\n    assert isinstance(res, HEOMResult)\n    assert len(res.times) == len(tlist)\n    assert np.allclose(res.times, tlist)\n    final = res.states[-1]\n    assert abs(final.tr() - 1.0) < 1e-06\n    assert (res.states[0] - rho0).norm() < 1e-10\n\ndef test_heomsolve_with_e_ops_and_args_s2_2():\n    H = 0.5 * sigmaz()\n    bath = _make_bosonic_bath_s2(lam=0.1, gamma=0.5, T=1.0, Nk=1)\n    rho0 = qutip.ket2dm(qutip.basis(2, 0))\n    tlist = np.linspace(0.0, 0.4, 4)\n    e_ops = [sigmaz()]\n    res = heomsolve(H, bath, max_depth=2, state0=rho0, tlist=tlist, e_ops=e_ops)\n    assert len(res.expect) == 1\n    assert len(res.expect[0]) == len(tlist)\n    assert abs(res.expect[0][0] - 1.0) < 1e-08\n\ndef test_hierarchy_ados_filter_by_level_s2_3():\n    bath = _make_bosonic_bath_s2(lam=0.1, gamma=0.5, T=1.0, Nk=1)\n    solver = HEOMSolver(0.5 * sigmaz(), bath=bath, max_depth=2)\n    ados = solver.ados\n    level0 = ados.filter(level=0)\n    assert level0 == [(0, 0)]\n    level1 = ados.filter(level=1)\n    assert len(level1) == 2\n    for label in level1:\n        assert sum(label) == 1\n    level2 = ados.filter(level=2)\n    assert len(level2) == 3\n    for label in level2:\n        assert sum(label) == 2\n\ndef test_hierarchy_ados_filter_by_tags_s2_4():\n    bath = _make_bosonic_bath_s2(lam=0.1, gamma=0.5, T=1.0, Nk=1)\n    solver = HEOMSolver(0.5 * sigmaz(), bath=bath, max_depth=2)\n    ados = solver.ados\n    tags = [exp.tag for exp in ados.exponents]\n    assert len(tags) == 2\n    filtered = ados.filter(tags=[tags[0]])\n    assert len(filtered) >= 1\n    for label in filtered:\n        assert sum(label) == 1\n    filtered_wild = ados.filter(tags=[None])\n    assert len(filtered_wild) == len(ados.filter(level=1))\n\ndef test_hierarchy_ados_filter_by_types_s2_5():\n    bath = _make_bosonic_bath_s2(lam=0.1, gamma=0.5, T=1.0, Nk=1)\n    solver = HEOMSolver(0.5 * sigmaz(), bath=bath, max_depth=2)\n    ados = solver.ados\n    types = [exp.type for exp in ados.exponents]\n    filtered = ados.filter(types=[types[0]])\n    assert len(filtered) >= 1\n    for label in filtered:\n        assert sum(label) == 1\n    type_name = types[0].name\n    filtered_str = ados.filter(types=[type_name])\n    assert len(filtered_str) >= 1\n    filtered_wild = ados.filter(types=[None])\n    assert len(filtered_wild) == len(ados.filter(level=1))\n\ndef test_hierarchy_ados_filter_invalid_lengths_s2_6():\n    bath = _make_bosonic_bath_s2(lam=0.1, gamma=0.5, T=1.0, Nk=1)\n    solver = HEOMSolver(0.5 * sigmaz(), bath=bath, max_depth=2)\n    ados = solver.ados\n    tags = [exp.tag for exp in ados.exponents]\n    with pytest.raises(ValueError):\n        ados.filter(tags=tags, dims=[None])\n\n# === Segment 3 ===\nimport numpy as np\nimport pytest\nimport qutip\nfrom qutip import Qobj, sigmaz, sigmax, destroy, num, identity\nfrom qutip.solver.heom.bofin_solvers import heomsolve, HierarchyADOs, HierarchyADOsState, HEOMResult, HEOMSolver, HSolverDL\nfrom qutip.solver.heom.bofin_baths import BathExponent, BosonicBath, DrudeLorentzBath, FermionicBath\n\ndef _make_bosonic_bath_s3(Q=None, lam=0.1, gamma=0.5, T=1.0, Nk=1):\n    if Q is None:\n        Q = sigmaz()\n    return DrudeLorentzBath(Q=Q, lam=lam, gamma=gamma, Nk=Nk, T=T)\n\ndef _make_heom_solver_s3(max_depth=2, Nk=1, lam=0.1, gamma=0.5, T=1.0):\n    H = 0.5 * sigmaz()\n    bath = _make_bosonic_bath_s3(lam=lam, gamma=gamma, T=T, Nk=Nk)\n    return HEOMSolver(H, bath=bath, max_depth=max_depth)\n\ndef test_hierarchy_ados_filter_level_only_s3_1():\n    \"\"\"filter(level=...) returns only labels at that depth.\"\"\"\n    H = 0.5 * sigmaz()\n    bath = _make_bosonic_bath_s3(Nk=1)\n    solver = HEOMSolver(H, bath=bath, max_depth=2)\n    ados = solver.ados\n    labels0 = ados.filter(level=0)\n    assert labels0 == [(0, 0)]\n    labels1 = ados.filter(level=1)\n    assert len(labels1) == 2\n    for lab in labels1:\n        assert sum(lab) == 1\n    labels2 = ados.filter(level=2)\n    for lab in labels2:\n        assert sum(lab) == 2\n\ndef test_hierarchy_ados_filter_tags_s3_2():\n    \"\"\"filter(tags=...) filters by exponent tag.\"\"\"\n    H = 0.5 * sigmaz()\n    bath = _make_bosonic_bath_s3(Nk=1)\n    solver = HEOMSolver(H, bath=bath, max_depth=2)\n    ados = solver.ados\n    labels = ados.filter(tags=[None])\n    assert len(labels) >= 1\n    for lab in labels:\n        assert sum(lab) == 1\n    labels_none = ados.filter(tags=['nonexistent_tag_xyz'])\n    assert labels_none == []\n\ndef test_hierarchy_ados_filter_dims_s3_3():\n    \"\"\"filter(dims=...) filters by exponent dim.\"\"\"\n    H = 0.5 * sigmaz()\n    bath = _make_bosonic_bath_s3(Nk=1)\n    solver = HEOMSolver(H, bath=bath, max_depth=2)\n    ados = solver.ados\n    labels = ados.filter(dims=[None])\n    assert len(labels) >= 1\n    for lab in labels:\n        assert sum(lab) == 1\n    labels_none = ados.filter(dims=[999])\n    assert labels_none == []\n\ndef test_hierarchy_ados_filter_types_s3_4():\n    \"\"\"filter(types=...) filters by exponent type (str or actual type).\"\"\"\n    H = 0.5 * sigmaz()\n    bath = _make_bosonic_bath_s3(Nk=1)\n    solver = HEOMSolver(H, bath=bath, max_depth=2)\n    ados = solver.ados\n    labels_R = ados.filter(types=['R'])\n    for lab in labels_R:\n        assert sum(lab) == 1\n    labels_RI = ados.filter(types=['RI'])\n    for lab in labels_RI:\n        assert sum(lab) == 1\n    labels_actual = ados.filter(types=[BathExponent.types.R])\n    assert set(labels_actual) == set(labels_R)\n    with pytest.raises(KeyError):\n        ados.filter(types=['Z'])\n\ndef test_hierarchy_ados_filter_combined_s3_5():\n    \"\"\"filter with multiple parameters combined.\"\"\"\n    H = 0.5 * sigmaz()\n    bath = _make_bosonic_bath_s3(Nk=1)\n    solver = HEOMSolver(H, bath=bath, max_depth=2)\n    ados = solver.ados\n    labels = ados.filter(tags=[None], dims=[None], types=['R'])\n    for lab in labels:\n        assert sum(lab) == 1\n    labels_lvl = ados.filter(level=1, tags=[None])\n    assert set(labels_lvl) == set(ados.filter(level=1))\n\ndef test_hierarchy_ados_filter_mismatched_lengths_raises_s3_6():\n    \"\"\"filter with mismatched parameter list lengths raises ValueError.\"\"\"\n    H = 0.5 * sigmaz()\n    bath = _make_bosonic_bath_s3(Nk=1)\n    solver = HEOMSolver(H, bath=bath, max_depth=2)\n    ados = solver.ados\n    with pytest.raises(ValueError):\n        ados.filter(tags=[None], dims=[None, None])\n",
+  "base_test_names": [
+    "test_gather_heom_rhs_s0_22",
+    "test_heomsolve_returns_result_with_expected_structure_s1_1",
+    "test_heomsolve_returns_result_with_expected_structure_s2_1",
+    "test_heomsolve_with_e_ops_and_args_s1_2",
+    "test_heomsolve_with_e_ops_and_args_s2_2",
+    "test_heomsolver_combine_bath_exponents_mismatch_s0_9",
+    "test_heomsolver_construction_s0_7",
+    "test_heomsolver_environment_api_s0_20",
+    "test_heomsolver_grad_n_s0_10",
+    "test_heomsolver_grad_prev_next_bosonic_s0_11",
+    "test_heomsolver_invalid_bath_spec_s0_21",
+    "test_heomsolver_prepare_state_errors_s0_13",
+    "test_heomsolver_restore_state_roundtrip_s0_14",
+    "test_heomsolver_rhs_hermiticity_preservation_s0_12",
+    "test_heomsolver_run_store_ados_s0_16",
+    "test_heomsolver_start_s0_17",
+    "test_heomsolver_steady_state_time_dependent_error_s0_15",
+    "test_heomsolver_type_error_s0_8",
+    "test_hierarchy_ados_exps_s0_3",
+    "test_hierarchy_ados_filter_by_level_s1_3",
+    "test_hierarchy_ados_filter_by_level_s2_3",
+    "test_hierarchy_ados_filter_by_tags_s1_4",
+    "test_hierarchy_ados_filter_by_tags_s2_4",
+    "test_hierarchy_ados_filter_by_types_s2_5",
+    "test_hierarchy_ados_filter_combined_s3_5",
+    "test_hierarchy_ados_filter_dims_s3_3",
+    "test_hierarchy_ados_filter_errors_s0_5",
+    "test_hierarchy_ados_filter_invalid_lengths_s1_5",
+    "test_hierarchy_ados_filter_invalid_lengths_s2_6",
+    "test_hierarchy_ados_filter_level_only_s3_1",
+    "test_hierarchy_ados_filter_level_s0_4",
+    "test_hierarchy_ados_filter_mismatched_lengths_raises_s3_6",
+    "test_hierarchy_ados_filter_tags_s3_2",
+    "test_hierarchy_ados_filter_types_s3_4",
+    "test_hierarchy_ados_labels_and_idx_s0_1",
+    "test_hierarchy_ados_next_prev_s0_2",
+    "test_hierarchy_ados_state_extract_s0_6",
+    "test_hsolverdl_bnd_cut_approx_s0_19",
+    "test_hsolverdl_construction_s0_18"
+  ],
+  "accepted_snippets": [
+    "import numpy as np\n\nimport pytest\n\nimport qutip\n\nfrom qutip import Qobj, QobjEvo, sigmax, sigmaz, sigmay, identity, destroy, num\n\nfrom qutip.solver.heom.bofin_solvers import (\n    heomsolve,\n    HierarchyADOs,\n    HierarchyADOsState,\n    HEOMResult,\n    HEOMSolver,\n    HSolverDL,\n)\n\nfrom qutip.solver.heom.bofin_baths import (\n    BathExponent,\n    BosonicBath,\n    DrudeLorentzBath,\n    FermionicBath,\n)\n\ndef _make_bosonic_bath(Q=None, lam=0.1, gamma=0.5, T=1.0, Nk=1):\n    if Q is None:\n        Q = sigmaz()\n    return DrudeLorentzBath(Q=Q, lam=lam, gamma=gamma, Nk=Nk, T=T)\n\ndef _make_heom_solver(max_depth=2, Nk=1, lam=0.1, gamma=0.5, T=1.0):\n    H = 0.5 * sigmaz()\n    bath = _make_bosonic_bath(lam=lam, gamma=gamma, T=T, Nk=Nk)\n    return HEOMSolver(H, bath=bath, max_depth=max_depth)\n\ndef test_hierarchy_ados_labels_and_idx():\n    bath = _make_bosonic_bath(Nk=1)\n    ados = HierarchyADOs(bath.exponents, max_depth=2)\n    # labels are tuples of non-negative ints summing to <= max_depth\n    assert all(sum(lbl) <= 2 for lbl in ados.labels)\n    assert (0,) * len(ados.exponents) in ados.labels\n    # idx is inverse of labels\n    for i, lbl in enumerate(ados.labels):\n        assert ados.idx(lbl) == i\n    # number of labels matches enumeration\n    from qutip import state_number_enumerate\n    expected = list(state_number_enumerate(ados.dims, 2))\n    assert ados.labels == expected\n\ndef test_hierarchy_ados_next_prev():\n    bath = _make_bosonic_bath(Nk=1)\n    ados = HierarchyADOs(bath.exponents, max_depth=2)\n    zero = (0,) * len(ados.exponents)\n    nxt = ados.next(zero, 0)\n    assert nxt is not None\n    assert nxt[0] == 1\n    assert ados.prev(nxt, 0) == zero\n    # prev at zero returns None\n    assert ados.prev(zero, 0) is None\n    # next beyond max_depth returns None\n    deep = tuple([2] + [0] * (len(ados.exponents) - 1))\n    assert ados.next(deep, 0) is None\n\ndef test_hierarchy_ados_exps():\n    bath = _make_bosonic_bath(Nk=1)\n    ados = HierarchyADOs(bath.exponents, max_depth=2)\n    zero = (0,) * len(ados.exponents)\n    assert ados.exps(zero) == ()\n    one = tuple([1] + [0] * (len(ados.exponents) - 1))\n    exps = ados.exps(one)\n    assert len(exps) == 1\n    assert exps[0] is ados.exponents[0]\n\ndef test_hierarchy_ados_filter_level():\n    bath = _make_bosonic_bath(Nk=1)\n    ados = HierarchyADOs(bath.exponents, max_depth=2)\n    lvl0 = ados.filter(level=0)\n    assert lvl0 == [(0,) * len(ados.exponents)]\n    lvl1 = ados.filter(level=1)\n    assert all(sum(lbl) == 1 for lbl in lvl1)\n    assert len(lvl1) == len(ados.exponents)\n\ndef test_hierarchy_ados_filter_errors():\n    bath = _make_bosonic_bath(Nk=1)\n    ados = HierarchyADOs(bath.exponents, max_depth=2)\n    with pytest.raises(ValueError):\n        ados.filter(tags=[None, None], dims=[None])\n    with pytest.raises(ValueError):\n        ados.filter(level=1, tags=[None, None, None])\n\ndef test_hierarchy_ados_state_extract():\n    bath = _make_bosonic_bath(Nk=1)\n    ados = HierarchyADOs(bath.exponents, max_depth=1)\n    n = 2\n    n_ados = len(ados.labels)\n    rho = Qobj(np.eye(n) / n, dims=[[2], [2]])\n    ado_state = np.zeros((n_ados, n, n), dtype=complex)\n    for i in range(n_ados):\n        ado_state[i] = np.eye(n) * (i + 1)\n    state = HierarchyADOsState(rho, ados, ado_state)\n    extracted = state.extract(0)\n    assert isinstance(extracted, Qobj)\n    assert np.allclose(extracted.full(), np.eye(n))\n    # extract by label\n    zero_label = (0,) * len(ados.exponents)\n    extracted2 = state.extract(zero_label)\n    assert np.allclose(extracted2.full(), np.eye(n))\n    # attribute delegation\n    assert state.max_depth == ados.max_depth\n\ndef test_heomsolver_construction():\n    solver = _make_heom_solver(max_depth=2, Nk=1)\n    assert solver.ados.max_depth == 2\n    assert solver._n_ados == len(solver.ados.labels)\n    assert solver._n_exponents == len(solver.ados.exponents)\n    assert solver._sys_shape == 2\n    assert solver._sup_shape == 4\n    assert solver.rhs.dims == [[4 * solver._n_ados], [4 * solver._n_ados]]\n\ndef test_heomsolver_type_error():\n    with pytest.raises(TypeError):\n        HEOMSolver(\"not a qobj\", bath=_make_bosonic_bath(), max_depth=1)\n\ndef test_heomsolver_combine_bath_exponents_mismatch():\n    bath1 = _make_bosonic_bath(Q=sigmaz(), Nk=1)\n    bath2 = _make_bosonic_bath(Q=identity(3), Nk=1)\n    with pytest.raises(ValueError):\n        HEOMSolver(0.5 * sigmaz(), bath=[bath1, bath2], max_depth=1)\n\ndef test_heomsolver_grad_n():\n    solver = _make_heom_solver(max_depth=2, Nk=1)\n    zero = (0,) * len(solver.ados.exponents)\n    op = solver._grad_n(zero)\n    # zero excitation -> zero operator\n    assert op.shape == (solver._sup_shape, solver._sup_shape)\n    assert np.allclose(op.to_array(), 0.0)\n\ndef test_heomsolver_grad_prev_next_bosonic():\n    solver = _make_heom_solver(max_depth=2, Nk=1)\n    one = tuple([1] + [0] * (len(solver.ados.exponents) - 1))\n    op_prev = solver._grad_prev(one, 0)\n    assert op_prev.shape == (solver._sup_shape, solver._sup_shape)\n    op_next = solver._grad_next(one, 0)\n    assert op_next.shape == (solver._sup_shape, solver._sup_shape)\n\ndef test_heomsolver_rhs_hermiticity_preservation():\n    # The HEOM RHS should map Hermitian ADO states to Hermitian ADO states\n    solver = _make_heom_solver(max_depth=1, Nk=1)\n    n = solver._sys_shape\n    n_ados = solver._n_ados\n    # build a Hermitian full ADO state\n    rng = np.random.default_rng(42)\n    A = rng.standard_normal((n, n)) + 1j * rng.standard_normal((n, n))\n    rho = (A + A.conj().T) / 2\n    full = np.zeros((n_ados, n, n), dtype=complex)\n    full[0] = rho\n    vec = full.reshape(-1)\n    rhs_mat = solver.rhs(0).full()\n    out = rhs_mat @ vec\n    out_full = out.reshape((n_ados, n, n))\n    # first ADO should remain Hermitian\n    assert np.allclose(out_full[0], out_full[0].conj().T, atol=1e-10)\n\ndef test_heomsolver_prepare_state_errors():\n    solver = _make_heom_solver(max_depth=1, Nk=1)\n    with pytest.raises(TypeError):\n        solver._prepare_state(12345)\n    with pytest.raises(ValueError):\n        solver._prepare_state(np.zeros((3, 3, 3), dtype=complex))\n    with pytest.raises(ValueError):\n        solver._prepare_state(Qobj(np.eye(3), dims=[[3], [3]]))\n\ndef test_heomsolver_restore_state_roundtrip():\n    solver = _make_heom_solver(max_depth=1, Nk=1)\n    n = solver._sys_shape\n    n_ados = solver._n_ados\n    rho0 = Qobj(np.array([[1, 0], [0, 0]], dtype=complex), dims=[[2], [2]])\n    prepared = solver._prepare_state(rho0)\n    restored = solver._restore_state(prepared)\n    assert isinstance(restored, HierarchyADOsState)\n    assert np.allclose(restored.rho.full(), rho0.full())\n\ndef test_heomsolver_steady_state_time_dependent_error():\n    H = QobjEvo([[sigmaz(), lambda t: 1.0]])\n    bath = _make_bosonic_bath(Nk=1)\n    solver = HEOMSolver(H, bath=bath, max_depth=1)\n    with pytest.raises(ValueError):\n        solver.steady_state(use_mkl=False)\n\ndef test_heomsolver_run_store_ados():\n    H = 0.5 * sigmaz()\n    bath = _make_bosonic_bath(Nk=1, lam=0.05, gamma=0.5, T=1.0)\n    solver = HEOMSolver(H, bath=bath, max_depth=1,\n                        options={\"store_ados\": True, \"store_states\": True})\n    rho0 = Qobj(np.array([[1, 0], [0, 0]], dtype=complex), dims=[[2], [2]])\n    tlist = np.linspace(0, 0.3, 4)\n    res = solver.run(rho0, tlist)\n    assert len(res.ado_states) == 4\n    assert res.final_ado_state is not None\n\ndef test_heomsolver_start():\n    solver = _make_heom_solver(max_depth=1, Nk=1)\n    rho0 = Qobj(np.array([[1, 0], [0, 0]], dtype=complex), dims=[[2], [2]])\n    solver.start(rho0, 0.0)\n    assert solver._integrator is not None\n\ndef test_hsolverdl_construction():\n    solver = HSolverDL(\n        H_sys=0.5 * sigmaz(),\n        coup_op=sigmaz(),\n        coup_strength=0.05,\n        temperature=1.0,\n        N_cut=1,\n        N_exp=2,\n        cut_freq=0.5,\n    )\n    assert solver.coup_strength == 0.05\n    assert solver.cut_freq == 0.5\n    assert solver.temperature == 1.0\n    assert solver.N_exp == 2\n    assert solver.bnd_cut_approx is False\n    assert solver.ados.max_depth == 1\n\ndef test_hsolverdl_bnd_cut_approx():\n    solver = HSolverDL(\n        H_sys=0.5 * sigmaz(),\n        coup_op=sigmaz(),\n        coup_strength=0.05,\n        temperature=1.0,\n        N_cut=1,\n        N_exp=2,\n        cut_freq=0.5,\n        bnd_cut_approx=True,\n    )\n    assert solver.bnd_cut_approx is True\n\ndef test_heomsolver_environment_api():\n    from qutip.core.environment import ExponentialBosonicEnvironment\n    # Build a simple exponential environment\n    env = ExponentialBosonicEnvironment(\n        ck_real=[0.1], vk_real=[0.5],\n        ck_imag=[0.0], vk_imag=[0.0],\n    )\n    H = 0.5 * sigmaz()\n    solver = HEOMSolver(H, bath=(env, sigmaz()), max_depth=1)\n    assert solver._n_exponents >= 1\n\ndef test_heomsolver_invalid_bath_spec():\n    with pytest.raises(ValueError):\n        HEOMSolver(0.5 * sigmaz(), bath=\"not a bath\", max_depth=1)\n\ndef test_gather_heom_rhs():\n    from qutip.solver.heom.bofin_solvers import _GatherHEOMRHS\n    from qutip.core import data as _data\n    f_idx = lambda x: x\n    gather = _GatherHEOMRHS(f_idx, block=2, nhe=2)\n    op = _data.identity(2, dtype=\"csr\")\n    gather.add_op(0, 0, op)\n    gather.add_op(0, 1, op)\n    result = gather.gather()\n    assert result.shape == (4, 4)\n    arr = result.to_array()\n    # block (0,0) and (0,1) should be identity\n    assert np.allclose(arr[:2, :2], np.eye(2))\n    assert np.allclose(arr[:2, 2:4], np.eye(2))\n    assert np.allclose(arr[2:, :2], 0.0)",
+    "import numpy as np\n\nimport pytest\n\nimport qutip\n\nfrom qutip import Qobj, sigmaz, sigmax, destroy, num, identity\n\nfrom qutip.solver.heom.bofin_solvers import (\n    heomsolve,\n    HierarchyADOs,\n    HierarchyADOsState,\n    HEOMResult,\n    HEOMSolver,\n    HSolverDL,\n)\n\nfrom qutip.solver.heom.bofin_baths import (\n    BathExponent,\n    BosonicBath,\n    DrudeLorentzBath,\n    FermionicBath,\n)\n\ndef _make_bosonic_bath(Q=None, lam=0.1, gamma=0.5, T=1.0, Nk=1):\n    if Q is None:\n        Q = sigmaz()\n    return DrudeLorentzBath(Q=Q, lam=lam, gamma=gamma, Nk=Nk, T=T)\n\ndef _make_heom_solver(max_depth=2, Nk=1, lam=0.1, gamma=0.5, T=1.0):\n    H = 0.5 * sigmaz()\n    bath = _make_bosonic_bath(lam=lam, gamma=gamma, T=T, Nk=Nk)\n    return HEOMSolver(H, bath=bath, max_depth=max_depth)\n\ndef test_heomsolve_returns_result_with_expected_structure():\n    H = 0.5 * sigmaz()\n    bath = _make_bosonic_bath(lam=0.1, gamma=0.5, T=1.0, Nk=1)\n    rho0 = qutip.ket2dm(qutip.basis(2, 0))\n    tlist = np.linspace(0.0, 0.5, 5)\n\n    res = heomsolve(H, bath, max_depth=2, state0=rho0, tlist=tlist)\n\n    assert isinstance(res, HEOMResult)\n    assert len(res.times) == len(tlist)\n    assert np.allclose(res.times, tlist)\n    # trace should be preserved (approximately) for a closed-ish system\n    final = res.states[-1]\n    assert abs(final.tr() - 1.0) < 1e-6\n    # initial state should match rho0\n    assert (res.states[0] - rho0).norm() < 1e-10\n\ndef test_heomsolve_with_e_ops_and_args():\n    H = 0.5 * sigmaz()\n    bath = _make_bosonic_bath(lam=0.1, gamma=0.5, T=1.0, Nk=1)\n    rho0 = qutip.ket2dm(qutip.basis(2, 0))\n    tlist = np.linspace(0.0, 0.4, 4)\n    e_ops = [sigmaz()]\n\n    res = heomsolve(\n        H, bath, max_depth=2, state0=rho0, tlist=tlist, e_ops=e_ops,\n    )\n\n    assert len(res.expect) == 1\n    assert len(res.expect[0]) == len(tlist)\n    # <sigmaz> for |0> is +1 at t=0\n    assert abs(res.expect[0][0] - 1.0) < 1e-8\n\ndef test_hierarchy_ados_filter_by_level():\n    bath = _make_bosonic_bath(lam=0.1, gamma=0.5, T=1.0, Nk=1)\n    solver = HEOMSolver(0.5 * sigmaz(), bath=bath, max_depth=2)\n    ados = solver.ados\n\n    level0 = ados.filter(level=0)\n    assert level0 == [(0, 0)]\n\n    level1 = ados.filter(level=1)\n    assert len(level1) == 2\n    for label in level1:\n        assert sum(label) == 1\n\n    level2 = ados.filter(level=2)\n    assert len(level2) == 3\n    for label in level2:\n        assert sum(label) == 2\n\ndef test_hierarchy_ados_filter_by_tags():\n    bath = _make_bosonic_bath(lam=0.1, gamma=0.5, T=1.0, Nk=1)\n    solver = HEOMSolver(0.5 * sigmaz(), bath=bath, max_depth=2)\n    ados = solver.ados\n\n    # tags of the exponents\n    tags = [exp.tag for exp in ados.exponents]\n    assert len(tags) == 2\n\n    # filter by first tag\n    filtered = ados.filter(tags=[tags[0]])\n    assert len(filtered) >= 1\n    for label in filtered:\n        assert sum(label) == 1\n\n    # filter with wildcard\n    filtered_wild = ados.filter(tags=[None])\n    assert len(filtered_wild) == len(ados.filter(level=1))\n\ndef test_hierarchy_ados_filter_invalid_lengths():\n    bath = _make_bosonic_bath(lam=0.1, gamma=0.5, T=1.0, Nk=1)\n    solver = HEOMSolver(0.5 * sigmaz(), bath=bath, max_depth=2)\n    ados = solver.ados\n\n    tags = [exp.tag for exp in ados.exponents]\n    with pytest.raises(ValueError):\n        ados.filter(tags=tags, dims=[None])",
+    "import numpy as np\n\nimport pytest\n\nimport qutip\n\nfrom qutip import Qobj, sigmaz, sigmax, destroy, num, identity\n\nfrom qutip.solver.heom.bofin_solvers import (\n    heomsolve,\n    HierarchyADOs,\n    HierarchyADOsState,\n    HEOMResult,\n    HEOMSolver,\n    HSolverDL,\n)\n\nfrom qutip.solver.heom.bofin_baths import (\n    BathExponent,\n    BosonicBath,\n    DrudeLorentzBath,\n    FermionicBath,\n)\n\ndef _make_bosonic_bath(Q=None, lam=0.1, gamma=0.5, T=1.0, Nk=1):\n    if Q is None:\n        Q = sigmaz()\n    return DrudeLorentzBath(Q=Q, lam=lam, gamma=gamma, Nk=Nk, T=T)\n\ndef _make_heom_solver(max_depth=2, Nk=1, lam=0.1, gamma=0.5, T=1.0):\n    H = 0.5 * sigmaz()\n    bath = _make_bosonic_bath(lam=lam, gamma=gamma, T=T, Nk=Nk)\n    return HEOMSolver(H, bath=bath, max_depth=max_depth)\n\ndef test_heomsolve_returns_result_with_expected_structure():\n    H = 0.5 * sigmaz()\n    bath = _make_bosonic_bath(lam=0.1, gamma=0.5, T=1.0, Nk=1)\n    rho0 = qutip.ket2dm(qutip.basis(2, 0))\n    tlist = np.linspace(0.0, 0.5, 5)\n\n    res = heomsolve(H, bath, max_depth=2, state0=rho0, tlist=tlist)\n\n    assert isinstance(res, HEOMResult)\n    assert len(res.times) == len(tlist)\n    assert np.allclose(res.times, tlist)\n    final = res.states[-1]\n    assert abs(final.tr() - 1.0) < 1e-6\n    assert (res.states[0] - rho0).norm() < 1e-10\n\ndef test_heomsolve_with_e_ops_and_args():\n    H = 0.5 * sigmaz()\n    bath = _make_bosonic_bath(lam=0.1, gamma=0.5, T=1.0, Nk=1)\n    rho0 = qutip.ket2dm(qutip.basis(2, 0))\n    tlist = np.linspace(0.0, 0.4, 4)\n    e_ops = [sigmaz()]\n\n    res = heomsolve(\n        H, bath, max_depth=2, state0=rho0, tlist=tlist, e_ops=e_ops,\n    )\n\n    assert len(res.expect) == 1\n    assert len(res.expect[0]) == len(tlist)\n    assert abs(res.expect[0][0] - 1.0) < 1e-8\n\ndef test_hierarchy_ados_filter_by_level():\n    bath = _make_bosonic_bath(lam=0.1, gamma=0.5, T=1.0, Nk=1)\n    solver = HEOMSolver(0.5 * sigmaz(), bath=bath, max_depth=2)\n    ados = solver.ados\n\n    level0 = ados.filter(level=0)\n    assert level0 == [(0, 0)]\n\n    level1 = ados.filter(level=1)\n    assert len(level1) == 2\n    for label in level1:\n        assert sum(label) == 1\n\n    level2 = ados.filter(level=2)\n    assert len(level2) == 3\n    for label in level2:\n        assert sum(label) == 2\n\ndef test_hierarchy_ados_filter_by_tags():\n    bath = _make_bosonic_bath(lam=0.1, gamma=0.5, T=1.0, Nk=1)\n    solver = HEOMSolver(0.5 * sigmaz(), bath=bath, max_depth=2)\n    ados = solver.ados\n\n    tags = [exp.tag for exp in ados.exponents]\n    assert len(tags) == 2\n\n    filtered = ados.filter(tags=[tags[0]])\n    assert len(filtered) >= 1\n    for label in filtered:\n        assert sum(label) == 1\n\n    filtered_wild = ados.filter(tags=[None])\n    assert len(filtered_wild) == len(ados.filter(level=1))\n\ndef test_hierarchy_ados_filter_by_types():\n    bath = _make_bosonic_bath(lam=0.1, gamma=0.5, T=1.0, Nk=1)\n    solver = HEOMSolver(0.5 * sigmaz(), bath=bath, max_depth=2)\n    ados = solver.ados\n\n    types = [exp.type for exp in ados.exponents]\n    filtered = ados.filter(types=[types[0]])\n    assert len(filtered) >= 1\n    for label in filtered:\n        assert sum(label) == 1\n\n    # filter by string name (enum member name)\n    type_name = types[0].name\n    filtered_str = ados.filter(types=[type_name])\n    assert len(filtered_str) >= 1\n\n    filtered_wild = ados.filter(types=[None])\n    assert len(filtered_wild) == len(ados.filter(level=1))\n\ndef test_hierarchy_ados_filter_invalid_lengths():\n    bath = _make_bosonic_bath(lam=0.1, gamma=0.5, T=1.0, Nk=1)\n    solver = HEOMSolver(0.5 * sigmaz(), bath=bath, max_depth=2)\n    ados = solver.ados\n\n    tags = [exp.tag for exp in ados.exponents]\n    with pytest.raises(ValueError):\n        ados.filter(tags=tags, dims=[None])",
+    "import numpy as np\n\nimport pytest\n\nimport qutip\n\nfrom qutip import Qobj, sigmaz, sigmax, destroy, num, identity\n\nfrom qutip.solver.heom.bofin_solvers import (\n    heomsolve,\n    HierarchyADOs,\n    HierarchyADOsState,\n    HEOMResult,\n    HEOMSolver,\n    HSolverDL,\n)\n\nfrom qutip.solver.heom.bofin_baths import (\n    BathExponent,\n    BosonicBath,\n    DrudeLorentzBath,\n    FermionicBath,\n)\n\ndef _make_bosonic_bath(Q=None, lam=0.1, gamma=0.5, T=1.0, Nk=1):\n    if Q is None:\n        Q = sigmaz()\n    return DrudeLorentzBath(Q=Q, lam=lam, gamma=gamma, Nk=Nk, T=T)\n\ndef _make_heom_solver(max_depth=2, Nk=1, lam=0.1, gamma=0.5, T=1.0):\n    H = 0.5 * sigmaz()\n    bath = _make_bosonic_bath(lam=lam, gamma=gamma, T=T, Nk=Nk)\n    return HEOMSolver(H, bath=bath, max_depth=max_depth)\n\ndef test_hierarchy_ados_filter_level_only():\n    \"\"\"filter(level=...) returns only labels at that depth.\"\"\"\n    H = 0.5 * sigmaz()\n    bath = _make_bosonic_bath(Nk=1)\n    solver = HEOMSolver(H, bath=bath, max_depth=2)\n    ados = solver.ados\n\n    labels0 = ados.filter(level=0)\n    assert labels0 == [(0, 0)]\n\n    labels1 = ados.filter(level=1)\n    assert len(labels1) == 2\n    for lab in labels1:\n        assert sum(lab) == 1\n\n    labels2 = ados.filter(level=2)\n    for lab in labels2:\n        assert sum(lab) == 2\n\ndef test_hierarchy_ados_filter_tags():\n    \"\"\"filter(tags=...) filters by exponent tag.\"\"\"\n    H = 0.5 * sigmaz()\n    bath = _make_bosonic_bath(Nk=1)\n    solver = HEOMSolver(H, bath=bath, max_depth=2)\n    ados = solver.ados\n\n    labels = ados.filter(tags=[None])\n    assert len(labels) >= 1\n    for lab in labels:\n        assert sum(lab) == 1\n\n    labels_none = ados.filter(tags=[\"nonexistent_tag_xyz\"])\n    assert labels_none == []\n\ndef test_hierarchy_ados_filter_dims():\n    \"\"\"filter(dims=...) filters by exponent dim.\"\"\"\n    H = 0.5 * sigmaz()\n    bath = _make_bosonic_bath(Nk=1)\n    solver = HEOMSolver(H, bath=bath, max_depth=2)\n    ados = solver.ados\n\n    labels = ados.filter(dims=[None])\n    assert len(labels) >= 1\n    for lab in labels:\n        assert sum(lab) == 1\n\n    labels_none = ados.filter(dims=[999])\n    assert labels_none == []\n\ndef test_hierarchy_ados_filter_types():\n    \"\"\"filter(types=...) filters by exponent type (str or actual type).\"\"\"\n    H = 0.5 * sigmaz()\n    bath = _make_bosonic_bath(Nk=1)\n    solver = HEOMSolver(H, bath=bath, max_depth=2)\n    ados = solver.ados\n\n    labels_R = ados.filter(types=[\"R\"])\n    for lab in labels_R:\n        assert sum(lab) == 1\n\n    labels_RI = ados.filter(types=[\"RI\"])\n    for lab in labels_RI:\n        assert sum(lab) == 1\n\n    labels_actual = ados.filter(types=[BathExponent.types.R])\n    assert set(labels_actual) == set(labels_R)\n\n    # An invalid type name raises KeyError\n    with pytest.raises(KeyError):\n        ados.filter(types=[\"Z\"])\n\ndef test_hierarchy_ados_filter_combined():\n    \"\"\"filter with multiple parameters combined.\"\"\"\n    H = 0.5 * sigmaz()\n    bath = _make_bosonic_bath(Nk=1)\n    solver = HEOMSolver(H, bath=bath, max_depth=2)\n    ados = solver.ados\n\n    labels = ados.filter(tags=[None], dims=[None], types=[\"R\"])\n    for lab in labels:\n        assert sum(lab) == 1\n\n    # level + tags: level=1 should equal the full set of level-1 labels\n    labels_lvl = ados.filter(level=1, tags=[None])\n    assert set(labels_lvl) == set(ados.filter(level=1))\n\ndef test_hierarchy_ados_filter_mismatched_lengths_raises():\n    \"\"\"filter with mismatched parameter list lengths raises ValueError.\"\"\"\n    H = 0.5 * sigmaz()\n    bath = _make_bosonic_bath(Nk=1)\n    solver = HEOMSolver(H, bath=bath, max_depth=2)\n    ados = solver.ados\n\n    with pytest.raises(ValueError):\n        ados.filter(tags=[None], dims=[None, None])"
+  ],
+  "covered_lines": [
+    13,
+    15,
+    16,
+    17,
+    19,
+    20,
+    21,
+    22,
+    23,
+    26,
+    27,
+    28,
+    31,
+    32,
+    35,
+    38,
+    40,
+    50,
+    112,
+    113,
+    114,
+    116,
+    117,
+    118,
+    119,
+    120,
+    124,
+    125,
+    126,
+    128,
+    152,
+    170,
+    171,
+    172,
+    173,
+    174,
+    176,
+    194,
+    195,
+    196,
+    198,
+    229,
+    234,
+    276,
+    277,
+    282,
+    283,
+    284,
+    285,
+    286,
+    289,
+    290,
+    294,
+    295,
+    299,
+    301,
+    302,
+    308,
+    309,
+    310,
+    314,
+    315,
+    316,
+    317,
+    318,
+    320,
+    326,
+    357,
+    358,
+    359,
+    360,
+    362,
+    363,
+    365,
+    382,
+    383,
+    385,
+    386,
+    389,
+    390,
+    391,
+    393,
+    394,
+    395,
+    396,
+    398,
+    400,
+    401,
+    408,
+    411,
+    412,
+    413,
+    414,
+    416,
+    422,
+    423,
+    425,
+    426,
+    430,
+    565,
+    566,
+    567,
+    570,
+    630,
+    631,
+    632,
+    633,
+    644,
+    645,
+    647,
+    648,
+    649,
+    651,
+    652,
+    657,
+    658,
+    660,
+    663,
+    664,
+    666,
+    667,
+    669,
+    671,
+    675,
+    676,
+    677,
+    678,
+    682,
+    686,
+    687,
+    688,
+    692,
+    697,
+    698,
+    700,
+    702,
+    704,
+    707,
+    708,
+    710,
+    711,
+    712,
+    723,
+    725,
+    728,
+    730,
+    731,
+    732,
+    733,
+    734,
+    736,
+    737,
+    742,
+    744,
+    745,
+    746,
+    747,
+    749,
+    752,
+    753,
+    755,
+    757,
+    758,
+    759,
+    761,
+    762,
+    767,
+    769,
+    770,
+    778,
+    780,
+    781,
+    782,
+    783,
+    785,
+    787,
+    790,
+    792,
+    793,
+    794,
+    798,
+    799,
+    803,
+    804,
+    808,
+    812,
+    818,
+    820,
+    858,
+    860,
+    863,
+    865,
+    866,
+    867,
+    869,
+    897,
+    899,
+    903,
+    904,
+    905,
+    906,
+    907,
+    908,
+    909,
+    910,
+    911,
+    912,
+    913,
+    914,
+    916,
+    918,
+    920,
+    921,
+    924,
+    926,
+    929,
+    930,
+    941,
+    943,
+    944,
+    949,
+    955,
+    956,
+    957,
+    959,
+    961,
+    999,
+    1000,
+    1042,
+    1109,
+    1111,
+    1112,
+    1113,
+    1114,
+    1116,
+    1117,
+    1119,
+    1120,
+    1122,
+    1123,
+    1125,
+    1130,
+    1131,
+    1138,
+    1139,
+    1143,
+    1144,
+    1145,
+    1147,
+    1148,
+    1150,
+    1152,
+    1153,
+    1154,
+    1155,
+    1156,
+    1158,
+    1162,
+    1165,
+    1167,
+    1182,
+    1185,
+    1222,
+    1225,
+    1226,
+    1229,
+    1307,
+    1312,
+    1313,
+    1322,
+    1325,
+    1326,
+    1327,
+    1328,
+    1330,
+    1334,
+    1335,
+    1336,
+    1337,
+    1338,
+    1341,
+    1356,
+    1357,
+    1358,
+    1359,
+    1360,
+    1362,
+    1364,
+    1368,
+    1386,
+    1387,
+    1392,
+    1394
+  ],
+  "fp_cache": {
+    "HierarchyADOs.next": [
+      {
+        "args": [
+          {
+            "type": "HierarchyADOs",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HierarchyADOs(<qutip.solver.heom.bofin_solvers.HierarchyADOs object at 0x000001CE282)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [0, 0])"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [1, 0])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HierarchyADOs",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HierarchyADOs(<qutip.solver.heom.bofin_solvers.HierarchyADOs object at 0x000001CE282)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [2, 0])"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HierarchyADOs",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HierarchyADOs(<qutip.solver.heom.bofin_solvers.HierarchyADOs object at 0x000001CE281)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [0, 0])"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [1, 0])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HierarchyADOs",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HierarchyADOs(<qutip.solver.heom.bofin_solvers.HierarchyADOs object at 0x000001CE281)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [0, 0])"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "1"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [0, 1])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HierarchyADOs",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HierarchyADOs(<qutip.solver.heom.bofin_solvers.HierarchyADOs object at 0x0000023F412)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [0, 0])"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [1, 0])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HierarchyADOs",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HierarchyADOs(<qutip.solver.heom.bofin_solvers.HierarchyADOs object at 0x0000023F412)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [0, 0])"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "1"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [0, 1])"
+        }
+      }
+    ],
+    "HierarchyADOs.prev": [
+      {
+        "args": [
+          {
+            "type": "HierarchyADOs",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HierarchyADOs(<qutip.solver.heom.bofin_solvers.HierarchyADOs object at 0x000001CE282)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [1, 0])"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [0, 0])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HierarchyADOs",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HierarchyADOs(<qutip.solver.heom.bofin_solvers.HierarchyADOs object at 0x000001CE282)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [0, 0])"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HierarchyADOs",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HierarchyADOs(<qutip.solver.heom.bofin_solvers.HierarchyADOs object at 0x000001CE281)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [0, 0])"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HierarchyADOs",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HierarchyADOs(<qutip.solver.heom.bofin_solvers.HierarchyADOs object at 0x000001CE281)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [0, 0])"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "1"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HierarchyADOs",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HierarchyADOs(<qutip.solver.heom.bofin_solvers.HierarchyADOs object at 0x0000023F412)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [0, 0])"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HierarchyADOs",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HierarchyADOs(<qutip.solver.heom.bofin_solvers.HierarchyADOs object at 0x0000023F412)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [0, 0])"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "1"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      }
+    ],
+    "HierarchyADOs.exps": [
+      {
+        "args": [
+          {
+            "type": "HierarchyADOs",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HierarchyADOs(<qutip.solver.heom.bofin_solvers.HierarchyADOs object at 0x000001CE282)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [0, 0])"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=0, [])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HierarchyADOs",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HierarchyADOs(<qutip.solver.heom.bofin_solvers.HierarchyADOs object at 0x000001CE282)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [1, 0])"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=1, [BathExponent(<BathExponent type=RI dim=None Q.dims=[[2], [2]] ck=np.float64(0.19581)])"
+        }
+      }
+    ],
+    "HierarchyADOs.filter": [
+      {
+        "args": [
+          {
+            "type": "HierarchyADOs",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HierarchyADOs(<qutip.solver.heom.bofin_solvers.HierarchyADOs object at 0x000001CE281)"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "summary": "list(len=1, [tuple(len=2, [0, 0])])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HierarchyADOs",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HierarchyADOs(<qutip.solver.heom.bofin_solvers.HierarchyADOs object at 0x000001CE281)"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "list(len=2, [tuple(len=2, [0, 1]), tuple(len=2, [1, 0])])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HierarchyADOs",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HierarchyADOs(<qutip.solver.heom.bofin_solvers.HierarchyADOs object at 0x00000266EB9)"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "summary": "list(len=1, [tuple(len=2, [0, 0])])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HierarchyADOs",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HierarchyADOs(<qutip.solver.heom.bofin_solvers.HierarchyADOs object at 0x00000266EB9)"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "list(len=2, [tuple(len=2, [0, 1]), tuple(len=2, [1, 0])])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HierarchyADOs",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HierarchyADOs(<qutip.solver.heom.bofin_solvers.HierarchyADOs object at 0x00000266EB9)"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "summary": "list(len=3, [tuple(len=2, [0, 2]), tuple(len=2, [1, 1]), tuple(len=2, [2, 0])])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HierarchyADOs",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HierarchyADOs(<qutip.solver.heom.bofin_solvers.HierarchyADOs object at 0x00000266EB9)"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "list(len=2, [tuple(len=2, [0, 1]), tuple(len=2, [1, 0])])"
+        }
+      }
+    ],
+    "HierarchyADOsState.extract": [
+      {
+        "args": [
+          {
+            "type": "HierarchyADOsState",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HierarchyADOsState(<qutip.solver.heom.bofin_solvers.HierarchyADOsState object at 0x000001)"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "Qobj",
+          "is_matrix_like": true,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "is_hermitian": true,
+          "is_symmetric": true,
+          "is_unitary": true,
+          "is_diagonal": true,
+          "purity": null,
+          "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=2+0j)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HierarchyADOsState",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HierarchyADOsState(<qutip.solver.heom.bofin_solvers.HierarchyADOsState object at 0x000001)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [0, 0])"
+          }
+        ],
+        "return": {
+          "type": "Qobj",
+          "is_matrix_like": true,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "is_hermitian": true,
+          "is_symmetric": true,
+          "is_unitary": true,
+          "is_diagonal": true,
+          "purity": null,
+          "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=2+0j)"
+        }
+      }
+    ],
+    "HEOMSolver._to_bath": [
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE282054)"
+          },
+          {
+            "type": "BosonicBath",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "BosonicBath(<qutip.solver.heom.bofin_baths.BosonicBath object at 0x000001CE2810F57)"
+          }
+        ],
+        "return": {
+          "type": "BosonicBath",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "BosonicBath(<qutip.solver.heom.bofin_baths.BosonicBath object at 0x000001CE2810F57)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE2820C7)"
+          },
+          {
+            "type": "BosonicBath",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "BosonicBath(<qutip.solver.heom.bofin_baths.BosonicBath object at 0x000001CE28544D5)"
+          }
+        ],
+        "return": {
+          "type": "BosonicBath",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "BosonicBath(<qutip.solver.heom.bofin_baths.BosonicBath object at 0x000001CE28544D5)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE2820C7)"
+          },
+          {
+            "type": "BosonicBath",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "BosonicBath(<qutip.solver.heom.bofin_baths.BosonicBath object at 0x000001CE28544E5)"
+          }
+        ],
+        "return": {
+          "type": "BosonicBath",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "BosonicBath(<qutip.solver.heom.bofin_baths.BosonicBath object at 0x000001CE28544E5)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE2819E5)"
+          },
+          {
+            "type": "BosonicBath",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "BosonicBath(<qutip.solver.heom.bofin_baths.BosonicBath object at 0x000001CE2845C32)"
+          }
+        ],
+        "return": {
+          "type": "BosonicBath",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "BosonicBath(<qutip.solver.heom.bofin_baths.BosonicBath object at 0x000001CE2845C32)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x0000023F41265A)"
+          },
+          {
+            "type": "BosonicBath",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "BosonicBath(<qutip.solver.heom.bofin_baths.BosonicBath object at 0x0000023F41265D3)"
+          }
+        ],
+        "return": {
+          "type": "BosonicBath",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "BosonicBath(<qutip.solver.heom.bofin_baths.BosonicBath object at 0x0000023F41265D3)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x0000023F4126D4)"
+          },
+          {
+            "type": "BosonicBath",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "BosonicBath(<qutip.solver.heom.bofin_baths.BosonicBath object at 0x0000023F4126D6D)"
+          }
+        ],
+        "return": {
+          "type": "BosonicBath",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "BosonicBath(<qutip.solver.heom.bofin_baths.BosonicBath object at 0x0000023F4126D6D)"
+        }
+      }
+    ],
+    "HEOMSolver._combine_bath_exponents": [
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE282054)"
+          },
+          {
+            "type": "BosonicBath",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "BosonicBath(<qutip.solver.heom.bofin_baths.BosonicBath object at 0x000001CE2810F57)"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "list(len=2, [BathExponent(<BathExponent type=RI dim=None Q.dims=[[2], [2]] ck=np.float64(0.19581), BathExponent(<BathExponent type=R dim=None Q.dims=[[2], [2]] "
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE2819E5)"
+          },
+          {
+            "type": "BosonicBath",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "BosonicBath(<qutip.solver.heom.bofin_baths.BosonicBath object at 0x000001CE2845C32)"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "list(len=2, [BathExponent(<BathExponent type=RI dim=None Q.dims=[[2], [2]] ck=np.float64(0.19581), BathExponent(<BathExponent type=R dim=None Q.dims=[[2], [2]] "
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE2819E6)"
+          },
+          {
+            "type": "BosonicBath",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "BosonicBath(<qutip.solver.heom.bofin_baths.BosonicBath object at 0x000001CE2845C14)"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "list(len=2, [BathExponent(<BathExponent type=RI dim=None Q.dims=[[2], [2]] ck=np.float64(0.19581), BathExponent(<BathExponent type=R dim=None Q.dims=[[2], [2]] "
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE2819E7)"
+          },
+          {
+            "type": "BosonicBath",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "BosonicBath(<qutip.solver.heom.bofin_baths.BosonicBath object at 0x000001CE2854EF9)"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "list(len=2, [BathExponent(<BathExponent type=RI dim=None Q.dims=[[2], [2]] ck=np.float64(0.19581), BathExponent(<BathExponent type=R dim=None Q.dims=[[2], [2]] "
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x0000023F41265A)"
+          },
+          {
+            "type": "BosonicBath",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "BosonicBath(<qutip.solver.heom.bofin_baths.BosonicBath object at 0x0000023F41265D3)"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "list(len=2, [BathExponent(<BathExponent type=RI dim=None Q.dims=[[2], [2]] ck=np.float64(0.19581), BathExponent(<BathExponent type=R dim=None Q.dims=[[2], [2]] "
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x0000023F4126D4)"
+          },
+          {
+            "type": "BosonicBath",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "BosonicBath(<qutip.solver.heom.bofin_baths.BosonicBath object at 0x0000023F4126D6D)"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "list(len=2, [BathExponent(<BathExponent type=RI dim=None Q.dims=[[2], [2]] ck=np.float64(0.19581), BathExponent(<BathExponent type=R dim=None Q.dims=[[2], [2]] "
+        }
+      }
+    ],
+    "HEOMSolver._grad_n": [
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE282054)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [0, 0])"
+          }
+        ],
+        "return": {
+          "type": "CSR",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "CSR(CSR(shape=(4, 4), nnz=0))"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE282054)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [0, 1])"
+          }
+        ],
+        "return": {
+          "type": "CSR",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "CSR(CSR(shape=(4, 4), nnz=4))"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE282054)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [0, 2])"
+          }
+        ],
+        "return": {
+          "type": "CSR",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "CSR(CSR(shape=(4, 4), nnz=4))"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE282054)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [1, 0])"
+          }
+        ],
+        "return": {
+          "type": "CSR",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "CSR(CSR(shape=(4, 4), nnz=4))"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x0000023F41265A)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [0, 0])"
+          }
+        ],
+        "return": {
+          "type": "CSR",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "CSR(CSR(shape=(4, 4), nnz=0))"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x0000023F41265A)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [0, 1])"
+          }
+        ],
+        "return": {
+          "type": "CSR",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "CSR(CSR(shape=(4, 4), nnz=4))"
+        }
+      }
+    ],
+    "_GatherHEOMRHS.add_op": [
+      {
+        "args": [
+          {
+            "type": "_GatherHEOMRHS",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "_GatherHEOMRHS(<qutip.solver.heom.bofin_solvers._GatherHEOMRHS object at 0x000001CE0D)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [0, 0])"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [0, 0])"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "_GatherHEOMRHS",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "_GatherHEOMRHS(<qutip.solver.heom.bofin_solvers._GatherHEOMRHS object at 0x000001CE0D)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [0, 0])"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [1, 0])"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "_GatherHEOMRHS",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "_GatherHEOMRHS(<qutip.solver.heom.bofin_solvers._GatherHEOMRHS object at 0x000001CE0D)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [0, 0])"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [0, 1])"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "_GatherHEOMRHS",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "_GatherHEOMRHS(<qutip.solver.heom.bofin_solvers._GatherHEOMRHS object at 0x000001CE0D)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [0, 1])"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [0, 1])"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "_GatherHEOMRHS",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "_GatherHEOMRHS(<qutip.solver.heom.bofin_solvers._GatherHEOMRHS object at 0x0000023F26)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [0, 0])"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [0, 0])"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "_GatherHEOMRHS",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "_GatherHEOMRHS(<qutip.solver.heom.bofin_solvers._GatherHEOMRHS object at 0x0000023F26)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [0, 0])"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [1, 0])"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      }
+    ],
+    "HEOMSolver._grad_next_bosonic": [
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE282054)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [0, 0])"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "CSR",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "CSR(CSR(shape=(4, 4), nnz=2))"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE282054)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [0, 0])"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "1"
+          }
+        ],
+        "return": {
+          "type": "CSR",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "CSR(CSR(shape=(4, 4), nnz=2))"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE282054)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [0, 1])"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "CSR",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "CSR(CSR(shape=(4, 4), nnz=2))"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE282054)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [0, 1])"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "1"
+          }
+        ],
+        "return": {
+          "type": "CSR",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "CSR(CSR(shape=(4, 4), nnz=2))"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x0000023F41265A)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [0, 0])"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "CSR",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "CSR(CSR(shape=(4, 4), nnz=2))"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x0000023F41265A)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [0, 0])"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "1"
+          }
+        ],
+        "return": {
+          "type": "CSR",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "CSR(CSR(shape=(4, 4), nnz=2))"
+        }
+      }
+    ],
+    "HEOMSolver._grad_next": [
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE282054)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [0, 0])"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "CSR",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "CSR(CSR(shape=(4, 4), nnz=2))"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE282054)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [0, 0])"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "1"
+          }
+        ],
+        "return": {
+          "type": "CSR",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "CSR(CSR(shape=(4, 4), nnz=2))"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE282054)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [0, 1])"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "CSR",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "CSR(CSR(shape=(4, 4), nnz=2))"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE282054)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [0, 1])"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "1"
+          }
+        ],
+        "return": {
+          "type": "CSR",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "CSR(CSR(shape=(4, 4), nnz=2))"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x0000023F41265A)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [0, 0])"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "CSR",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "CSR(CSR(shape=(4, 4), nnz=2))"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x0000023F41265A)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [0, 0])"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "1"
+          }
+        ],
+        "return": {
+          "type": "CSR",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "CSR(CSR(shape=(4, 4), nnz=2))"
+        }
+      }
+    ],
+    "HEOMSolver._grad_prev_bosonic": [
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE282054)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [0, 1])"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "1"
+          }
+        ],
+        "return": {
+          "type": "CSR",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "CSR(CSR(shape=(4, 4), nnz=2))"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE282054)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [0, 2])"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "1"
+          }
+        ],
+        "return": {
+          "type": "CSR",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "CSR(CSR(shape=(4, 4), nnz=2))"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE282054)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [1, 0])"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "CSR",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "CSR(CSR(shape=(4, 4), nnz=4))"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE282054)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [1, 1])"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "CSR",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "CSR(CSR(shape=(4, 4), nnz=4))"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x0000023F41265A)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [0, 1])"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "1"
+          }
+        ],
+        "return": {
+          "type": "CSR",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "CSR(CSR(shape=(4, 4), nnz=2))"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x0000023F41265A)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [1, 0])"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "CSR",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "CSR(CSR(shape=(4, 4), nnz=4))"
+        }
+      }
+    ],
+    "HEOMSolver._grad_prev": [
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE282054)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [0, 1])"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "1"
+          }
+        ],
+        "return": {
+          "type": "CSR",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "CSR(CSR(shape=(4, 4), nnz=2))"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE282054)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [0, 2])"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "1"
+          }
+        ],
+        "return": {
+          "type": "CSR",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "CSR(CSR(shape=(4, 4), nnz=2))"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE282054)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [1, 0])"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "CSR",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "CSR(CSR(shape=(4, 4), nnz=4))"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE282054)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [1, 1])"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "CSR",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "CSR(CSR(shape=(4, 4), nnz=4))"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x0000023F41265A)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [0, 1])"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "1"
+          }
+        ],
+        "return": {
+          "type": "CSR",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "CSR(CSR(shape=(4, 4), nnz=2))"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x0000023F41265A)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [1, 0])"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "CSR",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "CSR(CSR(shape=(4, 4), nnz=4))"
+        }
+      }
+    ],
+    "_GatherHEOMRHS.gather": [
+      {
+        "args": [
+          {
+            "type": "_GatherHEOMRHS",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "_GatherHEOMRHS(<qutip.solver.heom.bofin_solvers._GatherHEOMRHS object at 0x000001CE0D)"
+          }
+        ],
+        "return": {
+          "type": "CSR",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "CSR(CSR(shape=(24, 24), nnz=50))"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "_GatherHEOMRHS",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "_GatherHEOMRHS(<qutip.solver.heom.bofin_solvers._GatherHEOMRHS object at 0x000001CE0D)"
+          }
+        ],
+        "return": {
+          "type": "CSR",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "CSR(CSR(shape=(24, 24), nnz=50))"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "_GatherHEOMRHS",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "_GatherHEOMRHS(<qutip.solver.heom.bofin_solvers._GatherHEOMRHS object at 0x000001CE0D)"
+          }
+        ],
+        "return": {
+          "type": "CSR",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "CSR(CSR(shape=(24, 24), nnz=50))"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "_GatherHEOMRHS",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "_GatherHEOMRHS(<qutip.solver.heom.bofin_solvers._GatherHEOMRHS object at 0x000001CE28)"
+          }
+        ],
+        "return": {
+          "type": "CSR",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "CSR(CSR(shape=(12, 12), nnz=18))"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "_GatherHEOMRHS",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "_GatherHEOMRHS(<qutip.solver.heom.bofin_solvers._GatherHEOMRHS object at 0x0000023F26)"
+          }
+        ],
+        "return": {
+          "type": "CSR",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "CSR(CSR(shape=(12, 12), nnz=18))"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "_GatherHEOMRHS",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "_GatherHEOMRHS(<qutip.solver.heom.bofin_solvers._GatherHEOMRHS object at 0x0000023F27)"
+          }
+        ],
+        "return": {
+          "type": "CSR",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "CSR(CSR(shape=(12, 12), nnz=18))"
+        }
+      }
+    ],
+    "HEOMSolver._rhs": [
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE282054)"
+          }
+        ],
+        "return": {
+          "type": "CSR",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "CSR(CSR(shape=(24, 24), nnz=50))"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE2819E5)"
+          }
+        ],
+        "return": {
+          "type": "CSR",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "CSR(CSR(shape=(24, 24), nnz=50))"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE2819E6)"
+          }
+        ],
+        "return": {
+          "type": "CSR",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "CSR(CSR(shape=(24, 24), nnz=50))"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE2819E7)"
+          }
+        ],
+        "return": {
+          "type": "CSR",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "CSR(CSR(shape=(12, 12), nnz=18))"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x0000023F41265A)"
+          }
+        ],
+        "return": {
+          "type": "CSR",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "CSR(CSR(shape=(12, 12), nnz=18))"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x0000023F4126D4)"
+          }
+        ],
+        "return": {
+          "type": "CSR",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "CSR(CSR(shape=(12, 12), nnz=18))"
+        }
+      }
+    ],
+    "HEOMSolver._calculate_rhs": [
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE282054)"
+          }
+        ],
+        "return": {
+          "type": "QobjEvo",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "QobjEvo(QobjEvo: dims = [[24], [24]], shape = (24, 24), type = oper, superrep )"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE2819E5)"
+          }
+        ],
+        "return": {
+          "type": "QobjEvo",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "QobjEvo(QobjEvo: dims = [[24], [24]], shape = (24, 24), type = oper, superrep )"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE2819E6)"
+          }
+        ],
+        "return": {
+          "type": "QobjEvo",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "QobjEvo(QobjEvo: dims = [[24], [24]], shape = (24, 24), type = oper, superrep )"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE2819E7)"
+          }
+        ],
+        "return": {
+          "type": "QobjEvo",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "QobjEvo(QobjEvo: dims = [[12], [12]], shape = (12, 12), type = oper, superrep )"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x0000023F41265A)"
+          }
+        ],
+        "return": {
+          "type": "QobjEvo",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "QobjEvo(QobjEvo: dims = [[12], [12]], shape = (12, 12), type = oper, superrep )"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x0000023F4126D4)"
+          }
+        ],
+        "return": {
+          "type": "QobjEvo",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "QobjEvo(QobjEvo: dims = [[12], [12]], shape = (12, 12), type = oper, superrep )"
+        }
+      }
+    ],
+    "HEOMSolver._initialize_stats": [
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE282054)"
+          }
+        ],
+        "return": {
+          "type": "dict",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 9,
+          "imag_ratio": 0.0,
+          "summary": "dict(len=9, keys=['method', 'init time', 'preparation time', 'run time'])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE2819E5)"
+          }
+        ],
+        "return": {
+          "type": "dict",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 9,
+          "imag_ratio": 0.0,
+          "summary": "dict(len=9, keys=['method', 'init time', 'preparation time', 'run time'])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE2819E6)"
+          }
+        ],
+        "return": {
+          "type": "dict",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 9,
+          "imag_ratio": 0.0,
+          "summary": "dict(len=9, keys=['method', 'init time', 'preparation time', 'run time'])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE2819E7)"
+          }
+        ],
+        "return": {
+          "type": "dict",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 9,
+          "imag_ratio": 0.0,
+          "summary": "dict(len=9, keys=['method', 'init time', 'preparation time', 'run time'])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x0000023F41265A)"
+          }
+        ],
+        "return": {
+          "type": "dict",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 9,
+          "imag_ratio": 0.0,
+          "summary": "dict(len=9, keys=['method', 'init time', 'preparation time', 'run time'])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x0000023F4126D4)"
+          }
+        ],
+        "return": {
+          "type": "dict",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 9,
+          "imag_ratio": 0.0,
+          "summary": "dict(len=9, keys=['method', 'init time', 'preparation time', 'run time'])"
+        }
+      }
+    ],
+    "HEOMSolver._is_environment_api": [
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE2820C7)"
+          },
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "list(len=2, [BosonicBath(<qutip.solver.heom.bofin_baths.BosonicBath object at 0x000001CE28544D5), BosonicBath(<qutip.solver.heom.bofin_baths.BosonicBath object "
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "False"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE2819F9)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [ExponentialBosonicEnvironment(<qutip.core.environment.ExponentialBosonicEnvironment object at 0x0000), Qobj(shape=(2, 2), qtype=oper, dims=[[2], ["
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "True"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE2819F9)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [ExponentialBosonicEnvironment(<qutip.core.environment.ExponentialBosonicEnvironment object at 0x0000), Qobj(shape=(2, 2), qtype=oper, dims=[[2], ["
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "True"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE283741)"
+          },
+          {
+            "type": "str",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "'not a bath'"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "False"
+        }
+      }
+    ],
+    "HEOMSolver._prepare_state": [
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE2819E8)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": 1.0,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1, imag_ratio=0, herm=True, sym=True, unit=False, tr=1+0j, purity=1, min_eig=0)"
+          }
+        ],
+        "return": {
+          "type": "Dense",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "Dense(Dense(shape=(12, 1), fortran=True))"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE2819EC)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "ndarray(shape=(3, 2, 2), norm=0.7071, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "Dense",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "Dense(Dense(shape=(12, 1), fortran=True))"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE2819F4)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": 1.0,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1, imag_ratio=0, herm=True, sym=True, unit=False, tr=1+0j, purity=1, min_eig=0)"
+          }
+        ],
+        "return": {
+          "type": "Dense",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "Dense(Dense(shape=(12, 1), fortran=True))"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE2819FB)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": 1.0,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1, imag_ratio=0, herm=True, sym=True, unit=False, tr=1+0j, purity=1, min_eig=0)"
+          }
+        ],
+        "return": {
+          "type": "Dense",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "Dense(Dense(shape=(12, 1), fortran=True))"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x0000023F41265A)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": 1.0,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1, imag_ratio=0, herm=True, sym=True, unit=False, tr=1+0j, purity=1, min_eig=0)"
+          }
+        ],
+        "return": {
+          "type": "Dense",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "Dense(Dense(shape=(12, 1), fortran=True))"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x0000023F4126D4)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "ndarray(shape=(3, 2, 2), norm=0.7071, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "Dense",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "Dense(Dense(shape=(12, 1), fortran=True))"
+        }
+      }
+    ],
+    "HEOMSolver._restore_state": [
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE2819F4)"
+          },
+          {
+            "type": "Dense",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "Dense(Dense(shape=(12, 1), fortran=True))"
+          }
+        ],
+        "return": {
+          "type": "HierarchyADOsState",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "HierarchyADOsState(<qutip.solver.heom.bofin_solvers.HierarchyADOsState object at 0x000001)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE2819FB)"
+          },
+          {
+            "type": "Dense",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "Dense(Dense(shape=(12, 1), fortran=True))"
+          }
+        ],
+        "return": {
+          "type": "HierarchyADOsState",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "HierarchyADOsState(<qutip.solver.heom.bofin_solvers.HierarchyADOsState object at 0x000001)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE2819FB)"
+          },
+          {
+            "type": "Dense",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "Dense(Dense(shape=(12, 1), fortran=True))"
+          }
+        ],
+        "return": {
+          "type": "HierarchyADOsState",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "HierarchyADOsState(<qutip.solver.heom.bofin_solvers.HierarchyADOsState object at 0x000001)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE2819FB)"
+          },
+          {
+            "type": "Dense",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "Dense(Dense(shape=(12, 1), fortran=True))"
+          }
+        ],
+        "return": {
+          "type": "HierarchyADOsState",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "HierarchyADOsState(<qutip.solver.heom.bofin_solvers.HierarchyADOsState object at 0x000001)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x00000266EB9A54)"
+          },
+          {
+            "type": "Dense",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "Dense(Dense(shape=(24, 1), fortran=True))"
+          }
+        ],
+        "return": {
+          "type": "HierarchyADOsState",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "HierarchyADOsState(<qutip.solver.heom.bofin_solvers.HierarchyADOsState object at 0x000002)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x00000266EB9A54)"
+          },
+          {
+            "type": "Dense",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "Dense(Dense(shape=(24, 1), fortran=True))"
+          }
+        ],
+        "return": {
+          "type": "HierarchyADOsState",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "HierarchyADOsState(<qutip.solver.heom.bofin_solvers.HierarchyADOsState object at 0x000002)"
+        }
+      }
+    ],
+    "HEOMSolver.steady_state": [
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE2819F5)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=nan, imag_ratio=0, herm=False, sym=False, unit=False, tr=nan+nanj), HierarchyADOsState(<qutip"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x0000023F4126DD)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=nan, imag_ratio=0, herm=False, sym=False, unit=False, tr=nan+nanj), HierarchyADOsState(<qutip"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001D99A15DA)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=nan, imag_ratio=0, herm=False, sym=False, unit=False, tr=nan+nanj), HierarchyADOsState(<qutip"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x00000266EB93EB)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=nan, imag_ratio=0, herm=False, sym=False, unit=False, tr=nan+nanj), HierarchyADOsState(<qutip"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x00000266EB93F3)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=nan, imag_ratio=0, herm=False, sym=False, unit=False, tr=nan+nanj), HierarchyADOsState(<qutip"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x00000266EB93F9)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=nan, imag_ratio=0, herm=False, sym=False, unit=False, tr=nan+nanj), HierarchyADOsState(<qutip"
+        }
+      }
+    ],
+    "HEOMResult._e_op_func": [
+      {
+        "args": [
+          {
+            "type": "HEOMResult",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "<HEOMResult>"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)"
+          }
+        ],
+        "return": {
+          "type": "function",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "function(<function HEOMResult._e_op_func.<locals>.<lambda> at 0x000001CE2853ACA)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMResult",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "<HEOMResult>"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)"
+          }
+        ],
+        "return": {
+          "type": "function",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "function(<function HEOMResult._e_op_func.<locals>.<lambda> at 0x000001CE0DEF788)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMResult",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "<HEOMResult>"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)"
+          }
+        ],
+        "return": {
+          "type": "function",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "function(<function HEOMResult._e_op_func.<locals>.<lambda> at 0x000001CE2831054)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMResult",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "<HEOMResult>"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)"
+          }
+        ],
+        "return": {
+          "type": "function",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "function(<function HEOMResult._e_op_func.<locals>.<lambda> at 0x00000266EBB5E7A)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMResult",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "<HEOMResult>"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)"
+          }
+        ],
+        "return": {
+          "type": "function",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "function(<function HEOMResult._e_op_func.<locals>.<lambda> at 0x000001C83FD927A)"
+        }
+      }
+    ],
+    "HEOMResult._post_init": [
+      {
+        "args": [
+          {
+            "type": "HEOMResult",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMResult(<HEOMResult\n  Solver: heomsolver\n  Solver stats:\n    method: 'scipy zv)"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMResult",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMResult(<HEOMResult\n  Solver: heomsolver\n  Solver stats:\n    method: 'scipy zv)"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMResult",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMResult(<HEOMResult\n  Solver: heomsolver\n  Solver stats:\n    method: 'scipy zv)"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMResult",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMResult(<HEOMResult\n  Solver: heomsolver\n  Solver stats:\n    method: 'scipy zv)"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMResult",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMResult(<HEOMResult\n  Solver: heomsolver\n  Solver stats:\n    method: 'scipy zv)"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMResult",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMResult(<HEOMResult\n  Solver: heomsolver\n  Solver stats:\n    method: 'scipy zv)"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      }
+    ],
+    "HEOMSolver.run": [
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE2819FB)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": 1.0,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1, imag_ratio=0, herm=True, sym=True, unit=False, tr=1+0j, purity=1, min_eig=0)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 5,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(5,), norm=0.6847, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "HEOMResult",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "HEOMResult(<HEOMResult\n  Solver: heomsolver\n  Solver stats:\n    method: 'scipy zv)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE2819F9)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": 1.0,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1, imag_ratio=0, herm=True, sym=True, unit=False, tr=1+0j, purity=1, min_eig=0)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 4,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(4,), norm=0.3742, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "HEOMResult",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "HEOMResult(<HEOMResult\n  Solver: heomsolver\n  Solver stats:\n    method: 'scipy zv)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE283741)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": 1.0,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1, imag_ratio=0, herm=True, sym=True, unit=False, tr=1+0j, purity=1, min_eig=0)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 4,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(4,), norm=0.3742, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "HEOMResult",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "HEOMResult(<HEOMResult\n  Solver: heomsolver\n  Solver stats:\n    method: 'scipy zv)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HSolverDL",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HSolverDL(<qutip.solver.heom.bofin_solvers.HSolverDL object at 0x000001CE0DF087D)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": 1.0,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1, imag_ratio=0, herm=True, sym=True, unit=False, tr=1+0j, purity=1, min_eig=0)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 4,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(4,), norm=0.3742, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "HEOMResult",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "HEOMResult(<HEOMResult\n  Solver: heomsolver\n  Solver stats:\n    method: 'scipy zv)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x00000266EB9A54)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": 1.0,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1, imag_ratio=0, herm=True, sym=True, unit=False, tr=1+0j, purity=1, min_eig=0)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 5,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(5,), norm=0.6847, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "HEOMResult",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "HEOMResult(<HEOMResult\n  Solver: heomsolver\n  Solver stats:\n    method: 'scipy zv)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x00000266EB9AC7)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": 1.0,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1, imag_ratio=0, herm=True, sym=True, unit=False, tr=1+0j, purity=1, min_eig=0)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 4,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(4,), norm=0.4989, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "HEOMResult",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "HEOMResult(<HEOMResult\n  Solver: heomsolver\n  Solver stats:\n    method: 'scipy zv)"
+        }
+      }
+    ],
+    "HEOMResult._store_state": [
+      {
+        "args": [
+          {
+            "type": "HEOMResult",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMResult(<HEOMResult\n  Solver: heomsolver\n  Solver stats:\n    method: 'scipy zv)"
+          },
+          {
+            "type": "float64",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          },
+          {
+            "type": "HierarchyADOsState",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HierarchyADOsState(<qutip.solver.heom.bofin_solvers.HierarchyADOsState object at 0x000001)"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMResult",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMResult(<HEOMResult\n  Solver: heomsolver\n  Solver stats:\n    method: 'scipy zv)"
+          },
+          {
+            "type": "float",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0.1"
+          },
+          {
+            "type": "HierarchyADOsState",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HierarchyADOsState(<qutip.solver.heom.bofin_solvers.HierarchyADOsState object at 0x000001)"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMResult",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMResult(<HEOMResult\n  Solver: heomsolver\n  Solver stats:\n    method: 'scipy zv)"
+          },
+          {
+            "type": "float",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0.2"
+          },
+          {
+            "type": "HierarchyADOsState",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HierarchyADOsState(<qutip.solver.heom.bofin_solvers.HierarchyADOsState object at 0x000001)"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMResult",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMResult(<HEOMResult\n  Solver: heomsolver\n  Solver stats:\n    method: 'scipy zv)"
+          },
+          {
+            "type": "float",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0.3"
+          },
+          {
+            "type": "HierarchyADOsState",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HierarchyADOsState(<qutip.solver.heom.bofin_solvers.HierarchyADOsState object at 0x000001)"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMResult",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMResult(<HEOMResult\n  Solver: heomsolver\n  Solver stats:\n    method: 'scipy zv)"
+          },
+          {
+            "type": "float64",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          },
+          {
+            "type": "HierarchyADOsState",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HierarchyADOsState(<qutip.solver.heom.bofin_solvers.HierarchyADOsState object at 0x000002)"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "HEOMResult",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMResult(<HEOMResult\n  Solver: heomsolver\n  Solver stats:\n    method: 'scipy zv)"
+          },
+          {
+            "type": "float",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0.125"
+          },
+          {
+            "type": "HierarchyADOsState",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HierarchyADOsState(<qutip.solver.heom.bofin_solvers.HierarchyADOsState object at 0x000002)"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      }
+    ],
+    "HEOMSolver.start": [
+      {
+        "args": [
+          {
+            "type": "HEOMSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE283740)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": 1.0,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1, imag_ratio=0, herm=True, sym=True, unit=False, tr=1+0j, purity=1, min_eig=0)"
+          },
+          {
+            "type": "float",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      }
+    ],
+    "heomsolve": [
+      {
+        "args": [
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+          },
+          {
+            "type": "BosonicBath",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "BosonicBath(<qutip.solver.heom.bofin_baths.BosonicBath object at 0x000001CE2839115)"
+          }
+        ],
+        "return": {
+          "type": "HEOMResult",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "HEOMResult(<HEOMResult\n  Solver: heomsolver\n  Solver stats:\n    method: 'scipy zv)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+          },
+          {
+            "type": "BosonicBath",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "BosonicBath(<qutip.solver.heom.bofin_baths.BosonicBath object at 0x00000266EB9A56A)"
+          }
+        ],
+        "return": {
+          "type": "HEOMResult",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "HEOMResult(<HEOMResult\n  Solver: heomsolver\n  Solver stats:\n    method: 'scipy zv)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+          },
+          {
+            "type": "BosonicBath",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "BosonicBath(<qutip.solver.heom.bofin_baths.BosonicBath object at 0x00000266EB9ACA5)"
+          }
+        ],
+        "return": {
+          "type": "HEOMResult",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "HEOMResult(<HEOMResult\n  Solver: heomsolver\n  Solver stats:\n    method: 'scipy zv)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+          },
+          {
+            "type": "BosonicBath",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "BosonicBath(<qutip.solver.heom.bofin_baths.BosonicBath object at 0x000001C83FBD56A)"
+          }
+        ],
+        "return": {
+          "type": "HEOMResult",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "HEOMResult(<HEOMResult\n  Solver: heomsolver\n  Solver stats:\n    method: 'scipy zv)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+          },
+          {
+            "type": "BosonicBath",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "BosonicBath(<qutip.solver.heom.bofin_baths.BosonicBath object at 0x000001C83FBDCA5)"
+          }
+        ],
+        "return": {
+          "type": "HEOMResult",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "HEOMResult(<HEOMResult\n  Solver: heomsolver\n  Solver stats:\n    method: 'scipy zv)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+          },
+          {
+            "type": "BosonicBath",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "BosonicBath(<qutip.solver.heom.bofin_baths.BosonicBath object at 0x0000012F9DEB18B)"
+          }
+        ],
+        "return": {
+          "type": "HEOMResult",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "HEOMResult(<HEOMResult\n  Solver: heomsolver\n  Solver stats:\n    method: 'scipy zv)"
+        }
+      }
+    ]
+  },
+  "exc_cache": {
+    "HierarchyADOs.filter": [
+      {
+        "exc_type": "ValueError",
+        "msg": "The tags, dims and types filters must all be the same length.",
+        "args": [
+          "HierarchyADOs(<qutip.solver.heom.bofin_solvers.HierarchyADOs object at 0x000001CE281)"
+        ]
+      },
+      {
+        "exc_type": "ValueError",
+        "msg": "The maximum depth for the hierarchy is 2 but 3 levels of excitation filters were given.",
+        "args": [
+          "HierarchyADOs(<qutip.solver.heom.bofin_solvers.HierarchyADOs object at 0x000001CE281)"
+        ]
+      },
+      {
+        "exc_type": "KeyError",
+        "msg": "'ExponentType.RI'",
+        "args": [
+          "HierarchyADOs(<qutip.solver.heom.bofin_solvers.HierarchyADOs object at 0x00000266EB9)"
+        ]
+      },
+      {
+        "exc_type": "ValueError",
+        "msg": "The tags, dims and types filters must all be the same length.",
+        "args": [
+          "HierarchyADOs(<qutip.solver.heom.bofin_solvers.HierarchyADOs object at 0x00000266EB8)"
+        ]
+      }
+    ],
+    "HEOMSolver._combine_bath_exponents": [
+      {
+        "exc_type": "ValueError",
+        "msg": "All bath exponents must have system coupling operators with the same dimensions but a mixture of dimensions was given.",
+        "args": [
+          "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE2820C7)",
+          "list(len=2, [BosonicBath(<qutip.solver.heom.bofin_baths.BosonicBath object at 0x000001CE28544D5), BosonicBath(<qutip.solver.heom.bofin_baths.BosonicBath object "
+        ]
+      },
+      {
+        "exc_type": "ValueError",
+        "msg": "Environments must be passed as either Bath instances or as a tuple or list corresponding to an environment and a coupling operator, (env, Q)",
+        "args": [
+          "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE283741)",
+          "'not a bath'"
+        ]
+      }
+    ],
+    "HEOMSolver._prepare_state": [
+      {
+        "exc_type": "TypeError",
+        "msg": "Initial ADOs passed have type <class 'int'> but a HierarchyADOsState or a numpy array-like instance was expected",
+        "args": [
+          "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE2819EF)",
+          "12345"
+        ]
+      },
+      {
+        "exc_type": "ValueError",
+        "msg": "Initial ADOs passed have shape (3, 3, 3) but the solver hierarchy shape is (3, 2, 2)",
+        "args": [
+          "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE2819EF)",
+          "ndarray(shape=(3, 3, 3), norm=0, imag_ratio=0)"
+        ]
+      }
+    ],
+    "HEOMSolver.steady_state": [
+      {
+        "exc_type": "ValueError",
+        "msg": "A steady state cannot be determined for a time-dependent system",
+        "args": [
+          "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE2819F9)"
+        ]
+      }
+    ],
+    "HEOMSolver._to_bath": [
+      {
+        "exc_type": "ValueError",
+        "msg": "Environments must be passed as either Bath instances or as a tuple or list corresponding to an environment and a coupling operator, (env, Q)",
+        "args": [
+          "HEOMSolver(<qutip.solver.heom.bofin_solvers.HEOMSolver object at 0x000001CE283741)",
+          "'not a bath'"
+        ]
+      }
+    ],
+    "HEOMResult._post_init": [
+      {
+        "exc_type": "KeyError",
+        "msg": "'store_states'",
+        "args": [
+          "HEOMResult(<HEOMResult\n  Solver: None\n  Number of e_ops: 0\n  State not saved.\n>)"
+        ]
+      },
+      {
+        "exc_type": "KeyError",
+        "msg": "'store_states'",
+        "args": [
+          "HEOMResult(<HEOMResult\n  Solver: None\n  Number of e_ops: 0\n  State not saved.\n>)"
+        ]
+      },
+      {
+        "exc_type": "KeyError",
+        "msg": "'store_final_state'",
+        "args": [
+          "HEOMResult(<HEOMResult\n  Solver: None\n  Number of e_ops: 0\n  State not saved.\n>)"
+        ]
+      },
+      {
+        "exc_type": "KeyError",
+        "msg": "'store_final_state'",
+        "args": [
+          "HEOMResult(<HEOMResult\n  Solver: None\n  Number of e_ops: 0\n  State not saved.\n>)"
+        ]
+      }
+    ]
+  },
+  "base_cov_pct": 80.27,
+  "base_meta": {
+    "api_calls": 8,
+    "max_calls": 8,
+    "input_tokens": 42473,
+    "output_tokens": 38197,
+    "total_tokens": 80670,
+    "base_tokens": 80670,
+    "p3_tokens": 0,
+    "llm_error_count": 0,
+    "gen_wall_sec": 752.24,
+    "base_wall_sec": 752.24,
+    "p3_wall_sec": 0.0,
+    "diag_probe_wall_sec": 0.0,
+    "returned_models": [
+      "DeepSeek"
+    ],
+    "base_line_cov_pct": 80.27
+  }
+}

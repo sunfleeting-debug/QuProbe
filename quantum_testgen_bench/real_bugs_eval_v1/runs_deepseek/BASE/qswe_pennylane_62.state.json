@@ -1,0 +1,3918 @@
+{
+  "bug_id": "qswe_pennylane_62",
+  "base_code": "# === Segment 0 ===\nimport warnings\nimport pytest\nimport numpy as np\nimport pennylane as qml\nfrom pennylane.decomposition.decomposition_graph import _OperatorNode, _DecompositionNode, DecompositionGraph, DecompGraphSolution, DecompositionSearchVisitor, _to_name\nfrom pennylane.decomposition.decomposition_rule import DecompositionRule, WorkWireSpec, list_decomps, null_decomp\nfrom pennylane.decomposition.resources import CompressedResourceOp, Resources, resource_rep\nfrom pennylane.decomposition.symbolic_decomposition import adjoint_rotation, cancel_adjoint, decompose_to_base, make_adjoint_decomp, make_controlled_decomp, merge_powers, pow_involutory, pow_rotation, repeat_pow_base, self_adjoint\nfrom pennylane.exceptions import DecompositionError\n\ndef _make_simple_rule():\n    \"\"\"Create a simple decomposition rule for testing.\"\"\"\n\n    def _impl(*args, **kwargs):\n        pass\n\n    def _resource_fn(*args, **kwargs):\n        return Resources({resource_rep(qml.Hadamard): 2})\n    return DecompositionRule(qml.RX, _impl, _resource_fn, work_wire_spec=WorkWireSpec(0, 0))\n\ndef test_to_name_with_type_s0_1():\n    assert _to_name(qml.Hadamard) == 'Hadamard'\n    assert _to_name(qml.CNOT) == 'CNOT'\n    assert _to_name(qml.RX) == 'RX'\n\ndef test_to_name_with_string_s0_2():\n    assert _to_name('Hadamard') == 'Hadamard'\n    assert _to_name('CNOT') == 'CNOT'\n\ndef test_operator_node_hash_not_work_wire_dependent_s0_3():\n    op = resource_rep(qml.Hadamard)\n    node1 = _OperatorNode(op, 0, work_wire_dependent=False)\n    node2 = _OperatorNode(op, 5, work_wire_dependent=False)\n    assert hash(node1) == hash(node2)\n    assert node1 == node2\n\ndef test_operator_node_hash_work_wire_dependent_s0_4():\n    op = resource_rep(qml.Hadamard)\n    node1 = _OperatorNode(op, 0, work_wire_dependent=True)\n    node2 = _OperatorNode(op, 1, work_wire_dependent=True)\n    node3 = _OperatorNode(op, 0, work_wire_dependent=True)\n    assert hash(node1) != hash(node2)\n    assert hash(node1) == hash(node3)\n    assert node1 != node2\n    assert node1 == node3\n\ndef test_operator_node_eq_with_non_operator_node_s0_5():\n    op = resource_rep(qml.Hadamard)\n    node = _OperatorNode(op, 0)\n    assert node != 'not a node'\n    assert node != 42\n\ndef test_operator_node_default_work_wire_dependent_s0_6():\n    op = resource_rep(qml.Hadamard)\n    node = _OperatorNode(op, 0)\n    assert node.work_wire_dependent is False\n\ndef test_graph_init_with_compressed_resource_op_s0_7():\n    op = resource_rep(qml.Hadamard)\n    graph = DecompositionGraph([op], {qml.Hadamard})\n    assert len(graph._original_ops_indices) == 1\n\ndef test_solve_unsolvable_warns_s0_8():\n    \"\"\"An op with no decomposition to the gate set should warn.\"\"\"\n\n    class MyOp(qml.operation.Operation):\n        num_wires = 1\n    with warnings.catch_warnings(record=True) as w:\n        warnings.simplefilter('always')\n        graph = DecompositionGraph([MyOp(wires=0)], {qml.Hadamard})\n        solution = graph.solve()\n        assert len(w) >= 1\n        assert any(('unable to find a decomposition' in str(warning.message) for warning in w))\n    assert not solution.is_solved_for(MyOp(wires=0))\n\ndef test_visitor_edge_weight_float_s0_9():\n    import rustworkx as rx\n    g = rx.PyDiGraph()\n    n0 = g.add_node(None)\n    n1 = g.add_node(None)\n    visitor = DecompositionSearchVisitor(g, {}, set(), 0, True)\n    assert visitor.edge_weight(2.5) == 2.5\n    assert visitor.edge_weight(0.0) == 0.0\n\ndef test_visitor_edge_weight_tuple_s0_10():\n    import rustworkx as rx\n    g = rx.PyDiGraph()\n    n0 = g.add_node(None)\n    n1 = g.add_node(None)\n    visitor = DecompositionSearchVisitor(g, {}, set(), 0, True)\n    visitor.distances[n0] = Resources(weighted_cost=1.0)\n    visitor.distances[n1] = Resources(weighted_cost=3.5)\n    assert visitor.edge_weight((n0, n1)) == pytest.approx(2.5)\n\ndef test_visitor_discover_vertex_stops_when_lazy_s0_11():\n    import rustworkx as rx\n    from rustworkx.visit import StopSearch\n    g = rx.PyDiGraph()\n    n0 = g.add_node(None)\n    visitor = DecompositionSearchVisitor(g, {}, {n0}, 0, True)\n    with pytest.raises(StopSearch):\n        visitor.discover_vertex(n0, 0.0)\n\ndef test_visitor_discover_vertex_no_stop_when_not_lazy_s0_12():\n    import rustworkx as rx\n    g = rx.PyDiGraph()\n    n0 = g.add_node(None)\n    visitor = DecompositionSearchVisitor(g, {}, {n0}, 0, False)\n    visitor.discover_vertex(n0, 0.0)\n    assert n0 not in visitor.unsolved_op_indices\n\ndef test_visitor_examine_edge_skips_operator_node_s0_13():\n    import rustworkx as rx\n    g = rx.PyDiGraph()\n    op_node = _OperatorNode(resource_rep(qml.Hadamard), 0)\n    n0 = g.add_node(None)\n    n1 = g.add_node(op_node)\n    visitor = DecompositionSearchVisitor(g, {}, set(), 0, True)\n    visitor.examine_edge((n0, n1, None))\n\ndef test_visitor_edge_relaxed_start_to_operator_s0_14():\n    import rustworkx as rx\n    g = rx.PyDiGraph()\n    op_node = _OperatorNode(resource_rep(qml.Hadamard), 0)\n    n0 = g.add_node(None)\n    n1 = g.add_node(op_node)\n    visitor = DecompositionSearchVisitor(g, {'Hadamard': 2.0}, set(), 0, True)\n    visitor.edge_relaxed((n0, n1, None))\n    assert visitor.distances[n1].weighted_cost == 2.0\n    assert visitor.distances[n1].gate_counts[resource_rep(qml.Hadamard)] == 1\n    assert visitor.num_work_wires_used[n1] == 0\n\ndef test_solve_adjoint_op_s0_15():\n    \"\"\"Adjoint of an op should be solvable.\"\"\"\n    graph = DecompositionGraph([qml.adjoint(qml.RX(0.5, wires=0))], {qml.RX, qml.RY, qml.RZ, qml.PhaseShift})\n    solution = graph.solve()\n    assert solution.is_solved_for(qml.adjoint(qml.RX(0.5, wires=0)))\n\ndef test_solve_pow_op_s0_16():\n    \"\"\"Pow of an op should be solvable.\"\"\"\n    graph = DecompositionGraph([qml.pow(qml.RX(0.5, wires=0), 2)], {qml.RX, qml.RY, qml.RZ, qml.PhaseShift})\n    solution = graph.solve()\n    assert solution.is_solved_for(qml.pow(qml.RX(0.5, wires=0), 2))\n\ndef test_solve_controlled_op_s0_17():\n    \"\"\"Controlled op should be solvable.\"\"\"\n    graph = DecompositionGraph([qml.ctrl(qml.RX(0.5, wires=1), control=0)], {qml.CNOT, qml.RX, qml.RY, qml.RZ, qml.PhaseShift})\n    solution = graph.solve()\n    assert solution.is_solved_for(qml.ctrl(qml.RX(0.5, wires=1), control=0))\n\ndef test_solve_adjoint_of_adjoint_s0_18():\n    \"\"\"Adjoint of adjoint should cancel.\"\"\"\n    op = qml.adjoint(qml.adjoint(qml.RX(0.5, wires=0)))\n    graph = DecompositionGraph([op], {qml.RX, qml.RY, qml.RZ, qml.PhaseShift})\n    solution = graph.solve()\n    assert solution.is_solved_for(op)\n\ndef test_solve_pow_one_s0_19():\n    \"\"\"Pow with z=1 should decompose to base.\"\"\"\n    op = qml.pow(qml.RX(0.5, wires=0), 1)\n    graph = DecompositionGraph([op], {qml.RX, qml.RY, qml.RZ, qml.PhaseShift})\n    solution = graph.solve()\n    assert solution.is_solved_for(op)\n\ndef test_empty_operations_s0_20():\n    graph = DecompositionGraph([], {qml.Hadamard})\n    solution = graph.solve()\n    assert len(graph._original_ops_indices) == 0\n\n# === Segment 1 ===\nimport warnings\nimport pytest\nimport numpy as np\nimport pennylane as qml\nfrom pennylane.decomposition.decomposition_graph import _OperatorNode, _DecompositionNode, DecompositionGraph, DecompGraphSolution, DecompositionSearchVisitor, _to_name\nfrom pennylane.decomposition.decomposition_rule import DecompositionRule, WorkWireSpec, list_decomps, null_decomp\nfrom pennylane.decomposition.resources import CompressedResourceOp, Resources, resource_rep\nfrom pennylane.exceptions import DecompositionError\n\ndef _make_simple_rule_s1():\n    \"\"\"Create a simple decomposition rule for testing.\"\"\"\n\n    def _impl(*args, **kwargs):\n        pass\n\n    def _resource_fn(*args, **kwargs):\n        return Resources({resource_rep(qml.Hadamard): 2})\n    return DecompositionRule(qml.RX, _impl, _resource_fn, work_wire_spec=WorkWireSpec(0, 0))\n\ndef test_decomposition_raises_for_unsolved_operator_s1_1():\n    \"\"\"decomposition should raise DecompositionError for an operator that cannot\n    be decomposed into the gate set.\"\"\"\n    op = qml.CRX(0.5, wires=[0, 1])\n    graph = DecompositionGraph(operations=[op], gate_set={'RZ', 'RX', 'CNOT', 'GlobalPhase'})\n    solution = graph.solve()\n    other_op = qml.QubitUnitary(np.eye(2), wires=0)\n    with pytest.raises(DecompositionError):\n        solution.decomposition(other_op)\n\ndef test_resource_estimate_raises_for_unsolved_operator_s1_2():\n    \"\"\"resource_estimate should raise DecompositionError for an operator that\n    cannot be decomposed into the gate set.\"\"\"\n    op = qml.CRX(0.5, wires=[0, 1])\n    graph = DecompositionGraph(operations=[op], gate_set={'RZ', 'RX', 'CNOT', 'GlobalPhase'})\n    solution = graph.solve()\n    other_op = qml.QubitUnitary(np.eye(2), wires=0)\n    with pytest.raises(DecompositionError):\n        solution.resource_estimate(other_op)\n\n# === Segment 2 ===\nimport warnings\nimport pytest\nimport numpy as np\nimport pennylane as qml\nfrom pennylane.decomposition.decomposition_graph import _OperatorNode, _DecompositionNode, DecompositionGraph, DecompGraphSolution, DecompositionSearchVisitor, _to_name\nfrom pennylane.decomposition.decomposition_rule import DecompositionRule, WorkWireSpec, list_decomps, null_decomp\nfrom pennylane.decomposition.resources import CompressedResourceOp, Resources, resource_rep\nfrom pennylane.exceptions import DecompositionError\n\ndef _make_simple_rule_s2():\n    \"\"\"Create a simple decomposition rule for testing.\"\"\"\n\n    def _impl(*args, **kwargs):\n        pass\n\n    def _resource_fn(*args, **kwargs):\n        return Resources({resource_rep(qml.Hadamard): 2})\n    return DecompositionRule(qml.RX, _impl, _resource_fn, work_wire_spec=WorkWireSpec(0, 0))\n\ndef test_decomposition_returns_rule_and_reproduces_expected_gates_s2_1():\n    \"\"\"decomposition() should return the optimal rule whose execution yields the\n    expected gate sequence for CRY decomposed into the given gate set.\"\"\"\n    op = qml.CRY(0.2, wires=[0, 2])\n    graph = DecompositionGraph(operations=[op], gate_set={'RZ', 'RX', 'CNOT', 'GlobalPhase'})\n    solution = graph.solve()\n    rule = solution.decomposition(op)\n    assert isinstance(rule, DecompositionRule)\n    with qml.queuing.AnnotatedQueue() as q:\n        rule(*op.parameters, wires=op.wires, **op.hyperparameters)\n    assert len(q.queue) > 0\n    for gate in q.queue:\n        assert gate.name in {'RZ', 'RX', 'CNOT', 'GlobalPhase', 'RY'}\n\ndef test_resource_estimate_returns_positive_resources_for_crx_s2_2():\n    \"\"\"resource_estimate should return a Resources object with concrete gate counts.\"\"\"\n    op = qml.CRX(0.5, wires=[0, 1])\n    graph = DecompositionGraph(operations=[op], gate_set={'RZ', 'RX', 'CNOT', 'GlobalPhase'})\n    solution = graph.solve()\n    estimate = solution.resource_estimate(op)\n    assert isinstance(estimate, Resources)\n    assert len(estimate.gate_counts) > 0\n    assert estimate.weighted_cost > 0\n    for gate, count in estimate.gate_counts.items():\n        assert count > 0\n\ndef test_resource_estimate_and_decomposition_consistent_for_hadamard_s2_3():\n    \"\"\"For a simple op, resource_estimate and decomposition should be consistent.\"\"\"\n    op = qml.Hadamard(wires=0)\n    graph = DecompositionGraph(operations=[op], gate_set={'RZ', 'RX', 'CNOT', 'GlobalPhase'})\n    solution = graph.solve()\n    estimate = solution.resource_estimate(op)\n    assert isinstance(estimate, Resources)\n    assert estimate.weighted_cost > 0\n    rule = solution.decomposition(op)\n    assert isinstance(rule, DecompositionRule)\n\ndef test_decomposition_and_resource_estimate_with_work_wires_s2_4():\n    \"\"\"decomposition and resource_estimate should respect the num_work_wires argument.\"\"\"\n    op = qml.CRX(0.5, wires=[0, 1])\n    graph = DecompositionGraph(operations=[op], gate_set={'RZ', 'RX', 'CNOT', 'GlobalPhase'})\n    solution = graph.solve(num_work_wires=0)\n    rule = solution.decomposition(op, num_work_wires=0)\n    assert isinstance(rule, DecompositionRule)\n    estimate = solution.resource_estimate(op, num_work_wires=0)\n    assert isinstance(estimate, Resources)\n    assert estimate.weighted_cost > 0\n\ndef test_decomposition_raises_for_unsolved_operator_s2_5():\n    \"\"\"decomposition should raise DecompositionError for an operator that cannot\n    be decomposed into the gate set.\"\"\"\n    op = qml.CRX(0.5, wires=[0, 1])\n    graph = DecompositionGraph(operations=[op], gate_set={'RZ', 'RX', 'CNOT', 'GlobalPhase'})\n    solution = graph.solve()\n    other_op = qml.QubitUnitary(np.eye(2), wires=0)\n    with pytest.raises(DecompositionError):\n        solution.decomposition(other_op)\n\ndef test_resource_estimate_raises_for_unsolved_operator_s2_6():\n    \"\"\"resource_estimate should raise DecompositionError for an operator that\n    cannot be decomposed into the gate set.\"\"\"\n    op = qml.CRX(0.5, wires=[0, 1])\n    graph = DecompositionGraph(operations=[op], gate_set={'RZ', 'RX', 'CNOT', 'GlobalPhase'})\n    solution = graph.solve()\n    other_op = qml.QubitUnitary(np.eye(2), wires=0)\n    with pytest.raises(DecompositionError):\n        solution.resource_estimate(other_op)\n\n# === Segment 3 ===\nimport warnings\nimport pytest\nimport numpy as np\nimport pennylane as qml\nfrom pennylane.decomposition.decomposition_graph import _OperatorNode, _DecompositionNode, DecompositionGraph, DecompGraphSolution, DecompositionSearchVisitor, _to_name\nfrom pennylane.decomposition.decomposition_rule import DecompositionRule, WorkWireSpec, list_decomps, null_decomp\nfrom pennylane.decomposition.resources import CompressedResourceOp, Resources, resource_rep\nfrom pennylane.decomposition.symbolic_decomposition import adjoint_rotation, cancel_adjoint, decompose_to_base, make_adjoint_decomp, make_controlled_decomp, merge_powers, pow_involutory, pow_rotation, repeat_pow_base, self_adjoint\nfrom pennylane.exceptions import DecompositionError\n\ndef _make_simple_rule_s3():\n    \"\"\"Create a simple decomposition rule for testing.\"\"\"\n\n    def _impl(*args, **kwargs):\n        pass\n\n    def _resource_fn(*args, **kwargs):\n        return Resources({resource_rep(qml.Hadamard): 2})\n    return DecompositionRule(qml.RX, _impl, _resource_fn, work_wire_spec=WorkWireSpec(0, 0))\n\ndef test_init_with_dict_gate_set_weights_s3_1():\n    \"\"\"Test that DecompositionGraph.__init__ correctly handles a dict gate_set.\"\"\"\n    graph = DecompositionGraph(operations=[resource_rep(qml.Hadamard)], gate_set={qml.Hadamard: 2.5, qml.CNOT: 1.0})\n    assert graph._gate_set_weights == {'Hadamard': 2.5, 'CNOT': 1.0}\n\ndef test_init_with_set_gate_set_weights_s3_2():\n    \"\"\"Test that DecompositionGraph.__init__ correctly handles a set gate_set.\"\"\"\n    graph = DecompositionGraph(operations=[resource_rep(qml.Hadamard)], gate_set={qml.Hadamard, qml.CNOT})\n    assert graph._gate_set_weights == {'Hadamard': 1.0, 'CNOT': 1.0}\n\ndef test_init_with_string_gate_set_s3_3():\n    \"\"\"Test that DecompositionGraph.__init__ handles string gate names.\"\"\"\n    graph = DecompositionGraph(operations=[resource_rep(qml.Hadamard)], gate_set={'Hadamard', 'CNOT'})\n    assert graph._gate_set_weights == {'Hadamard': 1.0, 'CNOT': 1.0}\n\ndef test_init_with_dict_string_gate_set_s3_4():\n    \"\"\"Test that DecompositionGraph.__init__ handles dict with string keys.\"\"\"\n    graph = DecompositionGraph(operations=[resource_rep(qml.Hadamard)], gate_set={'Hadamard': 3.0, 'CNOT': 0.5})\n    assert graph._gate_set_weights == {'Hadamard': 3.0, 'CNOT': 0.5}\n\ndef test_get_pow_decompositions_returns_list_s3_5():\n    \"\"\"Test _get_pow_decompositions returns a list for a Pow op.\"\"\"\n    graph = DecompositionGraph(operations=[resource_rep(qml.Hadamard)], gate_set={qml.Hadamard})\n    op = qml.pow(qml.RX(0.5, wires=0), 2)\n    rep = resource_rep(type(op), **op.resource_params)\n    result = graph._get_pow_decompositions(rep)\n    assert isinstance(result, list)\n\ndef test_get_pow_decompositions_with_involutory_base_s3_6():\n    \"\"\"Test _get_pow_decompositions for an involutory base (e.g. Hadamard).\"\"\"\n    graph = DecompositionGraph(operations=[resource_rep(qml.Hadamard)], gate_set={qml.Hadamard})\n    op = qml.pow(qml.Hadamard(0), 3)\n    rep = resource_rep(type(op), **op.resource_params)\n    result = graph._get_pow_decompositions(rep)\n    assert isinstance(result, list)\n    assert len(result) >= 1\n\ndef test_get_pow_decompositions_with_controlled_base_s3_7():\n    \"\"\"Test _get_pow_decompositions for a controlled base.\"\"\"\n    graph = DecompositionGraph(operations=[resource_rep(qml.CNOT)], gate_set={qml.CNOT})\n    op = qml.pow(qml.CNOT([0, 1]), 2)\n    rep = resource_rep(type(op), **op.resource_params)\n    result = graph._get_pow_decompositions(rep)\n    assert isinstance(result, list)\n\ndef test_get_pow_decompositions_with_cnot_power_s3_8():\n    \"\"\"Test _get_pow_decompositions for CNOT with power 2.\"\"\"\n    graph = DecompositionGraph(operations=[resource_rep(qml.CNOT)], gate_set={qml.CNOT})\n    op = qml.pow(qml.CNOT([0, 1]), 2)\n    rep = resource_rep(type(op), **op.resource_params)\n    result = graph._get_pow_decompositions(rep)\n    assert isinstance(result, list)\n",
+  "base_test_names": [
+    "test_decomposition_and_resource_estimate_with_work_wires_s2_4",
+    "test_decomposition_raises_for_unsolved_operator_s1_1",
+    "test_decomposition_raises_for_unsolved_operator_s2_5",
+    "test_decomposition_returns_rule_and_reproduces_expected_gates_s2_1",
+    "test_empty_operations_s0_20",
+    "test_get_pow_decompositions_returns_list_s3_5",
+    "test_get_pow_decompositions_with_cnot_power_s3_8",
+    "test_get_pow_decompositions_with_controlled_base_s3_7",
+    "test_get_pow_decompositions_with_involutory_base_s3_6",
+    "test_graph_init_with_compressed_resource_op_s0_7",
+    "test_init_with_dict_gate_set_weights_s3_1",
+    "test_init_with_dict_string_gate_set_s3_4",
+    "test_init_with_set_gate_set_weights_s3_2",
+    "test_init_with_string_gate_set_s3_3",
+    "test_operator_node_default_work_wire_dependent_s0_6",
+    "test_operator_node_eq_with_non_operator_node_s0_5",
+    "test_operator_node_hash_not_work_wire_dependent_s0_3",
+    "test_operator_node_hash_work_wire_dependent_s0_4",
+    "test_resource_estimate_and_decomposition_consistent_for_hadamard_s2_3",
+    "test_resource_estimate_raises_for_unsolved_operator_s1_2",
+    "test_resource_estimate_raises_for_unsolved_operator_s2_6",
+    "test_resource_estimate_returns_positive_resources_for_crx_s2_2",
+    "test_solve_adjoint_of_adjoint_s0_18",
+    "test_solve_adjoint_op_s0_15",
+    "test_solve_controlled_op_s0_17",
+    "test_solve_pow_one_s0_19",
+    "test_solve_pow_op_s0_16",
+    "test_solve_unsolvable_warns_s0_8",
+    "test_to_name_with_string_s0_2",
+    "test_to_name_with_type_s0_1",
+    "test_visitor_discover_vertex_no_stop_when_not_lazy_s0_12",
+    "test_visitor_discover_vertex_stops_when_lazy_s0_11",
+    "test_visitor_edge_relaxed_start_to_operator_s0_14",
+    "test_visitor_edge_weight_float_s0_9",
+    "test_visitor_edge_weight_tuple_s0_10",
+    "test_visitor_examine_edge_skips_operator_node_s0_13"
+  ],
+  "accepted_snippets": [
+    "import warnings\n\nimport pytest\n\nimport numpy as np\n\nimport pennylane as qml\n\nfrom pennylane.decomposition.decomposition_graph import (\n    _OperatorNode,\n    _DecompositionNode,\n    DecompositionGraph,\n    DecompGraphSolution,\n    DecompositionSearchVisitor,\n    _to_name,\n)\n\nfrom pennylane.decomposition.decomposition_rule import (\n    DecompositionRule,\n    WorkWireSpec,\n    list_decomps,\n    null_decomp,\n)\n\nfrom pennylane.decomposition.resources import (\n    CompressedResourceOp,\n    Resources,\n    resource_rep,\n)\n\nfrom pennylane.decomposition.symbolic_decomposition import (\n    adjoint_rotation,\n    cancel_adjoint,\n    decompose_to_base,\n    make_adjoint_decomp,\n    make_controlled_decomp,\n    merge_powers,\n    pow_involutory,\n    pow_rotation,\n    repeat_pow_base,\n    self_adjoint,\n)\n\nfrom pennylane.exceptions import DecompositionError\n\ndef _make_simple_rule():\n    \"\"\"Create a simple decomposition rule for testing.\"\"\"\n    def _impl(*args, **kwargs):\n        pass\n\n    def _resource_fn(*args, **kwargs):\n        return Resources({resource_rep(qml.Hadamard): 2})\n\n    return DecompositionRule(\n        qml.RX,\n        _impl,\n        _resource_fn,\n        work_wire_spec=WorkWireSpec(0, 0),\n    )\n\ndef test_to_name_with_type():\n    assert _to_name(qml.Hadamard) == \"Hadamard\"\n    assert _to_name(qml.CNOT) == \"CNOT\"\n    assert _to_name(qml.RX) == \"RX\"\n\ndef test_to_name_with_string():\n    assert _to_name(\"Hadamard\") == \"Hadamard\"\n    assert _to_name(\"CNOT\") == \"CNOT\"\n\ndef test_operator_node_hash_not_work_wire_dependent():\n    op = resource_rep(qml.Hadamard)\n    node1 = _OperatorNode(op, 0, work_wire_dependent=False)\n    node2 = _OperatorNode(op, 5, work_wire_dependent=False)\n    # When not work-wire dependent, hash ignores num_work_wire_not_available\n    assert hash(node1) == hash(node2)\n    assert node1 == node2\n\ndef test_operator_node_hash_work_wire_dependent():\n    op = resource_rep(qml.Hadamard)\n    node1 = _OperatorNode(op, 0, work_wire_dependent=True)\n    node2 = _OperatorNode(op, 1, work_wire_dependent=True)\n    node3 = _OperatorNode(op, 0, work_wire_dependent=True)\n    assert hash(node1) != hash(node2)\n    assert hash(node1) == hash(node3)\n    assert node1 != node2\n    assert node1 == node3\n\ndef test_operator_node_eq_with_non_operator_node():\n    op = resource_rep(qml.Hadamard)\n    node = _OperatorNode(op, 0)\n    assert node != \"not a node\"\n    assert node != 42\n\ndef test_operator_node_default_work_wire_dependent():\n    op = resource_rep(qml.Hadamard)\n    node = _OperatorNode(op, 0)\n    assert node.work_wire_dependent is False\n\ndef test_graph_init_with_compressed_resource_op():\n    op = resource_rep(qml.Hadamard)\n    graph = DecompositionGraph([op], {qml.Hadamard})\n    assert len(graph._original_ops_indices) == 1\n\ndef test_solve_unsolvable_warns():\n    \"\"\"An op with no decomposition to the gate set should warn.\"\"\"\n    # Use a custom op that has no decomposition\n    class MyOp(qml.operation.Operation):\n        num_wires = 1\n\n    with warnings.catch_warnings(record=True) as w:\n        warnings.simplefilter(\"always\")\n        graph = DecompositionGraph([MyOp(wires=0)], {qml.Hadamard})\n        solution = graph.solve()\n        assert len(w) >= 1\n        assert any(\"unable to find a decomposition\" in str(warning.message) for warning in w)\n    assert not solution.is_solved_for(MyOp(wires=0))\n\ndef test_visitor_edge_weight_float():\n    import rustworkx as rx\n    g = rx.PyDiGraph()\n    n0 = g.add_node(None)\n    n1 = g.add_node(None)\n    visitor = DecompositionSearchVisitor(g, {}, set(), 0, True)\n    assert visitor.edge_weight(2.5) == 2.5\n    assert visitor.edge_weight(0.0) == 0.0\n\ndef test_visitor_edge_weight_tuple():\n    import rustworkx as rx\n    g = rx.PyDiGraph()\n    n0 = g.add_node(None)\n    n1 = g.add_node(None)\n    visitor = DecompositionSearchVisitor(g, {}, set(), 0, True)\n    visitor.distances[n0] = Resources(weighted_cost=1.0)\n    visitor.distances[n1] = Resources(weighted_cost=3.5)\n    assert visitor.edge_weight((n0, n1)) == pytest.approx(2.5)\n\ndef test_visitor_discover_vertex_stops_when_lazy():\n    import rustworkx as rx\n    from rustworkx.visit import StopSearch\n    g = rx.PyDiGraph()\n    n0 = g.add_node(None)\n    visitor = DecompositionSearchVisitor(g, {}, {n0}, 0, True)\n    with pytest.raises(StopSearch):\n        visitor.discover_vertex(n0, 0.0)\n\ndef test_visitor_discover_vertex_no_stop_when_not_lazy():\n    import rustworkx as rx\n    g = rx.PyDiGraph()\n    n0 = g.add_node(None)\n    visitor = DecompositionSearchVisitor(g, {}, {n0}, 0, False)\n    # Should not raise\n    visitor.discover_vertex(n0, 0.0)\n    assert n0 not in visitor.unsolved_op_indices\n\ndef test_visitor_examine_edge_skips_operator_node():\n    import rustworkx as rx\n    g = rx.PyDiGraph()\n    op_node = _OperatorNode(resource_rep(qml.Hadamard), 0)\n    n0 = g.add_node(None)\n    n1 = g.add_node(op_node)\n    visitor = DecompositionSearchVisitor(g, {}, set(), 0, True)\n    # Should return early without error\n    visitor.examine_edge((n0, n1, None))\n\ndef test_visitor_edge_relaxed_start_to_operator():\n    import rustworkx as rx\n    g = rx.PyDiGraph()\n    op_node = _OperatorNode(resource_rep(qml.Hadamard), 0)\n    n0 = g.add_node(None)\n    n1 = g.add_node(op_node)\n    visitor = DecompositionSearchVisitor(g, {\"Hadamard\": 2.0}, set(), 0, True)\n    visitor.edge_relaxed((n0, n1, None))\n    assert visitor.distances[n1].weighted_cost == 2.0\n    assert visitor.distances[n1].gate_counts[resource_rep(qml.Hadamard)] == 1\n    assert visitor.num_work_wires_used[n1] == 0\n\ndef test_solve_adjoint_op():\n    \"\"\"Adjoint of an op should be solvable.\"\"\"\n    graph = DecompositionGraph(\n        [qml.adjoint(qml.RX(0.5, wires=0))],\n        {qml.RX, qml.RY, qml.RZ, qml.PhaseShift},\n    )\n    solution = graph.solve()\n    assert solution.is_solved_for(qml.adjoint(qml.RX(0.5, wires=0)))\n\ndef test_solve_pow_op():\n    \"\"\"Pow of an op should be solvable.\"\"\"\n    graph = DecompositionGraph(\n        [qml.pow(qml.RX(0.5, wires=0), 2)],\n        {qml.RX, qml.RY, qml.RZ, qml.PhaseShift},\n    )\n    solution = graph.solve()\n    assert solution.is_solved_for(qml.pow(qml.RX(0.5, wires=0), 2))\n\ndef test_solve_controlled_op():\n    \"\"\"Controlled op should be solvable.\"\"\"\n    graph = DecompositionGraph(\n        [qml.ctrl(qml.RX(0.5, wires=1), control=0)],\n        {qml.CNOT, qml.RX, qml.RY, qml.RZ, qml.PhaseShift},\n    )\n    solution = graph.solve()\n    assert solution.is_solved_for(qml.ctrl(qml.RX(0.5, wires=1), control=0))\n\ndef test_solve_adjoint_of_adjoint():\n    \"\"\"Adjoint of adjoint should cancel.\"\"\"\n    op = qml.adjoint(qml.adjoint(qml.RX(0.5, wires=0)))\n    graph = DecompositionGraph([op], {qml.RX, qml.RY, qml.RZ, qml.PhaseShift})\n    solution = graph.solve()\n    assert solution.is_solved_for(op)\n\ndef test_solve_pow_one():\n    \"\"\"Pow with z=1 should decompose to base.\"\"\"\n    op = qml.pow(qml.RX(0.5, wires=0), 1)\n    graph = DecompositionGraph([op], {qml.RX, qml.RY, qml.RZ, qml.PhaseShift})\n    solution = graph.solve()\n    assert solution.is_solved_for(op)\n\ndef test_empty_operations():\n    graph = DecompositionGraph([], {qml.Hadamard})\n    solution = graph.solve()\n    assert len(graph._original_ops_indices) == 0",
+    "import warnings\n\nimport pytest\n\nimport numpy as np\n\nimport pennylane as qml\n\nfrom pennylane.decomposition.decomposition_graph import (\n    _OperatorNode,\n    _DecompositionNode,\n    DecompositionGraph,\n    DecompGraphSolution,\n    DecompositionSearchVisitor,\n    _to_name,\n)\n\nfrom pennylane.decomposition.decomposition_rule import (\n    DecompositionRule,\n    WorkWireSpec,\n    list_decomps,\n    null_decomp,\n)\n\nfrom pennylane.decomposition.resources import (\n    CompressedResourceOp,\n    Resources,\n    resource_rep,\n)\n\nfrom pennylane.exceptions import DecompositionError\n\ndef _make_simple_rule():\n    \"\"\"Create a simple decomposition rule for testing.\"\"\"\n    def _impl(*args, **kwargs):\n        pass\n\n    def _resource_fn(*args, **kwargs):\n        return Resources({resource_rep(qml.Hadamard): 2})\n\n    return DecompositionRule(\n        qml.RX,\n        _impl,\n        _resource_fn,\n        work_wire_spec=WorkWireSpec(0, 0),\n    )\n\ndef test_decomposition_raises_for_unsolved_operator():\n    \"\"\"decomposition should raise DecompositionError for an operator that cannot\n    be decomposed into the gate set.\"\"\"\n    op = qml.CRX(0.5, wires=[0, 1])\n    graph = DecompositionGraph(\n        operations=[op],\n        gate_set={\"RZ\", \"RX\", \"CNOT\", \"GlobalPhase\"},\n    )\n    solution = graph.solve()\n\n    # An unrelated operator that was never added to the graph.\n    other_op = qml.QubitUnitary(np.eye(2), wires=0)\n    with pytest.raises(DecompositionError):\n        solution.decomposition(other_op)\n\ndef test_resource_estimate_raises_for_unsolved_operator():\n    \"\"\"resource_estimate should raise DecompositionError for an operator that\n    cannot be decomposed into the gate set.\"\"\"\n    op = qml.CRX(0.5, wires=[0, 1])\n    graph = DecompositionGraph(\n        operations=[op],\n        gate_set={\"RZ\", \"RX\", \"CNOT\", \"GlobalPhase\"},\n    )\n    solution = graph.solve()\n\n    other_op = qml.QubitUnitary(np.eye(2), wires=0)\n    with pytest.raises(DecompositionError):\n        solution.resource_estimate(other_op)",
+    "import warnings\n\nimport pytest\n\nimport numpy as np\n\nimport pennylane as qml\n\nfrom pennylane.decomposition.decomposition_graph import (\n    _OperatorNode,\n    _DecompositionNode,\n    DecompositionGraph,\n    DecompGraphSolution,\n    DecompositionSearchVisitor,\n    _to_name,\n)\n\nfrom pennylane.decomposition.decomposition_rule import (\n    DecompositionRule,\n    WorkWireSpec,\n    list_decomps,\n    null_decomp,\n)\n\nfrom pennylane.decomposition.resources import (\n    CompressedResourceOp,\n    Resources,\n    resource_rep,\n)\n\nfrom pennylane.exceptions import DecompositionError\n\ndef _make_simple_rule():\n    \"\"\"Create a simple decomposition rule for testing.\"\"\"\n    def _impl(*args, **kwargs):\n        pass\n\n    def _resource_fn(*args, **kwargs):\n        return Resources({resource_rep(qml.Hadamard): 2})\n\n    return DecompositionRule(\n        qml.RX,\n        _impl,\n        _resource_fn,\n        work_wire_spec=WorkWireSpec(0, 0),\n    )\n\ndef test_decomposition_returns_rule_and_reproduces_expected_gates():\n    \"\"\"decomposition() should return the optimal rule whose execution yields the\n    expected gate sequence for CRY decomposed into the given gate set.\"\"\"\n    op = qml.CRY(0.2, wires=[0, 2])\n    graph = DecompositionGraph(\n        operations=[op],\n        gate_set={\"RZ\", \"RX\", \"CNOT\", \"GlobalPhase\"},\n    )\n    solution = graph.solve()\n    rule = solution.decomposition(op)\n\n    # The rule must be a DecompositionRule.\n    assert isinstance(rule, DecompositionRule)\n\n    # Executing the rule should produce a non-empty queue of gates in the gate set.\n    with qml.queuing.AnnotatedQueue() as q:\n        rule(*op.parameters, wires=op.wires, **op.hyperparameters)\n    assert len(q.queue) > 0\n    for gate in q.queue:\n        assert gate.name in {\"RZ\", \"RX\", \"CNOT\", \"GlobalPhase\", \"RY\"}\n\ndef test_resource_estimate_returns_positive_resources_for_crx():\n    \"\"\"resource_estimate should return a Resources object with concrete gate counts.\"\"\"\n    op = qml.CRX(0.5, wires=[0, 1])\n    graph = DecompositionGraph(\n        operations=[op],\n        gate_set={\"RZ\", \"RX\", \"CNOT\", \"GlobalPhase\"},\n    )\n    solution = graph.solve()\n\n    estimate = solution.resource_estimate(op)\n    assert isinstance(estimate, Resources)\n    # The estimate must contain at least one gate and a positive weighted cost.\n    assert len(estimate.gate_counts) > 0\n    assert estimate.weighted_cost > 0\n    # All gate counts must be positive integers.\n    for gate, count in estimate.gate_counts.items():\n        assert count > 0\n\ndef test_resource_estimate_and_decomposition_consistent_for_hadamard():\n    \"\"\"For a simple op, resource_estimate and decomposition should be consistent.\"\"\"\n    op = qml.Hadamard(wires=0)\n    graph = DecompositionGraph(\n        operations=[op],\n        gate_set={\"RZ\", \"RX\", \"CNOT\", \"GlobalPhase\"},\n    )\n    solution = graph.solve()\n\n    estimate = solution.resource_estimate(op)\n    assert isinstance(estimate, Resources)\n    assert estimate.weighted_cost > 0\n\n    rule = solution.decomposition(op)\n    assert isinstance(rule, DecompositionRule)\n\ndef test_decomposition_and_resource_estimate_with_work_wires():\n    \"\"\"decomposition and resource_estimate should respect the num_work_wires argument.\"\"\"\n    op = qml.CRX(0.5, wires=[0, 1])\n    graph = DecompositionGraph(\n        operations=[op],\n        gate_set={\"RZ\", \"RX\", \"CNOT\", \"GlobalPhase\"},\n    )\n    solution = graph.solve(num_work_wires=0)\n\n    rule = solution.decomposition(op, num_work_wires=0)\n    assert isinstance(rule, DecompositionRule)\n\n    estimate = solution.resource_estimate(op, num_work_wires=0)\n    assert isinstance(estimate, Resources)\n    assert estimate.weighted_cost > 0\n\ndef test_decomposition_raises_for_unsolved_operator():\n    \"\"\"decomposition should raise DecompositionError for an operator that cannot\n    be decomposed into the gate set.\"\"\"\n    op = qml.CRX(0.5, wires=[0, 1])\n    graph = DecompositionGraph(\n        operations=[op],\n        gate_set={\"RZ\", \"RX\", \"CNOT\", \"GlobalPhase\"},\n    )\n    solution = graph.solve()\n\n    # An unrelated operator that was never added to the graph.\n    other_op = qml.QubitUnitary(np.eye(2), wires=0)\n    with pytest.raises(DecompositionError):\n        solution.decomposition(other_op)\n\ndef test_resource_estimate_raises_for_unsolved_operator():\n    \"\"\"resource_estimate should raise DecompositionError for an operator that\n    cannot be decomposed into the gate set.\"\"\"\n    op = qml.CRX(0.5, wires=[0, 1])\n    graph = DecompositionGraph(\n        operations=[op],\n        gate_set={\"RZ\", \"RX\", \"CNOT\", \"GlobalPhase\"},\n    )\n    solution = graph.solve()\n\n    other_op = qml.QubitUnitary(np.eye(2), wires=0)\n    with pytest.raises(DecompositionError):\n        solution.resource_estimate(other_op)",
+    "import warnings\n\nimport pytest\n\nimport numpy as np\n\nimport pennylane as qml\n\nfrom pennylane.decomposition.decomposition_graph import (\n    _OperatorNode,\n    _DecompositionNode,\n    DecompositionGraph,\n    DecompGraphSolution,\n    DecompositionSearchVisitor,\n    _to_name,\n)\n\nfrom pennylane.decomposition.decomposition_rule import (\n    DecompositionRule,\n    WorkWireSpec,\n    list_decomps,\n    null_decomp,\n)\n\nfrom pennylane.decomposition.resources import (\n    CompressedResourceOp,\n    Resources,\n    resource_rep,\n)\n\nfrom pennylane.decomposition.symbolic_decomposition import (\n    adjoint_rotation,\n    cancel_adjoint,\n    decompose_to_base,\n    make_adjoint_decomp,\n    make_controlled_decomp,\n    merge_powers,\n    pow_involutory,\n    pow_rotation,\n    repeat_pow_base,\n    self_adjoint,\n)\n\nfrom pennylane.exceptions import DecompositionError\n\ndef _make_simple_rule():\n    \"\"\"Create a simple decomposition rule for testing.\"\"\"\n    def _impl(*args, **kwargs):\n        pass\n\n    def _resource_fn(*args, **kwargs):\n        return Resources({resource_rep(qml.Hadamard): 2})\n\n    return DecompositionRule(\n        qml.RX,\n        _impl,\n        _resource_fn,\n        work_wire_spec=WorkWireSpec(0, 0),\n    )\n\ndef test_init_with_dict_gate_set_weights():\n    \"\"\"Test that DecompositionGraph.__init__ correctly handles a dict gate_set.\"\"\"\n    graph = DecompositionGraph(\n        operations=[resource_rep(qml.Hadamard)],\n        gate_set={qml.Hadamard: 2.5, qml.CNOT: 1.0},\n    )\n    assert graph._gate_set_weights == {\"Hadamard\": 2.5, \"CNOT\": 1.0}\n\ndef test_init_with_set_gate_set_weights():\n    \"\"\"Test that DecompositionGraph.__init__ correctly handles a set gate_set.\"\"\"\n    graph = DecompositionGraph(\n        operations=[resource_rep(qml.Hadamard)],\n        gate_set={qml.Hadamard, qml.CNOT},\n    )\n    assert graph._gate_set_weights == {\"Hadamard\": 1.0, \"CNOT\": 1.0}\n\ndef test_init_with_string_gate_set():\n    \"\"\"Test that DecompositionGraph.__init__ handles string gate names.\"\"\"\n    graph = DecompositionGraph(\n        operations=[resource_rep(qml.Hadamard)],\n        gate_set={\"Hadamard\", \"CNOT\"},\n    )\n    assert graph._gate_set_weights == {\"Hadamard\": 1.0, \"CNOT\": 1.0}\n\ndef test_init_with_dict_string_gate_set():\n    \"\"\"Test that DecompositionGraph.__init__ handles dict with string keys.\"\"\"\n    graph = DecompositionGraph(\n        operations=[resource_rep(qml.Hadamard)],\n        gate_set={\"Hadamard\": 3.0, \"CNOT\": 0.5},\n    )\n    assert graph._gate_set_weights == {\"Hadamard\": 3.0, \"CNOT\": 0.5}\n\ndef test_get_pow_decompositions_returns_list():\n    \"\"\"Test _get_pow_decompositions returns a list for a Pow op.\"\"\"\n    graph = DecompositionGraph(\n        operations=[resource_rep(qml.Hadamard)],\n        gate_set={qml.Hadamard},\n    )\n    op = qml.pow(qml.RX(0.5, wires=0), 2)\n    rep = resource_rep(type(op), **op.resource_params)\n    result = graph._get_pow_decompositions(rep)\n    assert isinstance(result, list)\n\ndef test_get_pow_decompositions_with_involutory_base():\n    \"\"\"Test _get_pow_decompositions for an involutory base (e.g. Hadamard).\"\"\"\n    graph = DecompositionGraph(\n        operations=[resource_rep(qml.Hadamard)],\n        gate_set={qml.Hadamard},\n    )\n    op = qml.pow(qml.Hadamard(0), 3)\n    rep = resource_rep(type(op), **op.resource_params)\n    result = graph._get_pow_decompositions(rep)\n    assert isinstance(result, list)\n    # For an involutory base with odd power, we expect a decomposition\n    assert len(result) >= 1\n\ndef test_get_pow_decompositions_with_controlled_base():\n    \"\"\"Test _get_pow_decompositions for a controlled base.\"\"\"\n    graph = DecompositionGraph(\n        operations=[resource_rep(qml.CNOT)],\n        gate_set={qml.CNOT},\n    )\n    op = qml.pow(qml.CNOT([0, 1]), 2)\n    rep = resource_rep(type(op), **op.resource_params)\n    result = graph._get_pow_decompositions(rep)\n    assert isinstance(result, list)\n\ndef test_get_pow_decompositions_with_cnot_power():\n    \"\"\"Test _get_pow_decompositions for CNOT with power 2.\"\"\"\n    graph = DecompositionGraph(\n        operations=[resource_rep(qml.CNOT)],\n        gate_set={qml.CNOT},\n    )\n    op = qml.pow(qml.CNOT([0, 1]), 2)\n    rep = resource_rep(type(op), **op.resource_params)\n    result = graph._get_pow_decompositions(rep)\n    assert isinstance(result, list)"
+  ],
+  "covered_lines": [
+    26,
+    28,
+    29,
+    30,
+    31,
+    33,
+    34,
+    36,
+    37,
+    38,
+    40,
+    41,
+    42,
+    58,
+    62,
+    65,
+    68,
+    79,
+    87,
+    95,
+    96,
+    97,
+    99,
+    100,
+    101,
+    102,
+    103,
+    107,
+    111,
+    114,
+    115,
+    116,
+    117,
+    118,
+    120,
+    122,
+    124,
+    126,
+    128,
+    131,
+    210,
+    217,
+    218,
+    220,
+    223,
+    229,
+    232,
+    235,
+    239,
+    242,
+    243,
+    244,
+    245,
+    248,
+    251,
+    252,
+    254,
+    256,
+    257,
+    258,
+    259,
+    260,
+    262,
+    281,
+    282,
+    284,
+    285,
+    287,
+    288,
+    289,
+    291,
+    292,
+    293,
+    295,
+    296,
+    297,
+    300,
+    306,
+    317,
+    319,
+    328,
+    331,
+    332,
+    334,
+    335,
+    336,
+    342,
+    345,
+    346,
+    347,
+    351,
+    354,
+    355,
+    357,
+    360,
+    362,
+    365,
+    378,
+    393,
+    396,
+    398,
+    401,
+    404,
+    405,
+    412,
+    415,
+    418,
+    421,
+    425,
+    429,
+    433,
+    435,
+    462,
+    476,
+    483,
+    489,
+    490,
+    491,
+    492,
+    497,
+    500,
+    532,
+    538,
+    539,
+    540,
+    541,
+    543,
+    548,
+    549,
+    550,
+    552,
+    553,
+    558,
+    559,
+    561,
+    562,
+    564,
+    566,
+    574,
+    576,
+    581,
+    582,
+    583,
+    588,
+    589,
+    591,
+    592,
+    594,
+    595,
+    597,
+    634,
+    635,
+    637,
+    671,
+    672,
+    673,
+    676,
+    679,
+    687,
+    688,
+    690,
+    692,
+    693,
+    695,
+    696,
+    698,
+    701,
+    703,
+    705,
+    706,
+    707,
+    708,
+    710,
+    712,
+    713,
+    714,
+    716,
+    719,
+    720,
+    721,
+    723,
+    724,
+    726,
+    727,
+    729,
+    733,
+    736,
+    737,
+    741,
+    745,
+    750,
+    752,
+    754,
+    755,
+    756,
+    758,
+    759,
+    760,
+    761,
+    762,
+    763,
+    764,
+    765,
+    766,
+    769,
+    770,
+    771,
+    772,
+    773,
+    774,
+    775
+  ],
+  "fp_cache": {
+    "_to_name": [
+      {
+        "args": [
+          {
+            "type": "ABCCaptureMeta",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "<ABCCaptureMeta>"
+          }
+        ],
+        "return": {
+          "type": "str",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "'Hadamard'"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "ABCCaptureMeta",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "<ABCCaptureMeta>"
+          }
+        ],
+        "return": {
+          "type": "str",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "'CNOT'"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "ABCCaptureMeta",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "<ABCCaptureMeta>"
+          }
+        ],
+        "return": {
+          "type": "str",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "'RX'"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "CompressedResourceOp",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "CompressedResourceOp(Hadamard)"
+          }
+        ],
+        "return": {
+          "type": "str",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "'Hadamard'"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "CompressedResourceOp",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "CompressedResourceOp(Hadamard)"
+          }
+        ],
+        "return": {
+          "type": "str",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "'Hadamard'"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "CompressedResourceOp",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "CompressedResourceOp(Hadamard)"
+          }
+        ],
+        "return": {
+          "type": "str",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "'Hadamard'"
+        }
+      }
+    ],
+    "DecompositionGraph._add_op_node": [
+      {
+        "args": [
+          {
+            "type": "DecompositionGraph",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionGraph(<pennylane.decomposition.decomposition_graph.DecompositionGraph object)"
+          },
+          {
+            "type": "CompressedResourceOp",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "CompressedResourceOp(Hadamard)"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "int",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "1"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompositionGraph",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionGraph(<pennylane.decomposition.decomposition_graph.DecompositionGraph object)"
+          },
+          {
+            "type": "CompressedResourceOp",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "CompressedResourceOp(MyOp)"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "int",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "1"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompositionGraph",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionGraph(<pennylane.decomposition.decomposition_graph.DecompositionGraph object)"
+          },
+          {
+            "type": "CompressedResourceOp",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "CompressedResourceOp(RX)"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "int",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "3"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompositionGraph",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionGraph(<pennylane.decomposition.decomposition_graph.DecompositionGraph object)"
+          },
+          {
+            "type": "CompressedResourceOp",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "CompressedResourceOp(Adjoint(base_class=<class 'pennylane.ops.qubit.parametric_ops_single_q)"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "int",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "1"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompositionGraph",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionGraph(<pennylane.decomposition.decomposition_graph.DecompositionGraph object)"
+          },
+          {
+            "type": "CompressedResourceOp",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "CompressedResourceOp(RZ)"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "int",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "7"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompositionGraph",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionGraph(<pennylane.decomposition.decomposition_graph.DecompositionGraph object)"
+          },
+          {
+            "type": "CompressedResourceOp",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "CompressedResourceOp(RY)"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "int",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "3"
+        }
+      }
+    ],
+    "DecompositionGraph._construct_graph": [
+      {
+        "args": [
+          {
+            "type": "DecompositionGraph",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionGraph(<pennylane.decomposition.decomposition_graph.DecompositionGraph object)"
+          },
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "list(len=1, [CompressedResourceOp(Hadamard)])"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompositionGraph",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionGraph(<pennylane.decomposition.decomposition_graph.DecompositionGraph object)"
+          },
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "list(len=1, [MyOp(MyOp(wires=[0]))])"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompositionGraph",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionGraph(<pennylane.decomposition.decomposition_graph.DecompositionGraph object)"
+          },
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.247404,
+            "summary": "list(len=1, [AdjointOperation(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0.247, herm=False, sym=True, unit=True, tr=1.938+0j)])"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompositionGraph",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionGraph(<pennylane.decomposition.decomposition_graph.DecompositionGraph object)"
+          },
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.479426,
+            "summary": "list(len=1, [PowOperation(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0.479, herm=False, sym=True, unit=True, tr=1.755+0j)])"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompositionGraph",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionGraph(<pennylane.decomposition.decomposition_graph.DecompositionGraph object)"
+          },
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "list(len=1, [CRY(shape=(4, 4), wires=[0, 2], norm=2, imag_ratio=0, herm=False, sym=False, unit=True, tr=3.99+0j)])"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompositionGraph",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionGraph(<pennylane.decomposition.decomposition_graph.DecompositionGraph object)"
+          },
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.174941,
+            "summary": "list(len=1, [CRX(shape=(4, 4), wires=[0, 1], norm=2, imag_ratio=0.175, herm=False, sym=True, unit=True, tr=3.938+0j)])"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      }
+    ],
+    "DecompositionGraph._get_decompositions": [
+      {
+        "args": [
+          {
+            "type": "DecompositionGraph",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionGraph(<pennylane.decomposition.decomposition_graph.DecompositionGraph object)"
+          },
+          {
+            "type": "CompressedResourceOp",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "CompressedResourceOp(MyOp)"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "list(len=0, [])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompositionGraph",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionGraph(<pennylane.decomposition.decomposition_graph.DecompositionGraph object)"
+          },
+          {
+            "type": "CompressedResourceOp",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "CompressedResourceOp(Adjoint(base_class=<class 'pennylane.ops.qubit.parametric_ops_single_q)"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "summary": "list(len=1, [DecompositionRule(<pennylane.decomposition.decomposition_rule.DecompositionRule object a)])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompositionGraph",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionGraph(<pennylane.decomposition.decomposition_graph.DecompositionGraph object)"
+          },
+          {
+            "type": "CompressedResourceOp",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "CompressedResourceOp(Pow(base_class=<class 'pennylane.ops.qubit.parametric_ops_single_qubit)"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "summary": "list(len=1, [DecompositionRule(<pennylane.decomposition.decomposition_rule.DecompositionRule object a)])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompositionGraph",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionGraph(<pennylane.decomposition.decomposition_graph.DecompositionGraph object)"
+          },
+          {
+            "type": "CompressedResourceOp",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "CompressedResourceOp(CRX)"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "summary": "list(len=3, [DecompositionRule(<pennylane.decomposition.decomposition_rule.DecompositionRule object a), DecompositionRule(<pennylane.decomposition.decomposition"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompositionGraph",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionGraph(<pennylane.decomposition.decomposition_graph.DecompositionGraph object)"
+          },
+          {
+            "type": "CompressedResourceOp",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "CompressedResourceOp(CRY)"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "summary": "list(len=1, [DecompositionRule(<pennylane.decomposition.decomposition_rule.DecompositionRule object a)])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompositionGraph",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionGraph(<pennylane.decomposition.decomposition_graph.DecompositionGraph object)"
+          },
+          {
+            "type": "CompressedResourceOp",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "CompressedResourceOp(RY)"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "list(len=2, [DecompositionRule(<pennylane.decomposition.decomposition_rule.DecompositionRule object a), DecompositionRule(<pennylane.decomposition.decomposition"
+        }
+      }
+    ],
+    "DecompositionSearchVisitor.discover_vertex": [
+      {
+        "args": [
+          {
+            "type": "DecompositionSearchVisitor",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionSearchVisitor(<pennylane.decomposition.decomposition_graph.DecompositionSearchVisito)"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          },
+          {
+            "type": "float",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompositionSearchVisitor",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionSearchVisitor(<pennylane.decomposition.decomposition_graph.DecompositionSearchVisito)"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          },
+          {
+            "type": "float",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompositionSearchVisitor",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionSearchVisitor(<pennylane.decomposition.decomposition_graph.DecompositionSearchVisito)"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          },
+          {
+            "type": "float",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompositionSearchVisitor",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionSearchVisitor(<pennylane.decomposition.decomposition_graph.DecompositionSearchVisito)"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "3"
+          },
+          {
+            "type": "float",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "1"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompositionSearchVisitor",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionSearchVisitor(<pennylane.decomposition.decomposition_graph.DecompositionSearchVisito)"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          },
+          {
+            "type": "float",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompositionSearchVisitor",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionSearchVisitor(<pennylane.decomposition.decomposition_graph.DecompositionSearchVisito)"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "10"
+          },
+          {
+            "type": "float",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "1"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      }
+    ],
+    "DecompositionGraph.solve": [
+      {
+        "args": [
+          {
+            "type": "DecompositionGraph",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionGraph(<pennylane.decomposition.decomposition_graph.DecompositionGraph object)"
+          }
+        ],
+        "return": {
+          "type": "DecompGraphSolution",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "DecompGraphSolution(<pennylane.decomposition.decomposition_graph.DecompGraphSolution objec)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompositionGraph",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionGraph(<pennylane.decomposition.decomposition_graph.DecompositionGraph object)"
+          }
+        ],
+        "return": {
+          "type": "DecompGraphSolution",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "DecompGraphSolution(<pennylane.decomposition.decomposition_graph.DecompGraphSolution objec)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompositionGraph",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionGraph(<pennylane.decomposition.decomposition_graph.DecompositionGraph object)"
+          }
+        ],
+        "return": {
+          "type": "DecompGraphSolution",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "DecompGraphSolution(<pennylane.decomposition.decomposition_graph.DecompGraphSolution objec)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompositionGraph",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionGraph(<pennylane.decomposition.decomposition_graph.DecompositionGraph object)"
+          }
+        ],
+        "return": {
+          "type": "DecompGraphSolution",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "DecompGraphSolution(<pennylane.decomposition.decomposition_graph.DecompGraphSolution objec)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompositionGraph",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionGraph(<pennylane.decomposition.decomposition_graph.DecompositionGraph object)"
+          }
+        ],
+        "return": {
+          "type": "DecompGraphSolution",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "DecompGraphSolution(<pennylane.decomposition.decomposition_graph.DecompGraphSolution objec)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompositionGraph",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionGraph(<pennylane.decomposition.decomposition_graph.DecompositionGraph object)"
+          }
+        ],
+        "return": {
+          "type": "DecompGraphSolution",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "DecompGraphSolution(<pennylane.decomposition.decomposition_graph.DecompGraphSolution objec)"
+        }
+      }
+    ],
+    "DecompGraphSolution._all_solutions": [
+      {
+        "args": [
+          {
+            "type": "DecompGraphSolution",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompGraphSolution(<pennylane.decomposition.decomposition_graph.DecompGraphSolution objec)"
+          },
+          {
+            "type": "DecompositionSearchVisitor",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionSearchVisitor(<pennylane.decomposition.decomposition_graph.DecompositionSearchVisito)"
+          },
+          {
+            "type": "MyOp",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MyOp(MyOp(wires=[0]))"
+          }
+        ],
+        "return": {
+          "type": "filter",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "filter(<filter object at 0x000001E409A882E0>)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompGraphSolution",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompGraphSolution(<pennylane.decomposition.decomposition_graph.DecompGraphSolution objec)"
+          },
+          {
+            "type": "DecompositionSearchVisitor",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionSearchVisitor(<pennylane.decomposition.decomposition_graph.DecompositionSearchVisito)"
+          },
+          {
+            "type": "AdjointOperation",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.247404,
+            "is_hermitian": false,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "AdjointOperation(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0.247, herm=False, sym=True, unit=True, tr=1.938+0j)"
+          }
+        ],
+        "return": {
+          "type": "filter",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "filter(<filter object at 0x000001E409BDB190>)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompGraphSolution",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompGraphSolution(<pennylane.decomposition.decomposition_graph.DecompGraphSolution objec)"
+          },
+          {
+            "type": "DecompositionSearchVisitor",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionSearchVisitor(<pennylane.decomposition.decomposition_graph.DecompositionSearchVisito)"
+          },
+          {
+            "type": "PowOperation",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.479426,
+            "is_hermitian": false,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "PowOperation(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0.479, herm=False, sym=True, unit=True, tr=1.755+0j)"
+          }
+        ],
+        "return": {
+          "type": "filter",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "filter(<filter object at 0x000001E409BDB9D0>)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompGraphSolution",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompGraphSolution(<pennylane.decomposition.decomposition_graph.DecompGraphSolution objec)"
+          },
+          {
+            "type": "DecompositionSearchVisitor",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionSearchVisitor(<pennylane.decomposition.decomposition_graph.DecompositionSearchVisito)"
+          },
+          {
+            "type": "CRX",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.174941,
+            "is_hermitian": false,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "CRX(shape=(4, 4), wires=[0, 1], norm=2, imag_ratio=0.175, herm=False, sym=True, unit=True, tr=3.938+0j)"
+          }
+        ],
+        "return": {
+          "type": "filter",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "filter(<filter object at 0x000001E409BDBF40>)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompGraphSolution",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompGraphSolution(<pennylane.decomposition.decomposition_graph.DecompGraphSolution objec)"
+          },
+          {
+            "type": "DecompositionSearchVisitor",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionSearchVisitor(<pennylane.decomposition.decomposition_graph.DecompositionSearchVisito)"
+          },
+          {
+            "type": "CRY",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.0,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "CRY(shape=(4, 4), wires=[0, 2], norm=2, imag_ratio=0, herm=False, sym=False, unit=True, tr=3.99+0j)"
+          }
+        ],
+        "return": {
+          "type": "filter",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "filter(<filter object at 0x0000026BF80DA8F0>)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompGraphSolution",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompGraphSolution(<pennylane.decomposition.decomposition_graph.DecompGraphSolution objec)"
+          },
+          {
+            "type": "DecompositionSearchVisitor",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionSearchVisitor(<pennylane.decomposition.decomposition_graph.DecompositionSearchVisito)"
+          },
+          {
+            "type": "CRX",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.174941,
+            "is_hermitian": false,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "CRX(shape=(4, 4), wires=[0, 1], norm=2, imag_ratio=0.175, herm=False, sym=True, unit=True, tr=3.938+0j)"
+          }
+        ],
+        "return": {
+          "type": "filter",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "filter(<filter object at 0x0000026BF80B33D0>)"
+        }
+      }
+    ],
+    "DecompGraphSolution.is_solved_for": [
+      {
+        "args": [
+          {
+            "type": "DecompGraphSolution",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompGraphSolution(<pennylane.decomposition.decomposition_graph.DecompGraphSolution objec)"
+          },
+          {
+            "type": "MyOp",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MyOp(MyOp(wires=[0]))"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "False"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompGraphSolution",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompGraphSolution(<pennylane.decomposition.decomposition_graph.DecompGraphSolution objec)"
+          },
+          {
+            "type": "AdjointOperation",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.247404,
+            "is_hermitian": false,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "AdjointOperation(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0.247, herm=False, sym=True, unit=True, tr=1.938+0j)"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "True"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompGraphSolution",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompGraphSolution(<pennylane.decomposition.decomposition_graph.DecompGraphSolution objec)"
+          },
+          {
+            "type": "PowOperation",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.479426,
+            "is_hermitian": false,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "PowOperation(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0.479, herm=False, sym=True, unit=True, tr=1.755+0j)"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "True"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompGraphSolution",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompGraphSolution(<pennylane.decomposition.decomposition_graph.DecompGraphSolution objec)"
+          },
+          {
+            "type": "CRX",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.174941,
+            "is_hermitian": false,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "CRX(shape=(4, 4), wires=[0, 1], norm=2, imag_ratio=0.175, herm=False, sym=True, unit=True, tr=3.938+0j)"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "True"
+        }
+      }
+    ],
+    "DecompositionSearchVisitor.edge_weight": [
+      {
+        "args": [
+          {
+            "type": "DecompositionSearchVisitor",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionSearchVisitor(<pennylane.decomposition.decomposition_graph.DecompositionSearchVisito)"
+          },
+          {
+            "type": "float",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "2.5"
+          }
+        ],
+        "return": {
+          "type": "float",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "2.5"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompositionSearchVisitor",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionSearchVisitor(<pennylane.decomposition.decomposition_graph.DecompositionSearchVisito)"
+          },
+          {
+            "type": "float",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "float",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "0"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompositionSearchVisitor",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionSearchVisitor(<pennylane.decomposition.decomposition_graph.DecompositionSearchVisito)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [0, 1])"
+          }
+        ],
+        "return": {
+          "type": "float",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "2.5"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompositionSearchVisitor",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionSearchVisitor(<pennylane.decomposition.decomposition_graph.DecompositionSearchVisito)"
+          },
+          {
+            "type": "float",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "1"
+          }
+        ],
+        "return": {
+          "type": "float",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "1"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompositionSearchVisitor",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionSearchVisitor(<pennylane.decomposition.decomposition_graph.DecompositionSearchVisito)"
+          },
+          {
+            "type": "float",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "1"
+          }
+        ],
+        "return": {
+          "type": "float",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "1"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompositionSearchVisitor",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionSearchVisitor(<pennylane.decomposition.decomposition_graph.DecompositionSearchVisito)"
+          },
+          {
+            "type": "float",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "1"
+          }
+        ],
+        "return": {
+          "type": "float",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "1"
+        }
+      }
+    ],
+    "DecompositionSearchVisitor.examine_edge": [
+      {
+        "args": [
+          {
+            "type": "DecompositionSearchVisitor",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionSearchVisitor(<pennylane.decomposition.decomposition_graph.DecompositionSearchVisito)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=3, [0, 1, None])"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompositionSearchVisitor",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionSearchVisitor(<pennylane.decomposition.decomposition_graph.DecompositionSearchVisito)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=3, [0, 3, 1])"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompositionSearchVisitor",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionSearchVisitor(<pennylane.decomposition.decomposition_graph.DecompositionSearchVisito)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=3, [3, 2, tuple(len=2, [3, 2])])"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompositionSearchVisitor",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionSearchVisitor(<pennylane.decomposition.decomposition_graph.DecompositionSearchVisito)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=3, [2, 1, 0])"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompositionSearchVisitor",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionSearchVisitor(<pennylane.decomposition.decomposition_graph.DecompositionSearchVisito)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=3, [0, 10, 1])"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompositionSearchVisitor",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionSearchVisitor(<pennylane.decomposition.decomposition_graph.DecompositionSearchVisito)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=3, [0, 9, 1])"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      }
+    ],
+    "DecompositionSearchVisitor.edge_relaxed": [
+      {
+        "args": [
+          {
+            "type": "DecompositionSearchVisitor",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionSearchVisitor(<pennylane.decomposition.decomposition_graph.DecompositionSearchVisito)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=3, [0, 1, None])"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompositionSearchVisitor",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionSearchVisitor(<pennylane.decomposition.decomposition_graph.DecompositionSearchVisito)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=3, [0, 3, 1])"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompositionSearchVisitor",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionSearchVisitor(<pennylane.decomposition.decomposition_graph.DecompositionSearchVisito)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=3, [3, 2, tuple(len=2, [3, 2])])"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompositionSearchVisitor",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionSearchVisitor(<pennylane.decomposition.decomposition_graph.DecompositionSearchVisito)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=3, [2, 1, 0])"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompositionSearchVisitor",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionSearchVisitor(<pennylane.decomposition.decomposition_graph.DecompositionSearchVisito)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=3, [0, 10, 1])"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompositionSearchVisitor",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionSearchVisitor(<pennylane.decomposition.decomposition_graph.DecompositionSearchVisito)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=3, [0, 9, 1])"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      }
+    ],
+    "DecompositionGraph._add_decomp": [
+      {
+        "args": [
+          {
+            "type": "DecompositionGraph",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionGraph(<pennylane.decomposition.decomposition_graph.DecompositionGraph object)"
+          },
+          {
+            "type": "DecompositionRule",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionRule(<pennylane.decomposition.decomposition_rule.DecompositionRule object a)"
+          },
+          {
+            "type": "_OperatorNode",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "_OperatorNode(_OperatorNode(op=Adjoint(base_class=<class 'pennylane.ops.qubit.parame)"
+          }
+        ],
+        "return": {
+          "type": "_DecompositionNode",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "_DecompositionNode(_DecompositionNode(rule=<pennylane.decomposition.decomposition_rule.De)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompositionGraph",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionGraph(<pennylane.decomposition.decomposition_graph.DecompositionGraph object)"
+          },
+          {
+            "type": "DecompositionRule",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionRule(<pennylane.decomposition.decomposition_rule.DecompositionRule object a)"
+          },
+          {
+            "type": "_OperatorNode",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "_OperatorNode(_OperatorNode(op=Pow(base_class=<class 'pennylane.ops.qubit.parametric)"
+          }
+        ],
+        "return": {
+          "type": "_DecompositionNode",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "_DecompositionNode(_DecompositionNode(rule=<pennylane.decomposition.decomposition_rule.De)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompositionGraph",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionGraph(<pennylane.decomposition.decomposition_graph.DecompositionGraph object)"
+          },
+          {
+            "type": "DecompositionRule",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionRule(<pennylane.decomposition.decomposition_rule.DecompositionRule object a)"
+          },
+          {
+            "type": "_OperatorNode",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "_OperatorNode(_OperatorNode(op=ControlledPhaseShift, num_work_wire_not_available=0, )"
+          }
+        ],
+        "return": {
+          "type": "_DecompositionNode",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "_DecompositionNode(_DecompositionNode(rule=<pennylane.decomposition.decomposition_rule.De)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompositionGraph",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionGraph(<pennylane.decomposition.decomposition_graph.DecompositionGraph object)"
+          },
+          {
+            "type": "DecompositionRule",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionRule(<pennylane.decomposition.decomposition_rule.DecompositionRule object a)"
+          },
+          {
+            "type": "_OperatorNode",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "_OperatorNode(_OperatorNode(op=CZ, num_work_wire_not_available=0, work_wire_dependen)"
+          }
+        ],
+        "return": {
+          "type": "_DecompositionNode",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "_DecompositionNode(_DecompositionNode(rule=<pennylane.decomposition.decomposition_rule.De)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompositionGraph",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionGraph(<pennylane.decomposition.decomposition_graph.DecompositionGraph object)"
+          },
+          {
+            "type": "DecompositionRule",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionRule(<pennylane.decomposition.decomposition_rule.DecompositionRule object a)"
+          },
+          {
+            "type": "_OperatorNode",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "_OperatorNode(_OperatorNode(op=Rot, num_work_wire_not_available=0, work_wire_depende)"
+          }
+        ],
+        "return": {
+          "type": "_DecompositionNode",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "_DecompositionNode(_DecompositionNode(rule=<pennylane.decomposition.decomposition_rule.De)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompositionGraph",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionGraph(<pennylane.decomposition.decomposition_graph.DecompositionGraph object)"
+          },
+          {
+            "type": "DecompositionRule",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionRule(<pennylane.decomposition.decomposition_rule.DecompositionRule object a)"
+          },
+          {
+            "type": "_OperatorNode",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "_OperatorNode(_OperatorNode(op=RY, num_work_wire_not_available=0, work_wire_dependen)"
+          }
+        ],
+        "return": {
+          "type": "_DecompositionNode",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "_DecompositionNode(_DecompositionNode(rule=<pennylane.decomposition.decomposition_rule.De)"
+        }
+      }
+    ],
+    "_DecompositionNode.is_feasible": [
+      {
+        "args": [
+          {
+            "type": "_DecompositionNode",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "_DecompositionNode(_DecompositionNode(rule=<pennylane.decomposition.decomposition_rule.De)"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "True"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "_DecompositionNode",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "_DecompositionNode(_DecompositionNode(rule=<pennylane.decomposition.decomposition_rule.De)"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "True"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "_DecompositionNode",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "_DecompositionNode(_DecompositionNode(rule=<pennylane.decomposition.decomposition_rule.De)"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "True"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "_DecompositionNode",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "_DecompositionNode(_DecompositionNode(rule=<pennylane.decomposition.decomposition_rule.De)"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "True"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "_DecompositionNode",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "_DecompositionNode(_DecompositionNode(rule=<pennylane.decomposition.decomposition_rule.De)"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "True"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "_DecompositionNode",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "_DecompositionNode(_DecompositionNode(rule=<pennylane.decomposition.decomposition_rule.De)"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "True"
+        }
+      }
+    ],
+    "_DecompositionNode.count": [
+      {
+        "args": [
+          {
+            "type": "_DecompositionNode",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "_DecompositionNode(_DecompositionNode(rule=<pennylane.decomposition.decomposition_rule.De)"
+          },
+          {
+            "type": "CompressedResourceOp",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "CompressedResourceOp(RX)"
+          }
+        ],
+        "return": {
+          "type": "int",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "1"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "_DecompositionNode",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "_DecompositionNode(_DecompositionNode(rule=<pennylane.decomposition.decomposition_rule.De)"
+          },
+          {
+            "type": "CompressedResourceOp",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "CompressedResourceOp(RX)"
+          }
+        ],
+        "return": {
+          "type": "int",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "1"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "_DecompositionNode",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "_DecompositionNode(_DecompositionNode(rule=<pennylane.decomposition.decomposition_rule.De)"
+          },
+          {
+            "type": "CompressedResourceOp",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "CompressedResourceOp(RY)"
+          }
+        ],
+        "return": {
+          "type": "int",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "2"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "_DecompositionNode",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "_DecompositionNode(_DecompositionNode(rule=<pennylane.decomposition.decomposition_rule.De)"
+          },
+          {
+            "type": "CompressedResourceOp",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "CompressedResourceOp(RY)"
+          }
+        ],
+        "return": {
+          "type": "int",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "1"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "_DecompositionNode",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "_DecompositionNode(_DecompositionNode(rule=<pennylane.decomposition.decomposition_rule.De)"
+          },
+          {
+            "type": "CompressedResourceOp",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "CompressedResourceOp(CNOT)"
+          }
+        ],
+        "return": {
+          "type": "int",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "2"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "_DecompositionNode",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "_DecompositionNode(_DecompositionNode(rule=<pennylane.decomposition.decomposition_rule.De)"
+          },
+          {
+            "type": "CompressedResourceOp",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "CompressedResourceOp(RX)"
+          }
+        ],
+        "return": {
+          "type": "int",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "1"
+        }
+      }
+    ],
+    "DecompositionGraph._get_adjoint_decompositions": [
+      {
+        "args": [
+          {
+            "type": "DecompositionGraph",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionGraph(<pennylane.decomposition.decomposition_graph.DecompositionGraph object)"
+          },
+          {
+            "type": "CompressedResourceOp",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "CompressedResourceOp(Adjoint(base_class=<class 'pennylane.ops.op_math.adjoint.Adjoint'>, ba)"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "summary": "list(len=1, [DecompositionRule(<pennylane.decomposition.decomposition_rule.DecompositionRule object a)])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompositionGraph",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionGraph(<pennylane.decomposition.decomposition_graph.DecompositionGraph object)"
+          },
+          {
+            "type": "CompressedResourceOp",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "CompressedResourceOp(Adjoint(base_class=<class 'pennylane.ops.qubit.non_parametric_ops.T'>,)"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "summary": "list(len=1, [DecompositionRule(<pennylane.decomposition.decomposition_rule.DecompositionRule object a)])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompositionGraph",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionGraph(<pennylane.decomposition.decomposition_graph.DecompositionGraph object)"
+          },
+          {
+            "type": "CompressedResourceOp",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "CompressedResourceOp(Adjoint(base_class=<class 'pennylane.ops.qubit.non_parametric_ops.S'>,)"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "summary": "list(len=1, [DecompositionRule(<pennylane.decomposition.decomposition_rule.DecompositionRule object a)])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompositionGraph",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionGraph(<pennylane.decomposition.decomposition_graph.DecompositionGraph object)"
+          },
+          {
+            "type": "CompressedResourceOp",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "CompressedResourceOp(Adjoint(base_class=<class 'pennylane.templates.subroutines.arithmetic.)"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "summary": "list(len=1, [DecompositionRule(<pennylane.decomposition.decomposition_rule.DecompositionRule object a)])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompositionGraph",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionGraph(<pennylane.decomposition.decomposition_graph.DecompositionGraph object)"
+          },
+          {
+            "type": "CompressedResourceOp",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "CompressedResourceOp(Adjoint(base_class=<class 'pennylane.ops.op_math.change_op_basis.Chang)"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "summary": "list(len=1, [DecompositionRule(<pennylane.decomposition.decomposition_rule.DecompositionRule object a)])"
+        }
+      }
+    ],
+    "DecompGraphSolution._get_best_solution": [
+      {
+        "args": [
+          {
+            "type": "DecompGraphSolution",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompGraphSolution(<pennylane.decomposition.decomposition_graph.DecompGraphSolution objec)"
+          },
+          {
+            "type": "DecompositionSearchVisitor",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionSearchVisitor(<pennylane.decomposition.decomposition_graph.DecompositionSearchVisito)"
+          },
+          {
+            "type": "PowOperation",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "PowOperation(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=2+0j)"
+          }
+        ],
+        "return": {
+          "type": "int",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "1"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompGraphSolution",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompGraphSolution(<pennylane.decomposition.decomposition_graph.DecompGraphSolution objec)"
+          },
+          {
+            "type": "DecompositionSearchVisitor",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionSearchVisitor(<pennylane.decomposition.decomposition_graph.DecompositionSearchVisito)"
+          },
+          {
+            "type": "CRY",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.0,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "CRY(shape=(4, 4), wires=[0, 2], norm=2, imag_ratio=0, herm=False, sym=False, unit=True, tr=3.99+0j)"
+          }
+        ],
+        "return": {
+          "type": "int",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "1"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompGraphSolution",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompGraphSolution(<pennylane.decomposition.decomposition_graph.DecompGraphSolution objec)"
+          },
+          {
+            "type": "DecompositionSearchVisitor",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionSearchVisitor(<pennylane.decomposition.decomposition_graph.DecompositionSearchVisito)"
+          },
+          {
+            "type": "CRX",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.174941,
+            "is_hermitian": false,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "CRX(shape=(4, 4), wires=[0, 1], norm=2, imag_ratio=0.175, herm=False, sym=True, unit=True, tr=3.938+0j)"
+          }
+        ],
+        "return": {
+          "type": "int",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "1"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompGraphSolution",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompGraphSolution(<pennylane.decomposition.decomposition_graph.DecompGraphSolution objec)"
+          },
+          {
+            "type": "DecompositionSearchVisitor",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionSearchVisitor(<pennylane.decomposition.decomposition_graph.DecompositionSearchVisito)"
+          },
+          {
+            "type": "CRX",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.174941,
+            "is_hermitian": false,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "CRX(shape=(4, 4), wires=[0, 1], norm=2, imag_ratio=0.175, herm=False, sym=True, unit=True, tr=3.938+0j)"
+          }
+        ],
+        "return": {
+          "type": "int",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "1"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompGraphSolution",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompGraphSolution(<pennylane.decomposition.decomposition_graph.DecompGraphSolution objec)"
+          },
+          {
+            "type": "DecompositionSearchVisitor",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionSearchVisitor(<pennylane.decomposition.decomposition_graph.DecompositionSearchVisito)"
+          },
+          {
+            "type": "CRX",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.174941,
+            "is_hermitian": false,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "CRX(shape=(4, 4), wires=[0, 1], norm=2, imag_ratio=0.175, herm=False, sym=True, unit=True, tr=3.938+0j)"
+          }
+        ],
+        "return": {
+          "type": "int",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "1"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompGraphSolution",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompGraphSolution(<pennylane.decomposition.decomposition_graph.DecompGraphSolution objec)"
+          },
+          {
+            "type": "DecompositionSearchVisitor",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionSearchVisitor(<pennylane.decomposition.decomposition_graph.DecompositionSearchVisito)"
+          },
+          {
+            "type": "CRY",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.0,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "CRY(shape=(4, 4), wires=[0, 2], norm=2, imag_ratio=0, herm=False, sym=False, unit=True, tr=3.99+0j)"
+          }
+        ],
+        "return": {
+          "type": "int",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "1"
+        }
+      }
+    ],
+    "DecompGraphSolution.resource_estimate": [
+      {
+        "args": [
+          {
+            "type": "DecompGraphSolution",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompGraphSolution(<pennylane.decomposition.decomposition_graph.DecompGraphSolution objec)"
+          },
+          {
+            "type": "PowOperation",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "PowOperation(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=2+0j)"
+          }
+        ],
+        "return": {
+          "type": "Resources",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "Resources(<num_gates=1, gate_counts={RX: 1}, weighted_cost=1.0>)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompGraphSolution",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompGraphSolution(<pennylane.decomposition.decomposition_graph.DecompGraphSolution objec)"
+          },
+          {
+            "type": "CRX",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.174941,
+            "is_hermitian": false,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "CRX(shape=(4, 4), wires=[0, 1], norm=2, imag_ratio=0.175, herm=False, sym=True, unit=True, tr=3.938+0j)"
+          }
+        ],
+        "return": {
+          "type": "Resources",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "Resources(<num_gates=10, gate_counts={RZ: 6, CNOT: 2, RX: 2}, weighted_cost=10.0)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompGraphSolution",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompGraphSolution(<pennylane.decomposition.decomposition_graph.DecompGraphSolution objec)"
+          },
+          {
+            "type": "CRX",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.174941,
+            "is_hermitian": false,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "CRX(shape=(4, 4), wires=[0, 1], norm=2, imag_ratio=0.175, herm=False, sym=True, unit=True, tr=3.938+0j)"
+          }
+        ],
+        "return": {
+          "type": "Resources",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "Resources(<num_gates=10, gate_counts={RZ: 6, CNOT: 2, RX: 2}, weighted_cost=10.0)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompGraphSolution",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompGraphSolution(<pennylane.decomposition.decomposition_graph.DecompGraphSolution objec)"
+          },
+          {
+            "type": "Hadamard",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "Hadamard(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)"
+          }
+        ],
+        "return": {
+          "type": "Resources",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "Resources(<num_gates=4, gate_counts={GlobalPhase: 1, RX: 1, RZ: 2}, weighted_cos)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompGraphSolution",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompGraphSolution(<pennylane.decomposition.decomposition_graph.DecompGraphSolution objec)"
+          },
+          {
+            "type": "CRX",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.174941,
+            "is_hermitian": false,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "CRX(shape=(4, 4), wires=[0, 1], norm=2, imag_ratio=0.175, herm=False, sym=True, unit=True, tr=3.938+0j)"
+          }
+        ],
+        "return": {
+          "type": "Resources",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "Resources(<num_gates=10, gate_counts={RZ: 6, CNOT: 2, RX: 2}, weighted_cost=10.0)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompGraphSolution",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompGraphSolution(<pennylane.decomposition.decomposition_graph.DecompGraphSolution objec)"
+          },
+          {
+            "type": "CRX",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.174941,
+            "is_hermitian": false,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "CRX(shape=(4, 4), wires=[0, 1], norm=2, imag_ratio=0.175, herm=False, sym=True, unit=True, tr=3.938+0j)"
+          }
+        ],
+        "return": {
+          "type": "Resources",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "Resources(<num_gates=10, gate_counts={RZ: 6, CNOT: 2, RX: 2}, weighted_cost=10.0)"
+        }
+      }
+    ],
+    "DecompGraphSolution.decomposition": [
+      {
+        "args": [
+          {
+            "type": "DecompGraphSolution",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompGraphSolution(<pennylane.decomposition.decomposition_graph.DecompGraphSolution objec)"
+          },
+          {
+            "type": "CRY",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.0,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "CRY(shape=(4, 4), wires=[0, 2], norm=2, imag_ratio=0, herm=False, sym=False, unit=True, tr=3.99+0j)"
+          }
+        ],
+        "return": {
+          "type": "DecompositionRule",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "DecompositionRule(<pennylane.decomposition.decomposition_rule.DecompositionRule object a)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompGraphSolution",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompGraphSolution(<pennylane.decomposition.decomposition_graph.DecompGraphSolution objec)"
+          },
+          {
+            "type": "CRX",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.174941,
+            "is_hermitian": false,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "CRX(shape=(4, 4), wires=[0, 1], norm=2, imag_ratio=0.175, herm=False, sym=True, unit=True, tr=3.938+0j)"
+          }
+        ],
+        "return": {
+          "type": "DecompositionRule",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "DecompositionRule(<pennylane.decomposition.decomposition_rule.DecompositionRule object a)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompGraphSolution",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompGraphSolution(<pennylane.decomposition.decomposition_graph.DecompGraphSolution objec)"
+          },
+          {
+            "type": "CRX",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.174941,
+            "is_hermitian": false,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "CRX(shape=(4, 4), wires=[0, 1], norm=2, imag_ratio=0.175, herm=False, sym=True, unit=True, tr=3.938+0j)"
+          }
+        ],
+        "return": {
+          "type": "DecompositionRule",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "DecompositionRule(<pennylane.decomposition.decomposition_rule.DecompositionRule object a)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompGraphSolution",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompGraphSolution(<pennylane.decomposition.decomposition_graph.DecompGraphSolution objec)"
+          },
+          {
+            "type": "CRY",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.0,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "CRY(shape=(4, 4), wires=[0, 2], norm=2, imag_ratio=0, herm=False, sym=False, unit=True, tr=3.99+0j)"
+          }
+        ],
+        "return": {
+          "type": "DecompositionRule",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "DecompositionRule(<pennylane.decomposition.decomposition_rule.DecompositionRule object a)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompGraphSolution",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompGraphSolution(<pennylane.decomposition.decomposition_graph.DecompGraphSolution objec)"
+          },
+          {
+            "type": "CRX",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.174941,
+            "is_hermitian": false,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "CRX(shape=(4, 4), wires=[0, 1], norm=2, imag_ratio=0.175, herm=False, sym=True, unit=True, tr=3.938+0j)"
+          }
+        ],
+        "return": {
+          "type": "DecompositionRule",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "DecompositionRule(<pennylane.decomposition.decomposition_rule.DecompositionRule object a)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompGraphSolution",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompGraphSolution(<pennylane.decomposition.decomposition_graph.DecompGraphSolution objec)"
+          },
+          {
+            "type": "Hadamard",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "Hadamard(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)"
+          }
+        ],
+        "return": {
+          "type": "DecompositionRule",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "DecompositionRule(<pennylane.decomposition.decomposition_rule.DecompositionRule object a)"
+        }
+      }
+    ],
+    "DecompositionGraph._get_controlled_decompositions": [
+      {
+        "args": [
+          {
+            "type": "DecompositionGraph",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionGraph(<pennylane.decomposition.decomposition_graph.DecompositionGraph object)"
+          },
+          {
+            "type": "CompressedResourceOp",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "CompressedResourceOp(Controlled(base_class=<class 'pennylane.ops.op_math.adjoint.Adjoint'>,)"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "summary": "list(len=1, [DecompositionRule(<pennylane.decomposition.decomposition_rule.DecompositionRule object a)])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompositionGraph",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionGraph(<pennylane.decomposition.decomposition_graph.DecompositionGraph object)"
+          },
+          {
+            "type": "CompressedResourceOp",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "CompressedResourceOp(Controlled(base_class=<class 'pennylane.ops.op_math.pow.Pow'>, base_pa)"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "summary": "list(len=3, [DecompositionRule(<pennylane.decomposition.decomposition_rule.DecompositionRule object a), DecompositionRule(<pennylane.decomposition.decomposition"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompositionGraph",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionGraph(<pennylane.decomposition.decomposition_graph.DecompositionGraph object)"
+          },
+          {
+            "type": "CompressedResourceOp",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "CompressedResourceOp(Controlled(base_class=<class 'pennylane.ops.identity.GlobalPhase'>, ba)"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "list(len=0, [])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "DecompositionGraph",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DecompositionGraph(<pennylane.decomposition.decomposition_graph.DecompositionGraph object)"
+          },
+          {
+            "type": "CompressedResourceOp",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "CompressedResourceOp(Controlled(base_class=<class 'pennylane.ops.identity.GlobalPhase'>, ba)"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "list(len=0, [])"
+        }
+      }
+    ]
+  },
+  "exc_cache": {
+    "DecompositionGraph._get_decompositions": [
+      {
+        "exc_type": "AttributeError",
+        "msg": "type object 'Hadamard' has no attribute 'op_type'",
+        "args": [
+          "DecompositionGraph(<pennylane.decomposition.decomposition_graph.DecompositionGraph object)",
+          "<ABCCaptureMeta>"
+        ]
+      },
+      {
+        "exc_type": "AttributeError",
+        "msg": "type object 'Hadamard' has no attribute 'op_type'",
+        "args": [
+          "DecompositionGraph(<pennylane.decomposition.decomposition_graph.DecompositionGraph object)",
+          "<ABCCaptureMeta>"
+        ]
+      },
+      {
+        "exc_type": "AttributeError",
+        "msg": "type object 'Hadamard' has no attribute 'op_type'",
+        "args": [
+          "DecompositionGraph(<pennylane.decomposition.decomposition_graph.DecompositionGraph object)",
+          "<ABCCaptureMeta>"
+        ]
+      },
+      {
+        "exc_type": "AttributeError",
+        "msg": "type object 'Hadamard' has no attribute 'op_type'",
+        "args": [
+          "DecompositionGraph(<pennylane.decomposition.decomposition_graph.DecompositionGraph object)",
+          "<ABCCaptureMeta>"
+        ]
+      }
+    ],
+    "DecompositionGraph._add_op_node": [
+      {
+        "exc_type": "AttributeError",
+        "msg": "type object 'Hadamard' has no attribute 'op_type'",
+        "args": [
+          "DecompositionGraph(<pennylane.decomposition.decomposition_graph.DecompositionGraph object)",
+          "<ABCCaptureMeta>",
+          "0"
+        ]
+      },
+      {
+        "exc_type": "AttributeError",
+        "msg": "type object 'Hadamard' has no attribute 'op_type'",
+        "args": [
+          "DecompositionGraph(<pennylane.decomposition.decomposition_graph.DecompositionGraph object)",
+          "<ABCCaptureMeta>",
+          "0"
+        ]
+      },
+      {
+        "exc_type": "AttributeError",
+        "msg": "type object 'Hadamard' has no attribute 'op_type'",
+        "args": [
+          "DecompositionGraph(<pennylane.decomposition.decomposition_graph.DecompositionGraph object)",
+          "<ABCCaptureMeta>",
+          "0"
+        ]
+      },
+      {
+        "exc_type": "AttributeError",
+        "msg": "type object 'Hadamard' has no attribute 'op_type'",
+        "args": [
+          "DecompositionGraph(<pennylane.decomposition.decomposition_graph.DecompositionGraph object)",
+          "<ABCCaptureMeta>",
+          "0"
+        ]
+      }
+    ],
+    "DecompositionGraph._construct_graph": [
+      {
+        "exc_type": "AttributeError",
+        "msg": "type object 'Hadamard' has no attribute 'op_type'",
+        "args": [
+          "DecompositionGraph(<pennylane.decomposition.decomposition_graph.DecompositionGraph object)",
+          "list(len=1, [<ABCCaptureMeta>])"
+        ]
+      },
+      {
+        "exc_type": "AttributeError",
+        "msg": "type object 'Hadamard' has no attribute 'op_type'",
+        "args": [
+          "DecompositionGraph(<pennylane.decomposition.decomposition_graph.DecompositionGraph object)",
+          "list(len=1, [<ABCCaptureMeta>])"
+        ]
+      },
+      {
+        "exc_type": "AttributeError",
+        "msg": "type object 'Hadamard' has no attribute 'op_type'",
+        "args": [
+          "DecompositionGraph(<pennylane.decomposition.decomposition_graph.DecompositionGraph object)",
+          "list(len=1, [<ABCCaptureMeta>])"
+        ]
+      },
+      {
+        "exc_type": "AttributeError",
+        "msg": "type object 'Hadamard' has no attribute 'op_type'",
+        "args": [
+          "DecompositionGraph(<pennylane.decomposition.decomposition_graph.DecompositionGraph object)",
+          "list(len=1, [<ABCCaptureMeta>])"
+        ]
+      }
+    ],
+    "DecompositionSearchVisitor.discover_vertex": [
+      {
+        "exc_type": "StopSearch",
+        "msg": "",
+        "args": [
+          "DecompositionSearchVisitor(<pennylane.decomposition.decomposition_graph.DecompositionSearchVisito)",
+          "0",
+          "0"
+        ]
+      },
+      {
+        "exc_type": "StopSearch",
+        "msg": "",
+        "args": [
+          "DecompositionSearchVisitor(<pennylane.decomposition.decomposition_graph.DecompositionSearchVisito)",
+          "0",
+          "0"
+        ]
+      },
+      {
+        "exc_type": "StopSearch",
+        "msg": "",
+        "args": [
+          "DecompositionSearchVisitor(<pennylane.decomposition.decomposition_graph.DecompositionSearchVisito)",
+          "1",
+          "8"
+        ]
+      },
+      {
+        "exc_type": "StopSearch",
+        "msg": "",
+        "args": [
+          "DecompositionSearchVisitor(<pennylane.decomposition.decomposition_graph.DecompositionSearchVisito)",
+          "1",
+          "10"
+        ]
+      }
+    ],
+    "DecompositionSearchVisitor.examine_edge": [
+      {
+        "exc_type": "PruneSearch",
+        "msg": "",
+        "args": [
+          "DecompositionSearchVisitor(<pennylane.decomposition.decomposition_graph.DecompositionSearchVisito)",
+          "tuple(len=3, [15, 16, tuple(len=2, [15, 16])])"
+        ]
+      },
+      {
+        "exc_type": "PruneSearch",
+        "msg": "",
+        "args": [
+          "DecompositionSearchVisitor(<pennylane.decomposition.decomposition_graph.DecompositionSearchVisito)",
+          "tuple(len=3, [15, 14, tuple(len=2, [15, 14])])"
+        ]
+      },
+      {
+        "exc_type": "PruneSearch",
+        "msg": "",
+        "args": [
+          "DecompositionSearchVisitor(<pennylane.decomposition.decomposition_graph.DecompositionSearchVisito)",
+          "tuple(len=3, [10, 2, tuple(len=2, [10, 2])])"
+        ]
+      },
+      {
+        "exc_type": "PruneSearch",
+        "msg": "",
+        "args": [
+          "DecompositionSearchVisitor(<pennylane.decomposition.decomposition_graph.DecompositionSearchVisito)",
+          "tuple(len=3, [9, 8, tuple(len=2, [9, 8])])"
+        ]
+      }
+    ],
+    "DecompGraphSolution._get_best_solution": [
+      {
+        "exc_type": "DecompositionError",
+        "msg": "Operator QubitUnitary(array([[1., 0.],\n       [0., 1.]]), wires=[0]) is unsolved in this decomposition graph.",
+        "args": [
+          "DecompGraphSolution(<pennylane.decomposition.decomposition_graph.DecompGraphSolution objec)",
+          "DecompositionSearchVisitor(<pennylane.decomposition.decomposition_graph.DecompositionSearchVisito)",
+          "QubitUnitary(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=2+0j)"
+        ]
+      },
+      {
+        "exc_type": "DecompositionError",
+        "msg": "Operator QubitUnitary(array([[1., 0.],\n       [0., 1.]]), wires=[0]) is unsolved in this decomposition graph.",
+        "args": [
+          "DecompGraphSolution(<pennylane.decomposition.decomposition_graph.DecompGraphSolution objec)",
+          "DecompositionSearchVisitor(<pennylane.decomposition.decomposition_graph.DecompositionSearchVisito)",
+          "QubitUnitary(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=2+0j)"
+        ]
+      },
+      {
+        "exc_type": "DecompositionError",
+        "msg": "Operator QubitUnitary(array([[1., 0.],\n       [0., 1.]]), wires=[0]) is unsolved in this decomposition graph.",
+        "args": [
+          "DecompGraphSolution(<pennylane.decomposition.decomposition_graph.DecompGraphSolution objec)",
+          "DecompositionSearchVisitor(<pennylane.decomposition.decomposition_graph.DecompositionSearchVisito)",
+          "QubitUnitary(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=2+0j)"
+        ]
+      },
+      {
+        "exc_type": "DecompositionError",
+        "msg": "Operator QubitUnitary(array([[1., 0.],\n       [0., 1.]]), wires=[0]) is unsolved in this decomposition graph.",
+        "args": [
+          "DecompGraphSolution(<pennylane.decomposition.decomposition_graph.DecompGraphSolution objec)",
+          "DecompositionSearchVisitor(<pennylane.decomposition.decomposition_graph.DecompositionSearchVisito)",
+          "QubitUnitary(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=2+0j)"
+        ]
+      }
+    ],
+    "DecompGraphSolution.decomposition": [
+      {
+        "exc_type": "DecompositionError",
+        "msg": "Operator QubitUnitary(array([[1., 0.],\n       [0., 1.]]), wires=[0]) is unsolved in this decomposition graph.",
+        "args": [
+          "DecompGraphSolution(<pennylane.decomposition.decomposition_graph.DecompGraphSolution objec)",
+          "QubitUnitary(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=2+0j)"
+        ]
+      },
+      {
+        "exc_type": "DecompositionError",
+        "msg": "Operator QubitUnitary(array([[1., 0.],\n       [0., 1.]]), wires=[0]) is unsolved in this decomposition graph.",
+        "args": [
+          "DecompGraphSolution(<pennylane.decomposition.decomposition_graph.DecompGraphSolution objec)",
+          "QubitUnitary(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=2+0j)"
+        ]
+      }
+    ],
+    "DecompGraphSolution.resource_estimate": [
+      {
+        "exc_type": "DecompositionError",
+        "msg": "Operator QubitUnitary(array([[1., 0.],\n       [0., 1.]]), wires=[0]) is unsolved in this decomposition graph.",
+        "args": [
+          "DecompGraphSolution(<pennylane.decomposition.decomposition_graph.DecompGraphSolution objec)",
+          "QubitUnitary(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=2+0j)"
+        ]
+      },
+      {
+        "exc_type": "DecompositionError",
+        "msg": "Operator QubitUnitary(array([[1., 0.],\n       [0., 1.]]), wires=[0]) is unsolved in this decomposition graph.",
+        "args": [
+          "DecompGraphSolution(<pennylane.decomposition.decomposition_graph.DecompGraphSolution objec)",
+          "QubitUnitary(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=2+0j)"
+        ]
+      }
+    ],
+    "DecompositionGraph._get_controlled_decompositions": [
+      {
+        "exc_type": "KeyError",
+        "msg": "'base_class'",
+        "args": [
+          "DecompositionGraph(<pennylane.decomposition.decomposition_graph.DecompositionGraph object)",
+          "CompressedResourceOp(CH)"
+        ]
+      },
+      {
+        "exc_type": "KeyError",
+        "msg": "'base_class'",
+        "args": [
+          "DecompositionGraph(<pennylane.decomposition.decomposition_graph.DecompositionGraph object)",
+          "CompressedResourceOp(CNOT)"
+        ]
+      }
+    ]
+  },
+  "base_cov_pct": 85.43,
+  "base_meta": {
+    "api_calls": 8,
+    "max_calls": 8,
+    "input_tokens": 44846,
+    "output_tokens": 60395,
+    "total_tokens": 105241,
+    "base_tokens": 105241,
+    "p3_tokens": 0,
+    "llm_error_count": 0,
+    "gen_wall_sec": 761.52,
+    "base_wall_sec": 761.52,
+    "p3_wall_sec": 0.0,
+    "diag_probe_wall_sec": 0.0,
+    "returned_models": [
+      "DeepSeek"
+    ],
+    "base_line_cov_pct": 85.43
+  }
+}

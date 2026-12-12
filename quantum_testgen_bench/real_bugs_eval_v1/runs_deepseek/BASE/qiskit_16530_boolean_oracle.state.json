@@ -1,0 +1,1096 @@
+{
+  "bug_id": "qiskit_16530_boolean_oracle",
+  "base_code": "# === Segment 0 ===\nimport numpy as np\nimport pytest\nfrom qiskit import QuantumCircuit\nfrom qiskit.quantum_info import Statevector, Operator\nfrom qiskit.circuit.library import ZGate, XGate\nfrom qiskit.synthesis.boolean.boolean_expression_synth import EsopGenerator, synth_phase_oracle_from_esop, synth_bit_oracle_from_esop\n\nclass _TruthTable:\n    \"\"\"Minimal truth table supporting __getitem__ with a tuple of bools.\"\"\"\n\n    def __init__(self, num_bits, values):\n        self.num_bits = num_bits\n        self._values = values\n\n    def __getitem__(self, assignment):\n        return self._values[tuple(assignment)]\n\ndef _make_tt(num_bits, func):\n    \"\"\"Build a truth table from a python function on tuples of bools.\"\"\"\n    values = {}\n    for bits in itertools_product(num_bits):\n        values[bits] = bool(func(bits))\n    return _TruthTable(num_bits, values)\n\ndef itertools_product(n):\n    import itertools\n    return list(itertools.product([False, True], repeat=n))\n\ndef test_esop_generator_constant_false_s0_1():\n    \"\"\"Constant-false function yields empty ESOP.\"\"\"\n    tt = _make_tt(2, lambda b: False)\n    gen = EsopGenerator(tt)\n    assert gen.esop == []\n\ndef test_esop_generator_constant_true_s0_2():\n    \"\"\"Constant-true function yields a single all-don't-care clause.\"\"\"\n    tt = _make_tt(3, lambda b: True)\n    gen = EsopGenerator(tt)\n    assert gen.esop == ['---']\n\ndef test_esop_generator_single_minterm_s0_3():\n    \"\"\"A single minterm should produce exactly one clause with no don't-cares.\"\"\"\n    tt = _make_tt(2, lambda b: b[0] and b[1])\n    gen = EsopGenerator(tt)\n    assert gen.esop == ['11']\n\ndef test_esop_generator_single_minterm_negated_s0_4():\n    \"\"\"f(a,b) = NOT a AND b -> clause '01'.\"\"\"\n    tt = _make_tt(2, lambda b: not b[0] and b[1])\n    gen = EsopGenerator(tt)\n    assert gen.esop == ['01']\n\ndef test_esop_generator_esop_evaluates_to_truth_table_s0_5():\n    \"\"\"The generated ESOP must reproduce the original truth table exactly.\"\"\"\n\n    def func(b):\n        return b[0] and b[1] or (b[2] and (not b[0]))\n    tt = _make_tt(3, func)\n    gen = EsopGenerator(tt)\n    for bits in itertools_product(3):\n        val = False\n        for clause in gen.esop:\n            clause_val = True\n            for bit_char, b in zip(clause, bits):\n                if bit_char == '-':\n                    continue\n                expected = bit_char == '1'\n                if b != expected:\n                    clause_val = False\n                    break\n            val ^= clause_val\n        assert val == func(bits), f'ESOP mismatch at {bits}'\n\ndef test_esop_generator_cofactor_table_populated_s0_6():\n    \"\"\"The cofactor table should be populated for all partial assignments.\"\"\"\n    tt = _make_tt(2, lambda b: b[0] or b[1])\n    gen = EsopGenerator(tt)\n    assert () in gen.cofactor_table\n    assert (False,) in gen.cofactor_table\n    assert (True,) in gen.cofactor_table\n\ndef test_clause_diff_identical_s0_7():\n    gen = EsopGenerator(_make_tt(1, lambda b: False))\n    assert gen.clause_diff('10', '10') == []\n\ndef test_clause_diff_single_position_s0_8():\n    gen = EsopGenerator(_make_tt(1, lambda b: False))\n    assert gen.clause_diff('10', '11') == [1]\n\ndef test_clause_diff_multiple_positions_s0_9():\n    gen = EsopGenerator(_make_tt(1, lambda b: False))\n    assert gen.clause_diff('100', '011') == [0, 1, 2]\n\ndef test_combine_and_optimize_merges_distance_one_s0_10():\n    gen = EsopGenerator(_make_tt(1, lambda b: False))\n    result = gen.combine_and_optimize(['10'], ['11'])\n    assert result == ['1-']\n\ndef test_combine_and_optimize_no_merge_s0_11():\n    gen = EsopGenerator(_make_tt(1, lambda b: False))\n    result = gen.combine_and_optimize(['00'], ['11'])\n    assert sorted(result) == sorted(['00', '11'])\n\ndef test_combine_and_optimize_cascading_s0_12():\n    \"\"\"Merging should cascade: 00,01,10,11 -> '--'.\"\"\"\n    gen = EsopGenerator(_make_tt(1, lambda b: False))\n    result = gen.combine_and_optimize(['00', '01'], ['10', '11'])\n    assert result == ['--']\n\ndef test_phase_oracle_empty_esop_identity_s0_13():\n    \"\"\"Empty ESOP -> identity circuit (no phase).\"\"\"\n    qc = synth_phase_oracle_from_esop([], 3)\n    assert qc.num_qubits == 3\n    op = Operator(qc)\n    assert np.allclose(op.data, np.eye(8))\n\ndef test_phase_oracle_global_phase_clause_s0_14():\n    \"\"\"A clause of all don't-cares adds a global phase of pi.\"\"\"\n    qc = synth_phase_oracle_from_esop(['---'], 3)\n    assert qc.num_qubits == 3\n    assert np.isclose(qc.global_phase, np.pi)\n    op = Operator(qc)\n    assert np.allclose(op.data, -np.eye(8))\n\ndef test_phase_oracle_single_qubit_z_s0_15():\n    \"\"\"Clause '1' on a single qubit -> Z gate.\"\"\"\n    qc = synth_phase_oracle_from_esop(['1'], 1)\n    op = Operator(qc)\n    assert np.allclose(op.data, np.diag([1, -1]))\n\ndef test_phase_oracle_single_qubit_xzx_s0_16():\n    \"\"\"Clause '0' on a single qubit -> X Z X = -Z.\"\"\"\n    qc = synth_phase_oracle_from_esop(['0'], 1)\n    op = Operator(qc)\n    assert np.allclose(op.data, np.diag([-1, 1]))\n\ndef test_phase_oracle_two_qubit_controlled_z_s0_17():\n    \"\"\"Clause '11' on two qubits -> CZ (phase -1 on |11>).\"\"\"\n    qc = synth_phase_oracle_from_esop(['11'], 2)\n    op = Operator(qc)\n    expected = np.diag([1, 1, 1, -1])\n    assert np.allclose(op.data, expected)\n\ndef test_phase_oracle_xor_truth_table_s0_18():\n    \"\"\"XOR phase oracle: -1 on states where a != b.\"\"\"\n    tt = _make_tt(2, lambda b: b[0] != b[1])\n    gen = EsopGenerator(tt)\n    qc = synth_phase_oracle_from_esop(gen.esop, 2)\n    op = Operator(qc)\n    expected = np.diag([1, -1, -1, 1])\n    assert np.allclose(op.data, expected)\n\ndef test_bit_oracle_empty_esop_identity_s0_19():\n    qc = synth_bit_oracle_from_esop([], 3)\n    assert qc.num_qubits == 3\n    op = Operator(qc)\n    assert np.allclose(op.data, np.eye(8))\n\ndef test_bit_oracle_is_permutation_s0_20():\n    \"\"\"Bit oracle must be a permutation (unitary with entries 0/1).\"\"\"\n    tt = _make_tt(3, lambda b: b[0] ^ b[1] ^ b[2])\n    gen = EsopGenerator(tt)\n    qc = synth_bit_oracle_from_esop(gen.esop, 4)\n    op = Operator(qc)\n    assert np.allclose(np.abs(op.data), (np.abs(op.data) > 0.5).astype(float))\n    assert np.allclose(op.data.sum(axis=0), 1.0)\n    assert np.allclose(op.data.sum(axis=1), 1.0)\n\ndef test_phase_oracle_is_diagonal_unitary_s0_21():\n    \"\"\"Phase oracle must be diagonal with entries +/-1.\"\"\"\n    tt = _make_tt(3, lambda b: b[0] ^ b[1] ^ b[2])\n    gen = EsopGenerator(tt)\n    qc = synth_phase_oracle_from_esop(gen.esop, 3)\n    op = Operator(qc)\n    diag = np.diag(op.data)\n    assert np.allclose(np.abs(diag), 1.0)\n    off = op.data - np.diag(diag)\n    assert np.allclose(off, 0.0)\n\ndef test_phase_oracle_three_qubit_ccz_s0_22():\n    \"\"\"Clause '111' on 3 qubits -> CCZ (phase -1 only on |111>).\"\"\"\n    qc = synth_phase_oracle_from_esop(['111'], 3)\n    op = Operator(qc)\n    expected = np.eye(8)\n    expected[7, 7] = -1.0\n    assert np.allclose(op.data, expected)\n\ndef test_phase_oracle_multiple_clauses_compose_s0_23():\n    \"\"\"Two clauses should XOR their phase contributions.\"\"\"\n    qc = synth_phase_oracle_from_esop(['10', '01'], 2)\n    op = Operator(qc)\n    expected = np.diag([1, -1, -1, 1])\n    assert np.allclose(op.data, expected)\n\ndef test_esop_generator_three_bit_full_truth_table_s0_24():\n    \"\"\"Verify ESOP correctness for a 3-bit function with many minterms.\"\"\"\n\n    def func(b):\n        return b[0] and b[1] and b[2] or (not b[0] and b[1])\n    tt = _make_tt(3, func)\n    gen = EsopGenerator(tt)\n    for bits in itertools_product(3):\n        val = False\n        for clause in gen.esop:\n            clause_val = True\n            for bit_char, b in zip(clause, bits):\n                if bit_char == '-':\n                    continue\n                if b != (bit_char == '1'):\n                    clause_val = False\n                    break\n            val ^= clause_val\n        assert val == func(bits)\n\ndef test_esop_generator_num_qubits_consistency_s0_25():\n    \"\"\"All clauses should have length equal to num_bits.\"\"\"\n    tt = _make_tt(4, lambda b: b[0] ^ b[1] ^ b[2] ^ b[3])\n    gen = EsopGenerator(tt)\n    for clause in gen.esop:\n        assert len(clause) == 4\n\n# === Segment 1 ===\nimport itertools\nimport numpy as np\nimport pytest\nfrom qiskit import QuantumCircuit\nfrom qiskit.quantum_info import Operator\nfrom qiskit.synthesis.boolean.boolean_expression_synth import EsopGenerator, synth_phase_oracle_from_esop, synth_bit_oracle_from_esop\n\nclass _TruthTable_s1:\n    \"\"\"Minimal truth table supporting __getitem__ with a tuple of bools.\"\"\"\n\n    def __init__(self, num_bits, values):\n        self.num_bits = num_bits\n        self._values = values\n\n    def __getitem__(self, assignment):\n        return self._values[tuple(assignment)]\n\ndef _make_tt_s1(num_bits, func):\n    \"\"\"Build a truth table from a python function on tuples of bools.\"\"\"\n    values = {}\n    for bits in itertools.product([False, True], repeat=num_bits):\n        values[bits] = bool(func(bits))\n    return _TruthTable_s1(num_bits, values)\n\ndef _bits_to_index(bits):\n    \"\"\"Convert tuple of bools (bits[0] = qubit 0 = LSB) to state index.\"\"\"\n    idx = 0\n    for i, b in enumerate(bits):\n        if b:\n            idx |= 1 << i\n    return idx\n\ndef _eval_esop(esop, bits):\n    \"\"\"Evaluate an ESOP (list of clause strings) on a bit assignment.\"\"\"\n    result = False\n    for clause in esop:\n        match = True\n        for pos, ch in enumerate(clause):\n            if ch == '-':\n                continue\n            want = ch == '1'\n            if bits[pos] != want:\n                match = False\n                break\n        if match:\n            result = not result\n    return result\n\ndef test_esop_generator_xor_uses_dont_care_s1_1():\n    \"\"\"XOR of two variables produces an ESOP covering exactly the true minterms.\"\"\"\n    tt = _make_tt_s1(2, lambda b: b[0] != b[1])\n    gen = EsopGenerator(tt)\n    assert len(gen.esop) >= 1\n    for bits in itertools.product([False, True], repeat=2):\n        expected = bits[0] != bits[1]\n        actual = _eval_esop(gen.esop, bits)\n        assert actual == expected, f'ESOP mismatch at {bits}: {gen.esop}'\n\ndef test_phase_oracle_two_qubit_control_zero_s1_2():\n    \"\"\"Clause '01' -> phase -1 on the state where qubit0=0, qubit1=1 (index 2).\"\"\"\n    qc = synth_phase_oracle_from_esop(['01'], 2)\n    op = Operator(qc)\n    expected = np.diag([1, 1, -1, 1])\n    assert np.allclose(op.data, expected)\n\ndef test_phase_oracle_matches_truth_table_s1_3():\n    \"\"\"Phase oracle should apply -1 exactly on the true minterms.\"\"\"\n\n    def func(b):\n        return b[0] and b[1] or (b[2] and (not b[0]))\n    tt = _make_tt_s1(3, func)\n    gen = EsopGenerator(tt)\n    qc = synth_phase_oracle_from_esop(gen.esop, 3)\n    op = Operator(qc)\n    for bits in itertools.product([False, True], repeat=3):\n        idx = _bits_to_index(bits)\n        expected = -1.0 if func(bits) else 1.0\n        assert np.isclose(op.data[idx, idx], expected), f'mismatch at {bits}'\n\ndef test_bit_oracle_global_clause_flips_output_s1_4():\n    \"\"\"All-don't-care clause flips the output qubit unconditionally.\"\"\"\n    qc = synth_bit_oracle_from_esop(['---'], 3)\n    op = Operator(qc)\n    expected = np.zeros((8, 8))\n    for i in range(8):\n        expected[i ^ 4, i] = 1.0\n    assert np.allclose(op.data, expected)\n\ndef test_bit_oracle_single_control_s1_5():\n    \"\"\"Clause '1-' on 2 qubits: flip output (qubit 1) when qubit 0 is 1.\"\"\"\n    qc = synth_bit_oracle_from_esop(['1-'], 2)\n    op = Operator(qc)\n    expected = np.zeros((4, 4))\n    for i in range(4):\n        q0 = i & 1\n        q1 = i >> 1 & 1\n        if q0 == 1:\n            j = q0 | (q1 ^ 1) << 1\n        else:\n            j = i\n        expected[j, i] = 1.0\n    assert np.allclose(op.data, expected)\n",
+  "base_test_names": [
+    "test_bit_oracle_empty_esop_identity_s0_19",
+    "test_bit_oracle_global_clause_flips_output_s1_4",
+    "test_bit_oracle_is_permutation_s0_20",
+    "test_bit_oracle_single_control_s1_5",
+    "test_clause_diff_identical_s0_7",
+    "test_clause_diff_multiple_positions_s0_9",
+    "test_clause_diff_single_position_s0_8",
+    "test_combine_and_optimize_cascading_s0_12",
+    "test_combine_and_optimize_merges_distance_one_s0_10",
+    "test_combine_and_optimize_no_merge_s0_11",
+    "test_esop_generator_cofactor_table_populated_s0_6",
+    "test_esop_generator_constant_false_s0_1",
+    "test_esop_generator_constant_true_s0_2",
+    "test_esop_generator_esop_evaluates_to_truth_table_s0_5",
+    "test_esop_generator_num_qubits_consistency_s0_25",
+    "test_esop_generator_single_minterm_negated_s0_4",
+    "test_esop_generator_single_minterm_s0_3",
+    "test_esop_generator_three_bit_full_truth_table_s0_24",
+    "test_esop_generator_xor_uses_dont_care_s1_1",
+    "test_phase_oracle_empty_esop_identity_s0_13",
+    "test_phase_oracle_global_phase_clause_s0_14",
+    "test_phase_oracle_is_diagonal_unitary_s0_21",
+    "test_phase_oracle_matches_truth_table_s1_3",
+    "test_phase_oracle_multiple_clauses_compose_s0_23",
+    "test_phase_oracle_single_qubit_xzx_s0_16",
+    "test_phase_oracle_single_qubit_z_s0_15",
+    "test_phase_oracle_three_qubit_ccz_s0_22",
+    "test_phase_oracle_two_qubit_control_zero_s1_2",
+    "test_phase_oracle_two_qubit_controlled_z_s0_17",
+    "test_phase_oracle_xor_truth_table_s0_18"
+  ],
+  "accepted_snippets": [
+    "import numpy as np\n\nimport pytest\n\nfrom qiskit import QuantumCircuit\n\nfrom qiskit.quantum_info import Statevector, Operator\n\nfrom qiskit.circuit.library import ZGate, XGate\n\nfrom qiskit.synthesis.boolean.boolean_expression_synth import (\n    EsopGenerator,\n    synth_phase_oracle_from_esop,\n    synth_bit_oracle_from_esop,\n)\n\nclass _TruthTable:\n    \"\"\"Minimal truth table supporting __getitem__ with a tuple of bools.\"\"\"\n\n    def __init__(self, num_bits, values):\n        self.num_bits = num_bits\n        # values: dict mapping tuple(bool,...) -> bool\n        self._values = values\n\n    def __getitem__(self, assignment):\n        return self._values[tuple(assignment)]\n\ndef _make_tt(num_bits, func):\n    \"\"\"Build a truth table from a python function on tuples of bools.\"\"\"\n    values = {}\n    for bits in itertools_product(num_bits):\n        values[bits] = bool(func(bits))\n    return _TruthTable(num_bits, values)\n\ndef itertools_product(n):\n    import itertools\n    return list(itertools.product([False, True], repeat=n))\n\ndef test_esop_generator_constant_false():\n    \"\"\"Constant-false function yields empty ESOP.\"\"\"\n    tt = _make_tt(2, lambda b: False)\n    gen = EsopGenerator(tt)\n    assert gen.esop == []\n\ndef test_esop_generator_constant_true():\n    \"\"\"Constant-true function yields a single all-don't-care clause.\"\"\"\n    tt = _make_tt(3, lambda b: True)\n    gen = EsopGenerator(tt)\n    assert gen.esop == [\"---\"]\n\ndef test_esop_generator_single_minterm():\n    \"\"\"A single minterm should produce exactly one clause with no don't-cares.\"\"\"\n    # f(a,b) = a AND b  -> only (True, True) is True\n    tt = _make_tt(2, lambda b: b[0] and b[1])\n    gen = EsopGenerator(tt)\n    assert gen.esop == [\"11\"]\n\ndef test_esop_generator_single_minterm_negated():\n    \"\"\"f(a,b) = NOT a AND b -> clause '01'.\"\"\"\n    tt = _make_tt(2, lambda b: (not b[0]) and b[1])\n    gen = EsopGenerator(tt)\n    assert gen.esop == [\"01\"]\n\ndef test_esop_generator_esop_evaluates_to_truth_table():\n    \"\"\"The generated ESOP must reproduce the original truth table exactly.\"\"\"\n    # A non-trivial 3-bit function.\n    def func(b):\n        return (b[0] and b[1]) or (b[2] and not b[0])\n\n    tt = _make_tt(3, func)\n    gen = EsopGenerator(tt)\n\n    # Evaluate the ESOP (XOR of ANDs) for every assignment.\n    for bits in itertools_product(3):\n        val = False\n        for clause in gen.esop:\n            clause_val = True\n            for bit_char, b in zip(clause, bits):\n                if bit_char == \"-\":\n                    continue\n                expected = bit_char == \"1\"\n                if b != expected:\n                    clause_val = False\n                    break\n            val ^= clause_val\n        assert val == func(bits), f\"ESOP mismatch at {bits}\"\n\ndef test_esop_generator_cofactor_table_populated():\n    \"\"\"The cofactor table should be populated for all partial assignments.\"\"\"\n    tt = _make_tt(2, lambda b: b[0] or b[1])\n    gen = EsopGenerator(tt)\n    # For 2 bits, partial assignments of length 0 and 1 should be present.\n    assert () in gen.cofactor_table\n    assert (False,) in gen.cofactor_table\n    assert (True,) in gen.cofactor_table\n\ndef test_clause_diff_identical():\n    gen = EsopGenerator(_make_tt(1, lambda b: False))\n    assert gen.clause_diff(\"10\", \"10\") == []\n\ndef test_clause_diff_single_position():\n    gen = EsopGenerator(_make_tt(1, lambda b: False))\n    assert gen.clause_diff(\"10\", \"11\") == [1]\n\ndef test_clause_diff_multiple_positions():\n    gen = EsopGenerator(_make_tt(1, lambda b: False))\n    assert gen.clause_diff(\"100\", \"011\") == [0, 1, 2]\n\ndef test_combine_and_optimize_merges_distance_one():\n    gen = EsopGenerator(_make_tt(1, lambda b: False))\n    result = gen.combine_and_optimize([\"10\"], [\"11\"])\n    assert result == [\"1-\"]\n\ndef test_combine_and_optimize_no_merge():\n    gen = EsopGenerator(_make_tt(1, lambda b: False))\n    result = gen.combine_and_optimize([\"00\"], [\"11\"])\n    assert sorted(result) == sorted([\"00\", \"11\"])\n\ndef test_combine_and_optimize_cascading():\n    \"\"\"Merging should cascade: 00,01,10,11 -> '--'.\"\"\"\n    gen = EsopGenerator(_make_tt(1, lambda b: False))\n    result = gen.combine_and_optimize([\"00\", \"01\"], [\"10\", \"11\"])\n    assert result == [\"--\"]\n\ndef test_phase_oracle_empty_esop_identity():\n    \"\"\"Empty ESOP -> identity circuit (no phase).\"\"\"\n    qc = synth_phase_oracle_from_esop([], 3)\n    assert qc.num_qubits == 3\n    op = Operator(qc)\n    assert np.allclose(op.data, np.eye(8))\n\ndef test_phase_oracle_global_phase_clause():\n    \"\"\"A clause of all don't-cares adds a global phase of pi.\"\"\"\n    qc = synth_phase_oracle_from_esop([\"---\"], 3)\n    assert qc.num_qubits == 3\n    # Global phase should be pi.\n    assert np.isclose(qc.global_phase, np.pi)\n    # Operator should be -I.\n    op = Operator(qc)\n    assert np.allclose(op.data, -np.eye(8))\n\ndef test_phase_oracle_single_qubit_z():\n    \"\"\"Clause '1' on a single qubit -> Z gate.\"\"\"\n    qc = synth_phase_oracle_from_esop([\"1\"], 1)\n    op = Operator(qc)\n    assert np.allclose(op.data, np.diag([1, -1]))\n\ndef test_phase_oracle_single_qubit_xzx():\n    \"\"\"Clause '0' on a single qubit -> X Z X = -Z.\"\"\"\n    qc = synth_phase_oracle_from_esop([\"0\"], 1)\n    op = Operator(qc)\n    assert np.allclose(op.data, np.diag([-1, 1]))\n\ndef test_phase_oracle_two_qubit_controlled_z():\n    \"\"\"Clause '11' on two qubits -> CZ (phase -1 on |11>).\"\"\"\n    qc = synth_phase_oracle_from_esop([\"11\"], 2)\n    op = Operator(qc)\n    expected = np.diag([1, 1, 1, -1])\n    assert np.allclose(op.data, expected)\n\ndef test_phase_oracle_xor_truth_table():\n    \"\"\"XOR phase oracle: -1 on states where a != b.\"\"\"\n    tt = _make_tt(2, lambda b: b[0] != b[1])\n    gen = EsopGenerator(tt)\n    qc = synth_phase_oracle_from_esop(gen.esop, 2)\n    op = Operator(qc)\n    expected = np.diag([1, -1, -1, 1])\n    assert np.allclose(op.data, expected)\n\ndef test_bit_oracle_empty_esop_identity():\n    qc = synth_bit_oracle_from_esop([], 3)\n    assert qc.num_qubits == 3\n    op = Operator(qc)\n    assert np.allclose(op.data, np.eye(8))\n\ndef test_bit_oracle_is_permutation():\n    \"\"\"Bit oracle must be a permutation (unitary with entries 0/1).\"\"\"\n    tt = _make_tt(3, lambda b: b[0] ^ b[1] ^ b[2])\n    gen = EsopGenerator(tt)\n    qc = synth_bit_oracle_from_esop(gen.esop, 4)\n    op = Operator(qc)\n    # Each row and column should have exactly one 1.\n    assert np.allclose(np.abs(op.data), (np.abs(op.data) > 0.5).astype(float))\n    assert np.allclose(op.data.sum(axis=0), 1.0)\n    assert np.allclose(op.data.sum(axis=1), 1.0)\n\ndef test_phase_oracle_is_diagonal_unitary():\n    \"\"\"Phase oracle must be diagonal with entries +/-1.\"\"\"\n    tt = _make_tt(3, lambda b: b[0] ^ b[1] ^ b[2])\n    gen = EsopGenerator(tt)\n    qc = synth_phase_oracle_from_esop(gen.esop, 3)\n    op = Operator(qc)\n    diag = np.diag(op.data)\n    assert np.allclose(np.abs(diag), 1.0)\n    # Off-diagonal should be zero.\n    off = op.data - np.diag(diag)\n    assert np.allclose(off, 0.0)\n\ndef test_phase_oracle_three_qubit_ccz():\n    \"\"\"Clause '111' on 3 qubits -> CCZ (phase -1 only on |111>).\"\"\"\n    qc = synth_phase_oracle_from_esop([\"111\"], 3)\n    op = Operator(qc)\n    expected = np.eye(8)\n    expected[7, 7] = -1.0\n    assert np.allclose(op.data, expected)\n\ndef test_phase_oracle_multiple_clauses_compose():\n    \"\"\"Two clauses should XOR their phase contributions.\"\"\"\n    # '10' -> -1 on |10> (index 2); '01' -> -1 on |01> (index 1).\n    qc = synth_phase_oracle_from_esop([\"10\", \"01\"], 2)\n    op = Operator(qc)\n    expected = np.diag([1, -1, -1, 1])\n    assert np.allclose(op.data, expected)\n\ndef test_esop_generator_three_bit_full_truth_table():\n    \"\"\"Verify ESOP correctness for a 3-bit function with many minterms.\"\"\"\n    def func(b):\n        return (b[0] and b[1] and b[2]) or (not b[0] and b[1])\n\n    tt = _make_tt(3, func)\n    gen = EsopGenerator(tt)\n    for bits in itertools_product(3):\n        val = False\n        for clause in gen.esop:\n            clause_val = True\n            for bit_char, b in zip(clause, bits):\n                if bit_char == \"-\":\n                    continue\n                if b != (bit_char == \"1\"):\n                    clause_val = False\n                    break\n            val ^= clause_val\n        assert val == func(bits)\n\ndef test_esop_generator_num_qubits_consistency():\n    \"\"\"All clauses should have length equal to num_bits.\"\"\"\n    tt = _make_tt(4, lambda b: b[0] ^ b[1] ^ b[2] ^ b[3])\n    gen = EsopGenerator(tt)\n    for clause in gen.esop:\n        assert len(clause) == 4",
+    "import itertools\nimport numpy as np\nimport pytest\n\nfrom qiskit import QuantumCircuit\nfrom qiskit.quantum_info import Operator\n\nfrom qiskit.synthesis.boolean.boolean_expression_synth import (\n    EsopGenerator,\n    synth_phase_oracle_from_esop,\n    synth_bit_oracle_from_esop,\n)\n\n\nclass _TruthTable:\n    \"\"\"Minimal truth table supporting __getitem__ with a tuple of bools.\"\"\"\n\n    def __init__(self, num_bits, values):\n        self.num_bits = num_bits\n        self._values = values\n\n    def __getitem__(self, assignment):\n        return self._values[tuple(assignment)]\n\n\ndef _make_tt(num_bits, func):\n    \"\"\"Build a truth table from a python function on tuples of bools.\"\"\"\n    values = {}\n    for bits in itertools.product([False, True], repeat=num_bits):\n        values[bits] = bool(func(bits))\n    return _TruthTable(num_bits, values)\n\n\ndef _bits_to_index(bits):\n    \"\"\"Convert tuple of bools (bits[0] = qubit 0 = LSB) to state index.\"\"\"\n    idx = 0\n    for i, b in enumerate(bits):\n        if b:\n            idx |= (1 << i)\n    return idx\n\n\ndef _eval_esop(esop, bits):\n    \"\"\"Evaluate an ESOP (list of clause strings) on a bit assignment.\"\"\"\n    result = False\n    for clause in esop:\n        match = True\n        for pos, ch in enumerate(clause):\n            if ch == \"-\":\n                continue\n            want = (ch == \"1\")\n            if bits[pos] != want:\n                match = False\n                break\n        if match:\n            result = not result\n    return result\n\n\ndef test_esop_generator_xor_uses_dont_care():\n    \"\"\"XOR of two variables produces an ESOP covering exactly the true minterms.\"\"\"\n    tt = _make_tt(2, lambda b: b[0] != b[1])\n    gen = EsopGenerator(tt)\n    # The ESOP must be non-empty and cover exactly the XOR true minterms.\n    assert len(gen.esop) >= 1\n    for bits in itertools.product([False, True], repeat=2):\n        expected = bits[0] != bits[1]\n        actual = _eval_esop(gen.esop, bits)\n        assert actual == expected, f\"ESOP mismatch at {bits}: {gen.esop}\"\n\n\ndef test_phase_oracle_two_qubit_control_zero():\n    \"\"\"Clause '01' -> phase -1 on the state where qubit0=0, qubit1=1 (index 2).\"\"\"\n    qc = synth_phase_oracle_from_esop([\"01\"], 2)\n    op = Operator(qc)\n    # Qubit 0 is LSB. qubit0=0, qubit1=1 -> state index 2.\n    expected = np.diag([1, 1, -1, 1])\n    assert np.allclose(op.data, expected)\n\n\ndef test_phase_oracle_matches_truth_table():\n    \"\"\"Phase oracle should apply -1 exactly on the true minterms.\"\"\"\n    def func(b):\n        return (b[0] and b[1]) or (b[2] and not b[0])\n\n    tt = _make_tt(3, func)\n    gen = EsopGenerator(tt)\n    qc = synth_phase_oracle_from_esop(gen.esop, 3)\n    op = Operator(qc)\n\n    for bits in itertools.product([False, True], repeat=3):\n        idx = _bits_to_index(bits)\n        expected = -1.0 if func(bits) else 1.0\n        assert np.isclose(op.data[idx, idx], expected), f\"mismatch at {bits}\"\n\n\ndef test_bit_oracle_global_clause_flips_output():\n    \"\"\"All-don't-care clause flips the output qubit unconditionally.\"\"\"\n    qc = synth_bit_oracle_from_esop([\"---\"], 3)\n    op = Operator(qc)\n    # Output qubit is qubit 2 (LSB-indexed), so flip is i ^ 4.\n    expected = np.zeros((8, 8))\n    for i in range(8):\n        expected[i ^ 4, i] = 1.0\n    assert np.allclose(op.data, expected)\n\n\ndef test_bit_oracle_single_control():\n    \"\"\"Clause '1-' on 2 qubits: flip output (qubit 1) when qubit 0 is 1.\"\"\"\n    qc = synth_bit_oracle_from_esop([\"1-\"], 2)\n    op = Operator(qc)\n    # Qubit 0 is LSB; output is qubit 1.\n    expected = np.zeros((4, 4))\n    for i in range(4):\n        q0 = i & 1\n        q1 = (i >> 1) & 1\n        if q0 == 1:\n            j = q0 | ((q1 ^ 1) << 1)\n        else:\n            j = i\n        expected[j, i] = 1.0\n    assert np.allclose(op.data, expected)"
+  ],
+  "covered_lines": [
+    14,
+    15,
+    17,
+    18,
+    21,
+    25,
+    26,
+    27,
+    28,
+    30,
+    32,
+    34,
+    36,
+    37,
+    38,
+    39,
+    40,
+    41,
+    42,
+    43,
+    44,
+    45,
+    46,
+    47,
+    48,
+    49,
+    50,
+    52,
+    58,
+    59,
+    60,
+    62,
+    63,
+    64,
+    65,
+    67,
+    70,
+    73,
+    76,
+    79,
+    85,
+    86,
+    87,
+    88,
+    89,
+    90,
+    91,
+    92,
+    93,
+    94,
+    95,
+    96,
+    97,
+    98,
+    101,
+    104,
+    105,
+    106,
+    107,
+    108,
+    109,
+    112,
+    118,
+    119,
+    120,
+    121,
+    122,
+    123,
+    124,
+    125,
+    126,
+    128,
+    129,
+    130
+  ],
+  "fp_cache": {
+    "EsopGenerator.generate_esop": [
+      {
+        "args": [
+          {
+            "type": "EsopGenerator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "EsopGenerator(<qiskit.synthesis.boolean.boolean_expression_synth.EsopGenerator objec)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [False, False])"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "list(len=0, [])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "EsopGenerator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "EsopGenerator(<qiskit.synthesis.boolean.boolean_expression_synth.EsopGenerator objec)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [False, True])"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "list(len=0, [])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "EsopGenerator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "EsopGenerator(<qiskit.synthesis.boolean.boolean_expression_synth.EsopGenerator objec)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=1, [False])"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "list(len=0, [])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "EsopGenerator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "EsopGenerator(<qiskit.synthesis.boolean.boolean_expression_synth.EsopGenerator objec)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [True, False])"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "list(len=0, [])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "EsopGenerator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "EsopGenerator(<qiskit.synthesis.boolean.boolean_expression_synth.EsopGenerator objec)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [False, False])"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "list(len=0, [])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "EsopGenerator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "EsopGenerator(<qiskit.synthesis.boolean.boolean_expression_synth.EsopGenerator objec)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [False, True])"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "summary": "list(len=1, ['--'])"
+        }
+      }
+    ],
+    "EsopGenerator.combine_and_optimize": [
+      {
+        "args": [
+          {
+            "type": "EsopGenerator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "EsopGenerator(<qiskit.synthesis.boolean.boolean_expression_synth.EsopGenerator objec)"
+          },
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "list(len=0, [])"
+          },
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "list(len=0, [])"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "list(len=0, [])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "EsopGenerator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "EsopGenerator(<qiskit.synthesis.boolean.boolean_expression_synth.EsopGenerator objec)"
+          },
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "list(len=0, [])"
+          },
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "list(len=0, [])"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "list(len=0, [])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "EsopGenerator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "EsopGenerator(<qiskit.synthesis.boolean.boolean_expression_synth.EsopGenerator objec)"
+          },
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "list(len=0, [])"
+          },
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "list(len=0, [])"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "list(len=0, [])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "EsopGenerator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "EsopGenerator(<qiskit.synthesis.boolean.boolean_expression_synth.EsopGenerator objec)"
+          },
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "list(len=1, ['--0'])"
+          },
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "list(len=1, ['--1'])"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "summary": "list(len=1, ['---'])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "EsopGenerator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "EsopGenerator(<qiskit.synthesis.boolean.boolean_expression_synth.EsopGenerator objec)"
+          },
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "list(len=0, [])"
+          },
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "list(len=1, ['-1'])"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "summary": "list(len=1, ['-1'])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "EsopGenerator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "EsopGenerator(<qiskit.synthesis.boolean.boolean_expression_synth.EsopGenerator objec)"
+          },
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "list(len=1, ['-0'])"
+          },
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "list(len=0, [])"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "summary": "list(len=1, ['-0'])"
+        }
+      }
+    ],
+    "EsopGenerator.clause_diff": [
+      {
+        "args": [
+          {
+            "type": "EsopGenerator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "EsopGenerator(<qiskit.synthesis.boolean.boolean_expression_synth.EsopGenerator objec)"
+          },
+          {
+            "type": "str",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "'--0'"
+          },
+          {
+            "type": "str",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "'--1'"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "summary": "list(len=1, [2])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "EsopGenerator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "EsopGenerator(<qiskit.synthesis.boolean.boolean_expression_synth.EsopGenerator objec)"
+          },
+          {
+            "type": "str",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "'--0'"
+          },
+          {
+            "type": "str",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "'--1'"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "summary": "list(len=1, [2])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "EsopGenerator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "EsopGenerator(<qiskit.synthesis.boolean.boolean_expression_synth.EsopGenerator objec)"
+          },
+          {
+            "type": "str",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "'-0-'"
+          },
+          {
+            "type": "str",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "'-1-'"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "summary": "list(len=1, [1])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "EsopGenerator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "EsopGenerator(<qiskit.synthesis.boolean.boolean_expression_synth.EsopGenerator objec)"
+          },
+          {
+            "type": "str",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "'--0'"
+          },
+          {
+            "type": "str",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "'--1'"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "summary": "list(len=1, [2])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "EsopGenerator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "EsopGenerator(<qiskit.synthesis.boolean.boolean_expression_synth.EsopGenerator objec)"
+          },
+          {
+            "type": "str",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "'01'"
+          },
+          {
+            "type": "str",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "'10'"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "list(len=2, [0, 1])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "EsopGenerator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "EsopGenerator(<qiskit.synthesis.boolean.boolean_expression_synth.EsopGenerator objec)"
+          },
+          {
+            "type": "str",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "'-01'"
+          },
+          {
+            "type": "str",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "'-11'"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "summary": "list(len=1, [1])"
+        }
+      }
+    ],
+    "synth_phase_oracle_from_esop": [
+      {
+        "args": [
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "list(len=0, [])"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "3"
+          }
+        ],
+        "return": {
+          "type": "QuantumCircuit",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "is_diagonal": true,
+          "summary": "QuantumCircuit(n_q=3, n_c=0, depth=0, ops={})"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "list(len=1, ['---'])"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "3"
+          }
+        ],
+        "return": {
+          "type": "QuantumCircuit",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "is_diagonal": true,
+          "summary": "QuantumCircuit(n_q=3, n_c=0, depth=0, ops={})"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "list(len=1, ['1'])"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "1"
+          }
+        ],
+        "return": {
+          "type": "QuantumCircuit",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "is_diagonal": true,
+          "summary": "QuantumCircuit(n_q=1, n_c=0, depth=1, ops={'z': 1})"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "list(len=1, ['0'])"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "1"
+          }
+        ],
+        "return": {
+          "type": "QuantumCircuit",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "is_diagonal": false,
+          "summary": "QuantumCircuit(n_q=1, n_c=0, depth=3, ops={'x': 2, 'z': 1})"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "list(len=1, ['01'])"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "2"
+          }
+        ],
+        "return": {
+          "type": "QuantumCircuit",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "is_diagonal": true,
+          "summary": "QuantumCircuit(n_q=2, n_c=0, depth=1, ops={'cz_o0': 1})"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "list(len=2, ['0-1', '11-'])"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "3"
+          }
+        ],
+        "return": {
+          "type": "QuantumCircuit",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "is_diagonal": false,
+          "summary": "QuantumCircuit(n_q=3, n_c=0, depth=2, ops={'cz_o0': 1, 'cz': 1})"
+        }
+      }
+    ],
+    "synth_bit_oracle_from_esop": [
+      {
+        "args": [
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "list(len=0, [])"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "3"
+          }
+        ],
+        "return": {
+          "type": "QuantumCircuit",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "is_diagonal": true,
+          "summary": "QuantumCircuit(n_q=3, n_c=0, depth=0, ops={})"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "list(len=1, ['---'])"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "3"
+          }
+        ],
+        "return": {
+          "type": "QuantumCircuit",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "is_diagonal": true,
+          "summary": "QuantumCircuit(n_q=3, n_c=0, depth=1, ops={'x': 1})"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "list(len=1, ['1-'])"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "2"
+          }
+        ],
+        "return": {
+          "type": "QuantumCircuit",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "is_diagonal": true,
+          "summary": "QuantumCircuit(n_q=2, n_c=0, depth=1, ops={'cx': 1})"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "list(len=1, ['0-'])"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "2"
+          }
+        ],
+        "return": {
+          "type": "QuantumCircuit",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "is_diagonal": true,
+          "summary": "QuantumCircuit(n_q=2, n_c=0, depth=1, ops={'cx_o0': 1})"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "list(len=1, ['---'])"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "3"
+          }
+        ],
+        "return": {
+          "type": "QuantumCircuit",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "is_diagonal": true,
+          "summary": "QuantumCircuit(n_q=3, n_c=0, depth=1, ops={'x': 1})"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "list(len=1, ['1-'])"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "2"
+          }
+        ],
+        "return": {
+          "type": "QuantumCircuit",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "is_diagonal": true,
+          "summary": "QuantumCircuit(n_q=2, n_c=0, depth=1, ops={'cx': 1})"
+        }
+      }
+    ]
+  },
+  "exc_cache": {},
+  "base_cov_pct": 100.0,
+  "base_meta": {
+    "api_calls": 2,
+    "max_calls": 8,
+    "input_tokens": 3926,
+    "output_tokens": 10395,
+    "total_tokens": 14321,
+    "base_tokens": 14321,
+    "p3_tokens": 0,
+    "llm_error_count": 0,
+    "gen_wall_sec": 134.64,
+    "base_wall_sec": 134.64,
+    "p3_wall_sec": 0.0,
+    "diag_probe_wall_sec": 0.0,
+    "returned_models": [
+      "DeepSeek"
+    ],
+    "base_line_cov_pct": 100.0
+  }
+}

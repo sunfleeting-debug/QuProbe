@@ -1,0 +1,4090 @@
+{
+  "bug_id": "qswe_pennylane_24",
+  "base_code": "# === Segment 0 ===\nimport numpy as np\nimport pytest\nimport pennylane as qml\nfrom pennylane.devices.qubit.simulate import TreeTraversalStack, _FlexShots, _postselection_postprocess, get_final_state, measure_final_state, simulate, simulate_one_shot_native_mcm, split_circuit_at_mcms, prepend_state_prep, insert_mcms, get_measurement_dicts, branch_state, samples_to_counts, counts_to_probs, prune_mcm_samples, update_mcm_samples, variance_transform, measurement_with_no_shots, combine_measurements, combine_measurements_core\n\ndef test_tree_traversal_stack_init_and_queries_s0_1():\n    stack = TreeTraversalStack(3)\n    assert stack.counts == [None, None, None]\n    assert stack.probs == [None, None, None]\n    assert stack.results_0 == [None, None, None]\n    assert stack.results_1 == [None, None, None]\n    assert stack.states == [None, None, None]\n    assert stack.any_is_empty(0) is True\n    assert stack.is_full(0) is False\n    stack.results_0[0] = 5\n    assert stack.any_is_empty(0) is True\n    assert stack.is_full(0) is False\n    stack.results_1[0] = 7\n    assert stack.any_is_empty(0) is False\n    assert stack.is_full(0) is True\n\ndef test_tree_traversal_stack_prune_s0_2():\n    stack = TreeTraversalStack(2)\n    stack.counts[1] = {0: 3, 1: 4}\n    stack.probs[1] = {0: 0.3, 1: 0.7}\n    stack.results_0[1] = 'a'\n    stack.results_1[1] = 'b'\n    stack.states[1] = np.array([1.0, 0.0])\n    stack.prune(1)\n    assert stack.counts[1] is None\n    assert stack.probs[1] is None\n    assert stack.results_0[1] is None\n    assert stack.results_1[1] is None\n    assert stack.states[1] is None\n\ndef test_flex_shots_int_s0_3():\n    s = _FlexShots(10)\n    assert s.total_shots == 10\n    assert s.shot_vector == (qml.measurements.ShotCopies(10, 1),)\n\ndef test_flex_shots_zero_s0_4():\n    s = _FlexShots(0)\n    assert s.total_shots == 0\n\ndef test_flex_shots_from_self_s0_5():\n    s = _FlexShots(5)\n    s2 = _FlexShots(s)\n    assert s2.total_shots == 5\n\ndef test_flex_shots_from_list_s0_6():\n    s = _FlexShots([3, 4])\n    assert s.total_shots == 7\n\ndef test_postselection_postprocess_no_shots_normalizes_s0_7():\n    state = np.array([0.0, 0.0, 0.0, 2.0])\n    new_state, shots = _postselection_postprocess(state, False, None)\n    assert np.allclose(new_state, [0.0, 0.0, 0.0, 1.0])\n    assert shots is None\n\ndef test_postselection_postprocess_batched_raises_s0_8():\n    state = np.zeros((2, 4))\n    with pytest.raises(ValueError, match='Cannot postselect on circuits with broadcasting'):\n        _postselection_postprocess(state, True, None)\n\ndef test_postselection_postprocess_zero_norm_s0_9():\n    state = np.zeros(4)\n    new_state, shots = _postselection_postprocess(state, False, None)\n    assert shots is None\n\ndef test_get_final_state_with_state_prep_s0_10():\n    prep = qml.StatePrep(np.array([0.0, 1.0]), wires=0)\n    tape = qml.tape.QuantumScript([prep, qml.PauliX(0)], [qml.state()])\n    state, batched = get_final_state(tape)\n    assert batched is False\n    assert np.allclose(state, [1.0, 0.0])\n\ndef test_get_final_state_batched_prep_s0_11():\n    prep = qml.StatePrep(np.array([[1.0, 0.0], [0.0, 1.0]]), wires=0)\n    tape = qml.tape.QuantumScript([prep], [qml.state()])\n    state, batched = get_final_state(tape)\n    assert batched is True\n    assert state.shape == (2, 2)\n\ndef test_measure_final_state_analytic_single_s0_12():\n    tape = qml.tape.QuantumScript([qml.Hadamard(0)], [qml.expval(qml.PauliZ(0))])\n    state = np.array([1, 1]) / np.sqrt(2)\n    res = measure_final_state(tape, state, False)\n    assert np.allclose(res, 0.0, atol=1e-08)\n\ndef test_measure_final_state_analytic_multiple_s0_13():\n    tape = qml.tape.QuantumScript([qml.Hadamard(0)], [qml.expval(qml.PauliZ(0)), qml.probs(wires=0)])\n    state = np.array([1, 1]) / np.sqrt(2)\n    res = measure_final_state(tape, state, False)\n    assert isinstance(res, tuple)\n    assert len(res) == 2\n    assert np.allclose(res[0], 0.0, atol=1e-08)\n    assert np.allclose(res[1], [0.5, 0.5])\n\ndef test_measure_final_state_mid_measurements_analytic_raises_s0_14():\n    tape = qml.tape.QuantumScript([qml.Hadamard(0)], [qml.expval(qml.PauliZ(0))])\n    state = np.array([1, 1]) / np.sqrt(2)\n    with pytest.raises(TypeError, match='Native mid-circuit measurements'):\n        measure_final_state(tape, state, False, mid_measurements={})\n\ndef test_measure_final_state_finite_shots_s0_15():\n    tape = qml.tape.QuantumScript([qml.Hadamard(0)], [qml.expval(qml.PauliZ(0))], shots=200)\n    state = np.array([1, 1]) / np.sqrt(2)\n    res = measure_final_state(tape, state, False, rng=42)\n    assert -1.0 <= res <= 1.0\n\ndef test_measure_final_state_partitioned_shots_s0_16():\n    tape = qml.tape.QuantumScript([qml.Hadamard(0)], [qml.expval(qml.PauliZ(0))], shots=[100, 100])\n    state = np.array([1, 1]) / np.sqrt(2)\n    res = measure_final_state(tape, state, False, rng=42)\n    assert isinstance(res, tuple)\n    assert len(res) == 2\n\ndef test_simulate_analytic_expval_s0_17():\n    tape = qml.tape.QuantumScript([qml.Hadamard(0)], [qml.expval(qml.PauliZ(0))])\n    res = simulate(tape)\n    assert np.allclose(res, 0.0, atol=1e-08)\n\ndef test_simulate_analytic_probs_s0_18():\n    tape = qml.tape.QuantumScript([qml.Hadamard(0)], [qml.probs(wires=0)])\n    res = simulate(tape)\n    assert np.allclose(res, [0.5, 0.5])\n\ndef test_simulate_analytic_multiple_measurements_s0_19():\n    tape = qml.tape.QuantumScript([qml.Hadamard(0)], [qml.expval(qml.PauliZ(0)), qml.probs(wires=0)])\n    res = simulate(tape)\n    assert isinstance(res, tuple)\n    assert np.allclose(res[0], 0.0, atol=1e-08)\n    assert np.allclose(res[1], [0.5, 0.5])\n\ndef test_simulate_finite_shots_s0_20():\n    tape = qml.tape.QuantumScript([qml.Hadamard(0)], [qml.expval(qml.PauliZ(0))], shots=500)\n    res = simulate(tape, rng=42)\n    assert -1.0 <= res <= 1.0\n\ndef test_simulate_state_cache_s0_21():\n    tape = qml.tape.QuantumScript([qml.Hadamard(0)], [qml.state()])\n    cache = {}\n    simulate(tape, state_cache=cache)\n    assert len(cache) == 1\n    state = next(iter(cache.values()))\n    assert np.allclose(state, [1, 1] / np.sqrt(2))\n\ndef test_simulate_does_not_mutate_original_tape_s0_22():\n    tape = qml.tape.QuantumScript([qml.Hadamard(0)], [qml.expval(qml.PauliZ(0))])\n    original_ops = list(tape.operations)\n    simulate(tape)\n    assert list(tape.operations) == original_ops\n\ndef test_split_circuit_at_mcms_no_mcms_s0_23():\n    tape = qml.tape.QuantumScript([qml.Hadamard(0)], [qml.expval(qml.PauliZ(0))])\n    circuits = split_circuit_at_mcms(tape)\n    assert len(circuits) == 1\n\ndef test_prepend_state_prep_with_none_state_s0_24():\n    tape = qml.tape.QuantumScript([qml.PauliX(0)], [qml.state()])\n    new_tape = prepend_state_prep(tape, None, None, [0])\n    assert isinstance(new_tape.operations[0], qml.operation.StatePrepBase)\n    assert len(new_tape.operations) == 2\n\ndef test_prepend_state_prep_with_state_s0_25():\n    tape = qml.tape.QuantumScript([qml.PauliX(0)], [qml.state()])\n    state = np.array([1.0, 0.0])\n    new_tape = prepend_state_prep(tape, state, None, [0])\n    assert isinstance(new_tape.operations[0], qml.operation.StatePrepBase)\n    assert np.allclose(new_tape.operations[0].parameters[0], state)\n\ndef test_prepend_state_prep_already_has_prep_s0_26():\n    prep = qml.StatePrep(np.array([1.0, 0.0]), wires=0)\n    tape = qml.tape.QuantumScript([prep, qml.PauliX(0)], [qml.state()])\n    new_tape = prepend_state_prep(tape, None, None, [0])\n    assert new_tape is tape\n\ndef test_insert_mcms_finite_shots_returns_unchanged_s0_27():\n    tape = qml.tape.QuantumScript([qml.Hadamard(0), qml.measure(0)], [qml.expval(qml.PauliZ(0))], shots=10)\n    results = (0.5,)\n    out = insert_mcms(tape, results, {})\n    assert out == results\n\ndef test_insert_mcms_no_mv_returns_unchanged_s0_28():\n    tape = qml.tape.QuantumScript([qml.Hadamard(0)], [qml.expval(qml.PauliZ(0))])\n    results = (0.5,)\n    out = insert_mcms(tape, results, {})\n    assert out == results\n\ndef test_get_measurement_dicts_single_s0_29():\n    stack = TreeTraversalStack(2)\n    stack.probs[0] = {0: 0.3, 1: 0.7}\n    stack.results_0[0] = 1.0\n    stack.results_1[0] = -1.0\n    measurements = [qml.expval(qml.PauliZ(0))]\n    dicts = get_measurement_dicts(measurements, stack, 0)\n    assert len(dicts) == 1\n    assert dicts[0][0] == (0.3, 1.0)\n    assert dicts[0][1] == (0.7, -1.0)\n\ndef test_get_measurement_dicts_multiple_s0_30():\n    stack = TreeTraversalStack(2)\n    stack.probs[0] = {0: 0.5, 1: 0.5}\n    stack.results_0[0] = (1.0, 2.0)\n    stack.results_1[0] = (3.0, 4.0)\n    measurements = [qml.expval(qml.PauliZ(0)), qml.probs(wires=0)]\n    dicts = get_measurement_dicts(measurements, stack, 0)\n    assert len(dicts) == 2\n    assert dicts[0][0] == (0.5, 1.0)\n    assert dicts[1][1] == (0.5, 4.0)\n\ndef test_samples_to_counts_s0_31():\n    samples = np.array([0, 1, 1, 0, 1])\n    counts = samples_to_counts(samples)\n    assert counts == {0: 2, 1: 3}\n\ndef test_samples_to_counts_all_zeros_s0_32():\n    samples = np.zeros(4, dtype=int)\n    counts = samples_to_counts(samples)\n    assert counts == {0: 4, 1: 0}\n\ndef test_counts_to_probs_s0_33():\n    counts = {0: 3, 1: 1}\n    probs = counts_to_probs(counts)\n    assert np.allclose(probs[0], 0.75)\n    assert np.allclose(probs[1], 0.25)\n\ndef test_prune_mcm_samples_empty_s0_34():\n    assert prune_mcm_samples({}) == {}\n\ndef test_prune_mcm_samples_all_none_s0_35():\n    out = prune_mcm_samples({1: None, 2: None})\n    assert out == {1: None, 2: None}\n\ndef test_update_mcm_samples_no_entry_s0_36():\n    samples = np.array([0, 1, 1])\n    mcm_samples = {}\n    cumcounts = [0, 0]\n    out_samples, out_cum = update_mcm_samples(samples, mcm_samples, 1, cumcounts)\n    assert out_samples == {}\n    assert out_cum == [0, 0]\n\ndef test_update_mcm_samples_none_entry_s0_37():\n    samples = np.array([0, 1, 1])\n    mcm_samples = {1: None}\n    cumcounts = [0, 0]\n    out_samples, out_cum = update_mcm_samples(samples, mcm_samples, 1, cumcounts)\n    assert out_samples == {1: None}\n    assert out_cum == [0, 0]\n\ndef test_update_mcm_samples_fills_s0_38():\n    samples = np.array([0, 1, 1, 0])\n    mcm_samples = {1: np.zeros(4, dtype=int)}\n    cumcounts = [0, 0]\n    out_samples, out_cum = update_mcm_samples(samples, mcm_samples, 1, cumcounts)\n    assert np.array_equal(out_samples[1], np.array([0, 0, 1, 1]))\n    assert out_cum[1] == 4\n\ndef test_variance_transform_no_variance_s0_39():\n    tape = qml.tape.QuantumScript([qml.Hadamard(0)], [qml.expval(qml.PauliZ(0))])\n    (new_tape,), post = variance_transform(tape)\n    assert new_tape is tape\n    assert post((5.0,)) == 5.0\n\ndef test_variance_transform_with_variance_s0_40():\n    tape = qml.tape.QuantumScript([qml.Hadamard(0)], [qml.var(qml.PauliZ(0))])\n    (new_tape,), post = variance_transform(tape)\n    assert len(new_tape.measurements) == 2\n    assert isinstance(new_tape.measurements[0], qml.measurements.ExpectationMP)\n    assert isinstance(new_tape.measurements[1], qml.measurements.ExpectationMP)\n    result = post(((1.0, 0.5),))\n    assert np.allclose(result, 1.0 - 0.25)\n\ndef test_measurement_with_no_shots_probs_s0_41():\n    m = qml.probs(wires=[0, 1])\n    out = measurement_with_no_shots(m)\n    assert out.shape == (4,)\n    assert np.all(np.isnan(out))\n\ndef test_measurement_with_no_shots_expval_s0_42():\n    m = qml.expval(qml.PauliZ(0))\n    out = measurement_with_no_shots(m)\n    assert np.isnan(out)\n\ndef test_combine_measurements_core_counts_s0_43():\n    m = qml.counts(wires=0)\n    measures = {0: (0.5, {0: 3, 1: 1}), 1: (0.5, {0: 1, 1: 3})}\n    out = combine_measurements_core(m, measures)\n    assert out == {0: 4, 1: 4}\n\ndef test_combine_measurements_core_expval_s0_44():\n    m = qml.expval(qml.PauliZ(0))\n    measures = {0: (0.5, 1.0), 1: (0.5, -1.0)}\n    out = combine_measurements_core(m, measures)\n    assert np.allclose(out, 0.0)\n\ndef test_combine_measurements_core_probs_s0_45():\n    m = qml.probs(wires=0)\n    measures = {0: (0.5, np.array([1.0, 0.0])), 1: (0.5, np.array([0.0, 1.0]))}\n    out = combine_measurements_core(m, measures)\n    assert np.allclose(out, [0.5, 0.5])\n\ndef test_combine_measurements_core_sample_s0_46():\n    m = qml.sample(wires=0)\n    measures = {0: (0.5, np.array([0, 0])), 1: (0.5, np.array([1, 1]))}\n    out = combine_measurements_core(m, measures)\n    assert np.array_equal(out, np.array([0, 0, 1, 1]))\n\ndef test_combine_measurements_core_unsupported_s0_47():\n    m = qml.var(qml.PauliZ(0))\n    with pytest.raises(TypeError, match='does not support'):\n        combine_measurements_core(m, {})\n\ndef test_combine_measurements_single_expval_s0_48():\n    m = qml.expval(qml.PauliZ(0))\n    results = [{0: (0.5, 1.0), 1: (0.5, -1.0)}]\n    out = combine_measurements([m], results, {})\n    assert np.allclose(out, 0.0)\n\ndef test_combine_measurements_multiple_s0_49():\n    m1 = qml.expval(qml.PauliZ(0))\n    m2 = qml.probs(wires=0)\n    results = [{0: (0.5, 1.0), 1: (0.5, -1.0)}, {0: (0.5, np.array([1.0, 0.0])), 1: (0.5, np.array([0.0, 1.0]))}]\n    out = combine_measurements([m1, m2], results, {})\n    assert isinstance(out, tuple)\n    assert np.allclose(out[0], 0.0)\n    assert np.allclose(out[1], [0.5, 0.5])\n\ndef test_combine_measurements_empty_results_s0_50():\n    m = qml.expval(qml.PauliZ(0))\n    out = combine_measurements([m], [], {})\n    assert np.isnan(out)\n\ndef test_combine_measurements_empty_branch_s0_51():\n    m = qml.expval(qml.PauliZ(0))\n    results = [{}]\n    out = combine_measurements([m], results, {})\n    assert np.isnan(out)\n\ndef test_simulate_three_qubit_ghz_s0_52():\n    tape = qml.tape.QuantumScript([qml.Hadamard(0), qml.CNOT([0, 1]), qml.CNOT([1, 2])], [qml.probs(wires=[0, 1, 2])])\n    res = simulate(tape)\n    expected = np.zeros(8)\n    expected[0] = 0.5\n    expected[7] = 0.5\n    assert np.allclose(res, expected)\n\ndef test_simulate_rotations_s0_53():\n    tape = qml.tape.QuantumScript([qml.RX(np.pi / 2, 0)], [qml.expval(qml.PauliZ(0))])\n    res = simulate(tape)\n    assert np.allclose(res, 0.0, atol=1e-08)\n\ndef test_simulate_finite_shots_multiple_measurements_s0_54():\n    tape = qml.tape.QuantumScript([qml.Hadamard(0)], [qml.expval(qml.PauliZ(0)), qml.probs(wires=0)], shots=100)\n    res = simulate(tape, rng=42)\n    assert isinstance(res, tuple)\n    assert len(res) == 2\n    assert -1.0 <= res[0] <= 1.0\n    assert np.allclose(np.sum(res[1]), 1.0)\n\ndef test_simulate_partitioned_shots_multiple_measurements_s0_55():\n    tape = qml.tape.QuantumScript([qml.Hadamard(0)], [qml.expval(qml.PauliZ(0)), qml.probs(wires=0)], shots=[50, 50])\n    res = simulate(tape, rng=42)\n    assert isinstance(res, tuple)\n    assert len(res) == 2\n    for r in res:\n        assert isinstance(r, tuple)\n        assert len(r) == 2\n\n# === Segment 1 ===\nimport numpy as np\nimport pytest\nimport pennylane as qml\nfrom pennylane.devices.qubit.simulate import get_final_state, simulate, simulate_one_shot_native_mcm\n\ndef test_get_final_state_basic_bell_s1_1():\n    ops = [qml.Hadamard(0), qml.CNOT([0, 1])]\n    tape = qml.tape.QuantumScript(ops, [qml.state()])\n    state, batched = get_final_state(tape)\n    assert batched is False\n    expected = np.array([1, 0, 0, 1]) / np.sqrt(2)\n    assert np.allclose(state.reshape(-1), expected)\n\ndef test_simulate_mcm_tree_traversal_s1_2():\n    m0 = qml.measure(0)\n    tape = qml.tape.QuantumScript([qml.Hadamard(0), m0.measurements[0], qml.PauliX(1)], [qml.expval(qml.PauliZ(1))], shots=100)\n    res = simulate(tape, mcm_method='tree-traversal', rng=42)\n    assert -1.0 <= res <= 1.0\n\n# === Segment 2 ===\nimport numpy as np\nimport pytest\nimport pennylane as qml\nfrom pennylane.devices.qubit.simulate import TreeTraversalStack, _FlexShots, get_final_state, measure_final_state, simulate, split_circuit_at_mcms, prepend_state_prep, insert_mcms, get_measurement_dicts, branch_state, samples_to_counts, counts_to_probs, prune_mcm_samples, update_mcm_samples, variance_transform, measurement_with_no_shots, combine_measurements, combine_measurements_core\n\ndef test_tree_traversal_stack_initial_state_s2_1():\n    stack = TreeTraversalStack(3)\n    for d in range(3):\n        assert stack.any_is_empty(d) is True\n        assert stack.is_full(d) is False\n\ndef test_tree_traversal_stack_prune_and_full_s2_2():\n    stack = TreeTraversalStack(2)\n    assert stack.prune(1) is None\n    assert stack.any_is_empty(0) is True\n\ndef test_flex_shots_basic_s2_3():\n    shots = _FlexShots(10)\n    assert shots.total_shots == 10\n    assert shots.has_partitioned_shots is False\n\ndef test_get_final_state_with_state_prep_s2_4():\n    \"\"\"StatePrep should be applied and is_state_batched False for non-batched prep.\"\"\"\n    prep = qml.StatePrep(np.array([1, 0], dtype=complex), wires=0)\n    circuit = qml.tape.QuantumScript([prep, qml.PauliX(0)], [])\n    state, is_batched = get_final_state(circuit)\n    assert is_batched is False\n    assert np.allclose(state, np.array([0, 1], dtype=complex))\n\ndef test_get_final_state_batched_prep_s2_5():\n    \"\"\"Batched StatePrep should set is_state_batched True.\"\"\"\n    batched = np.array([[1, 0], [0, 1]], dtype=complex)\n    prep = qml.StatePrep(batched, wires=0)\n    circuit = qml.tape.QuantumScript([prep], [])\n    state, is_batched = get_final_state(circuit)\n    assert is_batched is True\n    assert state.shape == (2, 2)\n\ndef test_measure_final_state_expval_s2_6():\n    circuit = qml.tape.QuantumScript([qml.Hadamard(0)], [qml.expval(qml.PauliZ(0))])\n    state, is_batched = get_final_state(circuit)\n    res = measure_final_state(circuit, state, is_batched)\n    assert np.isclose(res, 0.0, atol=1e-08)\n\ndef test_measure_final_state_probs_s2_7():\n    circuit = qml.tape.QuantumScript([qml.PauliX(0)], [qml.probs(wires=0)])\n    state, is_batched = get_final_state(circuit)\n    res = measure_final_state(circuit, state, is_batched)\n    assert np.allclose(res, [0.0, 1.0])\n\ndef test_simulate_bell_expval_s2_8():\n    circuit = qml.tape.QuantumScript([qml.Hadamard(0), qml.CNOT([0, 1])], [qml.expval(qml.PauliZ(0) @ qml.PauliZ(1))])\n    res = simulate(circuit)\n    assert np.isclose(res, 1.0, atol=1e-08)\n\ndef test_simulate_multiple_measurements_s2_9():\n    circuit = qml.tape.QuantumScript([qml.Hadamard(0)], [qml.expval(qml.PauliZ(0)), qml.probs(wires=0)])\n    res = simulate(circuit)\n    assert isinstance(res, tuple)\n    assert np.isclose(res[0], 0.0, atol=1e-08)\n    assert np.allclose(res[1], [0.5, 0.5])\n\ndef test_split_circuit_at_mcms_no_mcm_s2_10():\n    circuit = qml.tape.QuantumScript([qml.Hadamard(0), qml.PauliX(1)], [])\n    result = split_circuit_at_mcms(circuit)\n    assert isinstance(result, list)\n    assert len(result) == 1\n\ndef test_split_circuit_at_mcms_with_mcm_s2_11():\n    m0 = qml.measure(0)\n    circuit = qml.tape.QuantumScript([qml.Hadamard(0), m0, qml.PauliX(1)], [])\n    result = split_circuit_at_mcms(circuit)\n    assert isinstance(result, list)\n    assert len(result) >= 1\n\ndef test_prepend_state_prep_with_state_s2_12():\n    circuit = qml.tape.QuantumScript([qml.PauliX(0)], [])\n    state = np.array([1, 0], dtype=complex)\n    new_circuit = prepend_state_prep(circuit, state, 'numpy', wires=[0])\n    assert isinstance(new_circuit[0], qml.operation.StatePrepBase)\n    assert len(new_circuit) == 2\n\ndef test_branch_state_projects_s2_13():\n    state = np.array([1, 0, 0, 0], dtype=complex)\n    mcm = qml.measurements.MidMeasureMP(qml.wires.Wires(0))\n    new_state = branch_state(state, 0, mcm)\n    assert np.isclose(np.sum(np.abs(new_state) ** 2), 1.0)\n\ndef test_samples_to_counts_basic_s2_14():\n    samples = np.array([0, 1, 1, 0, 1])\n    counts = samples_to_counts(samples)\n    assert counts == {0: 2, 1: 3}\n\ndef test_counts_to_probs_basic_s2_15():\n    counts = {0: 2, 1: 3}\n    probs = counts_to_probs(counts)\n    assert np.isclose(probs[0], 0.4)\n    assert np.isclose(probs[1], 0.6)\n    assert np.isclose(sum(probs.values()), 1.0)\n\ndef test_prune_mcm_samples_empty_s2_16():\n    assert prune_mcm_samples({}) == {}\n\ndef test_prune_mcm_samples_all_none_s2_17():\n    assert prune_mcm_samples({0: None, 1: None}) == {0: None, 1: None}\n\ndef test_update_mcm_samples_basic_s2_18():\n    mcm = qml.measurements.MidMeasureMP(qml.wires.Wires(0))\n    samples = {mcm: np.array([0, 1, 1, 0])}\n    mcm_samples = {mcm: np.array([0, 1, 1, 0])}\n    cumcounts = {0: 0, 1: 2}\n    update_mcm_samples(samples, mcm_samples, 0, cumcounts)\n\ndef test_measurement_with_no_shots_expval_s2_19():\n    m = qml.expval(qml.PauliZ(0))\n    result = measurement_with_no_shots(m)\n    assert result is None or np.isnan(result)\n\ndef test_measurement_with_no_shots_probs_s2_20():\n    m = qml.probs(wires=0)\n    result = measurement_with_no_shots(m)\n    assert result is None or np.all(np.isnan(result))\n\ndef test_combine_measurements_empty_mcm_samples_s2_21():\n    \"\"\"need_mcm_samples True but mcm_samples empty -> measurement_with_no_shots (line 861).\"\"\"\n    mcm = qml.measurements.MidMeasureMP(qml.wires.Wires(0))\n    m = qml.expval(qml.PauliZ(0))\n    m.mv = qml.measurements.MeasurementValue([mcm], lambda x: x)\n    results = []\n    mcm_samples = {mcm: np.array([])}\n    combined = combine_measurements([m], results, mcm_samples)\n    assert combined is None or np.isnan(combined)\n\ndef test_combine_measurements_with_mcm_samples_s2_22():\n    \"\"\"need_mcm_samples True and non-empty -> gather_mcm branch (lines 863-865).\"\"\"\n    mcm = qml.measurements.MidMeasureMP(qml.wires.Wires(0))\n    m = qml.expval(qml.PauliZ(0))\n    m.mv = qml.measurements.MeasurementValue([mcm], lambda x: x)\n    results = []\n    mcm_samples = {mcm: np.array([0, 1, 1, 0])}\n    combined = combine_measurements([m], results, mcm_samples)\n    assert combined is not None\n\ndef test_combine_measurements_empty_results_s2_23():\n    \"\"\"Empty results -> measurement_with_no_shots branch (lines 866-869).\"\"\"\n    m = qml.expval(qml.PauliZ(0))\n    results = []\n    mcm_samples = {}\n    combined = combine_measurements([m], results, mcm_samples)\n    assert combined is None or np.isnan(combined)\n\n# === Segment 3 ===\nimport numpy as np\nimport pytest\nimport pennylane as qml\nfrom pennylane.devices.qubit.simulate import prune_mcm_samples, get_final_state, simulate_one_shot_native_mcm, simulate\nfrom pennylane.measurements import MidMeasureMP\n\ndef test_prune_mcm_samples_empty_dict_s3_1():\n    \"\"\"Empty dict returns unchanged.\"\"\"\n    result = prune_mcm_samples({})\n    assert result == {}\n\ndef test_prune_mcm_samples_all_none_s3_2():\n    \"\"\"All-None values returns unchanged.\"\"\"\n    mcm_samples = {0: None, 1: None}\n    result = prune_mcm_samples(mcm_samples)\n    assert result is mcm_samples\n\ndef test_prune_mcm_samples_no_postselect_s3_3():\n    \"\"\"When no mcm has postselect, mask stays all True and all samples kept.\"\"\"\n    mcm0 = MidMeasureMP(wires=0)\n    mcm1 = MidMeasureMP(wires=1)\n    s0 = np.array([0, 1, 0, 1])\n    s1 = np.array([1, 1, 0, 0])\n    mcm_samples = {mcm0: s0, mcm1: s1}\n    result = prune_mcm_samples(mcm_samples)\n    assert set(result.keys()) == {mcm0, mcm1}\n    np.testing.assert_array_equal(result[mcm0], s0)\n    np.testing.assert_array_equal(result[mcm1], s1)\n\ndef test_prune_mcm_samples_with_postselect_s3_4():\n    \"\"\"Postselection filters samples across all mcms consistently.\"\"\"\n    mcm0 = MidMeasureMP(wires=0, postselect=1)\n    mcm1 = MidMeasureMP(wires=1)\n    s0 = np.array([0, 1, 1, 0, 1])\n    s1 = np.array([0, 0, 1, 1, 1])\n    mcm_samples = {mcm0: s0, mcm1: s1}\n    result = prune_mcm_samples(mcm_samples)\n    expected_mask = np.array([False, True, True, False, True])\n    np.testing.assert_array_equal(result[mcm0], s0[expected_mask])\n    np.testing.assert_array_equal(result[mcm1], s1[expected_mask])\n    assert result[mcm0].shape == (3,)\n    assert result[mcm1].shape == (3,)\n\ndef test_get_final_state_with_state_prep_s3_5():\n    \"\"\"StatePrep at start is applied and not re-applied in loop.\"\"\"\n    prep = qml.StatePrep(np.array([0, 1]), wires=0)\n    ops = [prep, qml.PauliX(0)]\n    circuit = qml.tape.QuantumScript(ops, [])\n    state, is_batched = get_final_state(circuit)\n    assert is_batched is False\n    np.testing.assert_allclose(state, np.array([1, 0]), atol=1e-08)\n\ndef test_get_final_state_batched_prep_s3_6():\n    \"\"\"Batched state prep sets is_state_batched True.\"\"\"\n    prep = qml.StatePrep(np.array([[1, 0], [0, 1]]), wires=0)\n    circuit = qml.tape.QuantumScript([prep], [])\n    state, is_batched = get_final_state(circuit)\n    assert is_batched is True\n    assert state.shape == (2, 2)\n\ndef test_get_final_state_with_mid_measure_s3_7():\n    \"\"\"MidMeasureMP triggers jax_random_split branch (line 189).\"\"\"\n    mcm = qml.measurements.MidMeasureMP(wires=0)\n    ops = [qml.Hadamard(0), mcm]\n    circuit = qml.tape.QuantumScript(ops, [])\n    mid_measurements = {}\n    state, is_batched = get_final_state(circuit, mid_measurements=mid_measurements, prng_key=None)\n    assert is_batched is False\n    assert state.shape == (2,)\n    assert mcm in mid_measurements\n\ndef test_get_final_state_interface_kwarg_s3_8():\n    \"\"\"Passing interface kwarg exercises the interface branch.\"\"\"\n    ops = [qml.Hadamard(0)]\n    circuit = qml.tape.QuantumScript(ops, [])\n    state, is_batched = get_final_state(circuit, interface='numpy')\n    assert is_batched is False\n    np.testing.assert_allclose(np.abs(state) ** 2, [0.5, 0.5], atol=1e-08)\n\ndef test_simulate_one_shot_native_mcm_basic_s3_9():\n    \"\"\"One-shot native MCM simulation returns a valid sample.\"\"\"\n    mcm = qml.measurements.MidMeasureMP(wires=0)\n    ops = [qml.Hadamard(0), mcm]\n    circuit = qml.tape.QuantumScript(ops, [qml.expval(qml.PauliZ(0))], shots=1)\n    result = simulate_one_shot_native_mcm(circuit)\n    assert np.ndim(result) == 0 or np.size(result) == 1\n\ndef test_simulate_one_shot_native_mcm_with_prng_key_s3_10():\n    \"\"\"Passing prng_key exercises the pop branch (line 955).\"\"\"\n    mcm = qml.measurements.MidMeasureMP(wires=0)\n    ops = [qml.Hadamard(0), mcm]\n    circuit = qml.tape.QuantumScript(ops, [qml.expval(qml.PauliZ(0))], shots=1)\n    result = simulate_one_shot_native_mcm(circuit, prng_key=None)\n    assert np.ndim(result) == 0 or np.size(result) == 1\n",
+  "base_test_names": [
+    "test_branch_state_projects_s2_13",
+    "test_combine_measurements_core_counts_s0_43",
+    "test_combine_measurements_core_expval_s0_44",
+    "test_combine_measurements_core_probs_s0_45",
+    "test_combine_measurements_core_sample_s0_46",
+    "test_combine_measurements_core_unsupported_s0_47",
+    "test_combine_measurements_empty_branch_s0_51",
+    "test_combine_measurements_empty_mcm_samples_s2_21",
+    "test_combine_measurements_empty_results_s0_50",
+    "test_combine_measurements_empty_results_s2_23",
+    "test_combine_measurements_multiple_s0_49",
+    "test_combine_measurements_single_expval_s0_48",
+    "test_combine_measurements_with_mcm_samples_s2_22",
+    "test_counts_to_probs_basic_s2_15",
+    "test_counts_to_probs_s0_33",
+    "test_flex_shots_basic_s2_3",
+    "test_flex_shots_from_list_s0_6",
+    "test_flex_shots_from_self_s0_5",
+    "test_flex_shots_int_s0_3",
+    "test_flex_shots_zero_s0_4",
+    "test_get_final_state_basic_bell_s1_1",
+    "test_get_final_state_batched_prep_s0_11",
+    "test_get_final_state_batched_prep_s2_5",
+    "test_get_final_state_batched_prep_s3_6",
+    "test_get_final_state_interface_kwarg_s3_8",
+    "test_get_final_state_with_mid_measure_s3_7",
+    "test_get_final_state_with_state_prep_s0_10",
+    "test_get_final_state_with_state_prep_s2_4",
+    "test_get_final_state_with_state_prep_s3_5",
+    "test_get_measurement_dicts_multiple_s0_30",
+    "test_get_measurement_dicts_single_s0_29",
+    "test_insert_mcms_finite_shots_returns_unchanged_s0_27",
+    "test_insert_mcms_no_mv_returns_unchanged_s0_28",
+    "test_measure_final_state_analytic_multiple_s0_13",
+    "test_measure_final_state_analytic_single_s0_12",
+    "test_measure_final_state_expval_s2_6",
+    "test_measure_final_state_finite_shots_s0_15",
+    "test_measure_final_state_mid_measurements_analytic_raises_s0_14",
+    "test_measure_final_state_partitioned_shots_s0_16",
+    "test_measure_final_state_probs_s2_7",
+    "test_measurement_with_no_shots_expval_s0_42",
+    "test_measurement_with_no_shots_expval_s2_19",
+    "test_measurement_with_no_shots_probs_s0_41",
+    "test_measurement_with_no_shots_probs_s2_20",
+    "test_postselection_postprocess_batched_raises_s0_8",
+    "test_postselection_postprocess_no_shots_normalizes_s0_7",
+    "test_postselection_postprocess_zero_norm_s0_9",
+    "test_prepend_state_prep_already_has_prep_s0_26",
+    "test_prepend_state_prep_with_none_state_s0_24",
+    "test_prepend_state_prep_with_state_s0_25",
+    "test_prepend_state_prep_with_state_s2_12",
+    "test_prune_mcm_samples_all_none_s0_35",
+    "test_prune_mcm_samples_all_none_s2_17",
+    "test_prune_mcm_samples_all_none_s3_2",
+    "test_prune_mcm_samples_empty_dict_s3_1",
+    "test_prune_mcm_samples_empty_s0_34",
+    "test_prune_mcm_samples_empty_s2_16",
+    "test_prune_mcm_samples_no_postselect_s3_3",
+    "test_prune_mcm_samples_with_postselect_s3_4",
+    "test_samples_to_counts_all_zeros_s0_32",
+    "test_samples_to_counts_basic_s2_14",
+    "test_samples_to_counts_s0_31",
+    "test_simulate_analytic_expval_s0_17",
+    "test_simulate_analytic_multiple_measurements_s0_19",
+    "test_simulate_analytic_probs_s0_18",
+    "test_simulate_bell_expval_s2_8",
+    "test_simulate_does_not_mutate_original_tape_s0_22",
+    "test_simulate_finite_shots_multiple_measurements_s0_54",
+    "test_simulate_finite_shots_s0_20",
+    "test_simulate_mcm_tree_traversal_s1_2",
+    "test_simulate_multiple_measurements_s2_9",
+    "test_simulate_one_shot_native_mcm_basic_s3_9",
+    "test_simulate_one_shot_native_mcm_with_prng_key_s3_10",
+    "test_simulate_partitioned_shots_multiple_measurements_s0_55",
+    "test_simulate_rotations_s0_53",
+    "test_simulate_state_cache_s0_21",
+    "test_simulate_three_qubit_ghz_s0_52",
+    "test_split_circuit_at_mcms_no_mcm_s2_10",
+    "test_split_circuit_at_mcms_no_mcms_s0_23",
+    "test_split_circuit_at_mcms_with_mcm_s2_11",
+    "test_tree_traversal_stack_init_and_queries_s0_1",
+    "test_tree_traversal_stack_initial_state_s2_1",
+    "test_tree_traversal_stack_prune_and_full_s2_2",
+    "test_tree_traversal_stack_prune_s0_2",
+    "test_update_mcm_samples_basic_s2_18",
+    "test_update_mcm_samples_fills_s0_38",
+    "test_update_mcm_samples_no_entry_s0_36",
+    "test_update_mcm_samples_none_entry_s0_37",
+    "test_variance_transform_no_variance_s0_39",
+    "test_variance_transform_with_variance_s0_40"
+  ],
+  "accepted_snippets": [
+    "import numpy as np\n\nimport pytest\n\nimport pennylane as qml\n\nfrom pennylane.devices.qubit.simulate import (\n    TreeTraversalStack,\n    _FlexShots,\n    _postselection_postprocess,\n    get_final_state,\n    measure_final_state,\n    simulate,\n    simulate_one_shot_native_mcm,\n    split_circuit_at_mcms,\n    prepend_state_prep,\n    insert_mcms,\n    get_measurement_dicts,\n    branch_state,\n    samples_to_counts,\n    counts_to_probs,\n    prune_mcm_samples,\n    update_mcm_samples,\n    variance_transform,\n    measurement_with_no_shots,\n    combine_measurements,\n    combine_measurements_core,\n)\n\ndef test_tree_traversal_stack_init_and_queries():\n    stack = TreeTraversalStack(3)\n    assert stack.counts == [None, None, None]\n    assert stack.probs == [None, None, None]\n    assert stack.results_0 == [None, None, None]\n    assert stack.results_1 == [None, None, None]\n    assert stack.states == [None, None, None]\n\n    assert stack.any_is_empty(0) is True\n    assert stack.is_full(0) is False\n\n    stack.results_0[0] = 5\n    assert stack.any_is_empty(0) is True\n    assert stack.is_full(0) is False\n\n    stack.results_1[0] = 7\n    assert stack.any_is_empty(0) is False\n    assert stack.is_full(0) is True\n\ndef test_tree_traversal_stack_prune():\n    stack = TreeTraversalStack(2)\n    stack.counts[1] = {0: 3, 1: 4}\n    stack.probs[1] = {0: 0.3, 1: 0.7}\n    stack.results_0[1] = \"a\"\n    stack.results_1[1] = \"b\"\n    stack.states[1] = np.array([1.0, 0.0])\n    stack.prune(1)\n    assert stack.counts[1] is None\n    assert stack.probs[1] is None\n    assert stack.results_0[1] is None\n    assert stack.results_1[1] is None\n    assert stack.states[1] is None\n\ndef test_flex_shots_int():\n    s = _FlexShots(10)\n    assert s.total_shots == 10\n    assert s.shot_vector == (qml.measurements.ShotCopies(10, 1),)\n\ndef test_flex_shots_zero():\n    s = _FlexShots(0)\n    assert s.total_shots == 0\n\ndef test_flex_shots_from_self():\n    s = _FlexShots(5)\n    s2 = _FlexShots(s)\n    assert s2.total_shots == 5\n\ndef test_flex_shots_from_list():\n    s = _FlexShots([3, 4])\n    assert s.total_shots == 7\n\ndef test_postselection_postprocess_no_shots_normalizes():\n    state = np.array([0.0, 0.0, 0.0, 2.0])\n    new_state, shots = _postselection_postprocess(state, False, None)\n    assert np.allclose(new_state, [0.0, 0.0, 0.0, 1.0])\n    assert shots is None\n\ndef test_postselection_postprocess_batched_raises():\n    state = np.zeros((2, 4))\n    with pytest.raises(ValueError, match=\"Cannot postselect on circuits with broadcasting\"):\n        _postselection_postprocess(state, True, None)\n\ndef test_postselection_postprocess_zero_norm():\n    state = np.zeros(4)\n    new_state, shots = _postselection_postprocess(state, False, None)\n    # norm is 0 -> set to 0.0, then state / 0 -> nan/inf; just check no crash\n    assert shots is None\n\ndef test_get_final_state_with_state_prep():\n    prep = qml.StatePrep(np.array([0.0, 1.0]), wires=0)\n    tape = qml.tape.QuantumScript([prep, qml.PauliX(0)], [qml.state()])\n    state, batched = get_final_state(tape)\n    assert batched is False\n    assert np.allclose(state, [1.0, 0.0])\n\ndef test_get_final_state_batched_prep():\n    prep = qml.StatePrep(np.array([[1.0, 0.0], [0.0, 1.0]]), wires=0)\n    tape = qml.tape.QuantumScript([prep], [qml.state()])\n    state, batched = get_final_state(tape)\n    assert batched is True\n    assert state.shape == (2, 2)\n\ndef test_measure_final_state_analytic_single():\n    tape = qml.tape.QuantumScript([qml.Hadamard(0)], [qml.expval(qml.PauliZ(0))])\n    state = np.array([1, 1]) / np.sqrt(2)\n    res = measure_final_state(tape, state, False)\n    assert np.allclose(res, 0.0, atol=1e-8)\n\ndef test_measure_final_state_analytic_multiple():\n    tape = qml.tape.QuantumScript(\n        [qml.Hadamard(0)], [qml.expval(qml.PauliZ(0)), qml.probs(wires=0)]\n    )\n    state = np.array([1, 1]) / np.sqrt(2)\n    res = measure_final_state(tape, state, False)\n    assert isinstance(res, tuple)\n    assert len(res) == 2\n    assert np.allclose(res[0], 0.0, atol=1e-8)\n    assert np.allclose(res[1], [0.5, 0.5])\n\ndef test_measure_final_state_mid_measurements_analytic_raises():\n    tape = qml.tape.QuantumScript([qml.Hadamard(0)], [qml.expval(qml.PauliZ(0))])\n    state = np.array([1, 1]) / np.sqrt(2)\n    with pytest.raises(TypeError, match=\"Native mid-circuit measurements\"):\n        measure_final_state(tape, state, False, mid_measurements={})\n\ndef test_measure_final_state_finite_shots():\n    tape = qml.tape.QuantumScript(\n        [qml.Hadamard(0)], [qml.expval(qml.PauliZ(0))], shots=200\n    )\n    state = np.array([1, 1]) / np.sqrt(2)\n    res = measure_final_state(tape, state, False, rng=42)\n    assert -1.0 <= res <= 1.0\n\ndef test_measure_final_state_partitioned_shots():\n    tape = qml.tape.QuantumScript(\n        [qml.Hadamard(0)], [qml.expval(qml.PauliZ(0))], shots=[100, 100]\n    )\n    state = np.array([1, 1]) / np.sqrt(2)\n    res = measure_final_state(tape, state, False, rng=42)\n    assert isinstance(res, tuple)\n    assert len(res) == 2\n\ndef test_simulate_analytic_expval():\n    tape = qml.tape.QuantumScript([qml.Hadamard(0)], [qml.expval(qml.PauliZ(0))])\n    res = simulate(tape)\n    assert np.allclose(res, 0.0, atol=1e-8)\n\ndef test_simulate_analytic_probs():\n    tape = qml.tape.QuantumScript([qml.Hadamard(0)], [qml.probs(wires=0)])\n    res = simulate(tape)\n    assert np.allclose(res, [0.5, 0.5])\n\ndef test_simulate_analytic_multiple_measurements():\n    tape = qml.tape.QuantumScript(\n        [qml.Hadamard(0)], [qml.expval(qml.PauliZ(0)), qml.probs(wires=0)]\n    )\n    res = simulate(tape)\n    assert isinstance(res, tuple)\n    assert np.allclose(res[0], 0.0, atol=1e-8)\n    assert np.allclose(res[1], [0.5, 0.5])\n\ndef test_simulate_finite_shots():\n    tape = qml.tape.QuantumScript(\n        [qml.Hadamard(0)], [qml.expval(qml.PauliZ(0))], shots=500\n    )\n    res = simulate(tape, rng=42)\n    assert -1.0 <= res <= 1.0\n\ndef test_simulate_state_cache():\n    tape = qml.tape.QuantumScript([qml.Hadamard(0)], [qml.state()])\n    cache = {}\n    simulate(tape, state_cache=cache)\n    assert len(cache) == 1\n    state = next(iter(cache.values()))\n    assert np.allclose(state, [1, 1] / np.sqrt(2))\n\ndef test_simulate_does_not_mutate_original_tape():\n    tape = qml.tape.QuantumScript([qml.Hadamard(0)], [qml.expval(qml.PauliZ(0))])\n    original_ops = list(tape.operations)\n    simulate(tape)\n    assert list(tape.operations) == original_ops\n\ndef test_split_circuit_at_mcms_no_mcms():\n    tape = qml.tape.QuantumScript([qml.Hadamard(0)], [qml.expval(qml.PauliZ(0))])\n    circuits = split_circuit_at_mcms(tape)\n    assert len(circuits) == 1\n\ndef test_prepend_state_prep_with_none_state():\n    tape = qml.tape.QuantumScript([qml.PauliX(0)], [qml.state()])\n    new_tape = prepend_state_prep(tape, None, None, [0])\n    assert isinstance(new_tape.operations[0], qml.operation.StatePrepBase)\n    assert len(new_tape.operations) == 2\n\ndef test_prepend_state_prep_with_state():\n    tape = qml.tape.QuantumScript([qml.PauliX(0)], [qml.state()])\n    state = np.array([1.0, 0.0])\n    new_tape = prepend_state_prep(tape, state, None, [0])\n    assert isinstance(new_tape.operations[0], qml.operation.StatePrepBase)\n    assert np.allclose(new_tape.operations[0].parameters[0], state)\n\ndef test_prepend_state_prep_already_has_prep():\n    prep = qml.StatePrep(np.array([1.0, 0.0]), wires=0)\n    tape = qml.tape.QuantumScript([prep, qml.PauliX(0)], [qml.state()])\n    new_tape = prepend_state_prep(tape, None, None, [0])\n    assert new_tape is tape\n\ndef test_insert_mcms_finite_shots_returns_unchanged():\n    tape = qml.tape.QuantumScript(\n        [qml.Hadamard(0), qml.measure(0)],\n        [qml.expval(qml.PauliZ(0))],\n        shots=10,\n    )\n    results = (0.5,)\n    out = insert_mcms(tape, results, {})\n    assert out == results\n\ndef test_insert_mcms_no_mv_returns_unchanged():\n    tape = qml.tape.QuantumScript([qml.Hadamard(0)], [qml.expval(qml.PauliZ(0))])\n    results = (0.5,)\n    out = insert_mcms(tape, results, {})\n    assert out == results\n\ndef test_get_measurement_dicts_single():\n    stack = TreeTraversalStack(2)\n    stack.probs[0] = {0: 0.3, 1: 0.7}\n    stack.results_0[0] = 1.0\n    stack.results_1[0] = -1.0\n    measurements = [qml.expval(qml.PauliZ(0))]\n    dicts = get_measurement_dicts(measurements, stack, 0)\n    assert len(dicts) == 1\n    assert dicts[0][0] == (0.3, 1.0)\n    assert dicts[0][1] == (0.7, -1.0)\n\ndef test_get_measurement_dicts_multiple():\n    stack = TreeTraversalStack(2)\n    stack.probs[0] = {0: 0.5, 1: 0.5}\n    stack.results_0[0] = (1.0, 2.0)\n    stack.results_1[0] = (3.0, 4.0)\n    measurements = [qml.expval(qml.PauliZ(0)), qml.probs(wires=0)]\n    dicts = get_measurement_dicts(measurements, stack, 0)\n    assert len(dicts) == 2\n    assert dicts[0][0] == (0.5, 1.0)\n    assert dicts[1][1] == (0.5, 4.0)\n\ndef test_samples_to_counts():\n    samples = np.array([0, 1, 1, 0, 1])\n    counts = samples_to_counts(samples)\n    assert counts == {0: 2, 1: 3}\n\ndef test_samples_to_counts_all_zeros():\n    samples = np.zeros(4, dtype=int)\n    counts = samples_to_counts(samples)\n    assert counts == {0: 4, 1: 0}\n\ndef test_counts_to_probs():\n    counts = {0: 3, 1: 1}\n    probs = counts_to_probs(counts)\n    assert np.allclose(probs[0], 0.75)\n    assert np.allclose(probs[1], 0.25)\n\ndef test_prune_mcm_samples_empty():\n    assert prune_mcm_samples({}) == {}\n\ndef test_prune_mcm_samples_all_none():\n    out = prune_mcm_samples({1: None, 2: None})\n    assert out == {1: None, 2: None}\n\ndef test_update_mcm_samples_no_entry():\n    samples = np.array([0, 1, 1])\n    mcm_samples = {}\n    cumcounts = [0, 0]\n    out_samples, out_cum = update_mcm_samples(samples, mcm_samples, 1, cumcounts)\n    assert out_samples == {}\n    assert out_cum == [0, 0]\n\ndef test_update_mcm_samples_none_entry():\n    samples = np.array([0, 1, 1])\n    mcm_samples = {1: None}\n    cumcounts = [0, 0]\n    out_samples, out_cum = update_mcm_samples(samples, mcm_samples, 1, cumcounts)\n    assert out_samples == {1: None}\n    assert out_cum == [0, 0]\n\ndef test_update_mcm_samples_fills():\n    samples = np.array([0, 1, 1, 0])\n    mcm_samples = {1: np.zeros(4, dtype=int)}\n    cumcounts = [0, 0]\n    out_samples, out_cum = update_mcm_samples(samples, mcm_samples, 1, cumcounts)\n    assert np.array_equal(out_samples[1], np.array([0, 0, 1, 1]))\n    assert out_cum[1] == 4\n\ndef test_variance_transform_no_variance():\n    tape = qml.tape.QuantumScript([qml.Hadamard(0)], [qml.expval(qml.PauliZ(0))])\n    (new_tape,), post = variance_transform(tape)\n    assert new_tape is tape\n    assert post((5.0,)) == 5.0\n\ndef test_variance_transform_with_variance():\n    tape = qml.tape.QuantumScript([qml.Hadamard(0)], [qml.var(qml.PauliZ(0))])\n    (new_tape,), post = variance_transform(tape)\n    # Should have 2 measurements: expval(Z^2) and expval(Z)\n    assert len(new_tape.measurements) == 2\n    assert isinstance(new_tape.measurements[0], qml.measurements.ExpectationMP)\n    assert isinstance(new_tape.measurements[1], qml.measurements.ExpectationMP)\n    # post-processing: var = <Z^2> - <Z>^2\n    result = post(((1.0, 0.5),))\n    assert np.allclose(result, 1.0 - 0.25)\n\ndef test_measurement_with_no_shots_probs():\n    m = qml.probs(wires=[0, 1])\n    out = measurement_with_no_shots(m)\n    assert out.shape == (4,)\n    assert np.all(np.isnan(out))\n\ndef test_measurement_with_no_shots_expval():\n    m = qml.expval(qml.PauliZ(0))\n    out = measurement_with_no_shots(m)\n    assert np.isnan(out)\n\ndef test_combine_measurements_core_counts():\n    m = qml.counts(wires=0)\n    measures = {0: (0.5, {0: 3, 1: 1}), 1: (0.5, {0: 1, 1: 3})}\n    out = combine_measurements_core(m, measures)\n    assert out == {0: 4, 1: 4}\n\ndef test_combine_measurements_core_expval():\n    m = qml.expval(qml.PauliZ(0))\n    measures = {0: (0.5, 1.0), 1: (0.5, -1.0)}\n    out = combine_measurements_core(m, measures)\n    assert np.allclose(out, 0.0)\n\ndef test_combine_measurements_core_probs():\n    m = qml.probs(wires=0)\n    measures = {0: (0.5, np.array([1.0, 0.0])), 1: (0.5, np.array([0.0, 1.0]))}\n    out = combine_measurements_core(m, measures)\n    assert np.allclose(out, [0.5, 0.5])\n\ndef test_combine_measurements_core_sample():\n    m = qml.sample(wires=0)\n    measures = {0: (0.5, np.array([0, 0])), 1: (0.5, np.array([1, 1]))}\n    out = combine_measurements_core(m, measures)\n    assert np.array_equal(out, np.array([0, 0, 1, 1]))\n\ndef test_combine_measurements_core_unsupported():\n    m = qml.var(qml.PauliZ(0))\n    with pytest.raises(TypeError, match=\"does not support\"):\n        combine_measurements_core(m, {})\n\ndef test_combine_measurements_single_expval():\n    m = qml.expval(qml.PauliZ(0))\n    results = [{0: (0.5, 1.0), 1: (0.5, -1.0)}]\n    out = combine_measurements([m], results, {})\n    assert np.allclose(out, 0.0)\n\ndef test_combine_measurements_multiple():\n    m1 = qml.expval(qml.PauliZ(0))\n    m2 = qml.probs(wires=0)\n    results = [\n        {0: (0.5, 1.0), 1: (0.5, -1.0)},\n        {0: (0.5, np.array([1.0, 0.0])), 1: (0.5, np.array([0.0, 1.0]))},\n    ]\n    out = combine_measurements([m1, m2], results, {})\n    assert isinstance(out, tuple)\n    assert np.allclose(out[0], 0.0)\n    assert np.allclose(out[1], [0.5, 0.5])\n\ndef test_combine_measurements_empty_results():\n    m = qml.expval(qml.PauliZ(0))\n    out = combine_measurements([m], [], {})\n    assert np.isnan(out)\n\ndef test_combine_measurements_empty_branch():\n    m = qml.expval(qml.PauliZ(0))\n    results = [{}]\n    out = combine_measurements([m], results, {})\n    assert np.isnan(out)\n\ndef test_simulate_three_qubit_ghz():\n    tape = qml.tape.QuantumScript(\n        [qml.Hadamard(0), qml.CNOT([0, 1]), qml.CNOT([1, 2])],\n        [qml.probs(wires=[0, 1, 2])],\n    )\n    res = simulate(tape)\n    expected = np.zeros(8)\n    expected[0] = 0.5\n    expected[7] = 0.5\n    assert np.allclose(res, expected)\n\ndef test_simulate_rotations():\n    tape = qml.tape.QuantumScript(\n        [qml.RX(np.pi / 2, 0)], [qml.expval(qml.PauliZ(0))]\n    )\n    res = simulate(tape)\n    assert np.allclose(res, 0.0, atol=1e-8)\n\ndef test_simulate_finite_shots_multiple_measurements():\n    tape = qml.tape.QuantumScript(\n        [qml.Hadamard(0)],\n        [qml.expval(qml.PauliZ(0)), qml.probs(wires=0)],\n        shots=100,\n    )\n    res = simulate(tape, rng=42)\n    assert isinstance(res, tuple)\n    assert len(res) == 2\n    assert -1.0 <= res[0] <= 1.0\n    assert np.allclose(np.sum(res[1]), 1.0)\n\ndef test_simulate_partitioned_shots_multiple_measurements():\n    tape = qml.tape.QuantumScript(\n        [qml.Hadamard(0)],\n        [qml.expval(qml.PauliZ(0)), qml.probs(wires=0)],\n        shots=[50, 50],\n    )\n    res = simulate(tape, rng=42)\n    assert isinstance(res, tuple)\n    assert len(res) == 2\n    # Each element is a tuple of 2 measurements\n    for r in res:\n        assert isinstance(r, tuple)\n        assert len(r) == 2",
+    "import numpy as np\n\nimport pytest\n\nimport pennylane as qml\n\nfrom pennylane.devices.qubit.simulate import (\n    get_final_state,\n    simulate,\n    simulate_one_shot_native_mcm,\n)\n\ndef test_get_final_state_basic_bell():\n    ops = [qml.Hadamard(0), qml.CNOT([0, 1])]\n    tape = qml.tape.QuantumScript(ops, [qml.state()])\n    state, batched = get_final_state(tape)\n    assert batched is False\n    expected = np.array([1, 0, 0, 1]) / np.sqrt(2)\n    assert np.allclose(state.reshape(-1), expected)\n\ndef test_simulate_mcm_tree_traversal():\n    m0 = qml.measure(0)\n    tape = qml.tape.QuantumScript(\n        [qml.Hadamard(0), m0.measurements[0], qml.PauliX(1)],\n        [qml.expval(qml.PauliZ(1))],\n        shots=100,\n    )\n    res = simulate(tape, mcm_method=\"tree-traversal\", rng=42)\n    assert -1.0 <= res <= 1.0",
+    "import numpy as np\n\nimport pytest\n\nimport pennylane as qml\n\nfrom pennylane.devices.qubit.simulate import (\n    TreeTraversalStack,\n    _FlexShots,\n    get_final_state,\n    measure_final_state,\n    simulate,\n    split_circuit_at_mcms,\n    prepend_state_prep,\n    insert_mcms,\n    get_measurement_dicts,\n    branch_state,\n    samples_to_counts,\n    counts_to_probs,\n    prune_mcm_samples,\n    update_mcm_samples,\n    variance_transform,\n    measurement_with_no_shots,\n    combine_measurements,\n    combine_measurements_core,\n)\n\ndef test_tree_traversal_stack_initial_state():\n    stack = TreeTraversalStack(3)\n    # freshly created stack: all depths empty, none full\n    for d in range(3):\n        assert stack.any_is_empty(d) is True\n        assert stack.is_full(d) is False\n\ndef test_tree_traversal_stack_prune_and_full():\n    stack = TreeTraversalStack(2)\n    # prune at depth 1 should not raise\n    assert stack.prune(1) is None\n    # after pruning, depth 0 still empty\n    assert stack.any_is_empty(0) is True\n\ndef test_flex_shots_basic():\n    shots = _FlexShots(10)\n    assert shots.total_shots == 10\n    assert shots.has_partitioned_shots is False\n\ndef test_get_final_state_with_state_prep():\n    \"\"\"StatePrep should be applied and is_state_batched False for non-batched prep.\"\"\"\n    prep = qml.StatePrep(np.array([1, 0], dtype=complex), wires=0)\n    circuit = qml.tape.QuantumScript([prep, qml.PauliX(0)], [])\n    state, is_batched = get_final_state(circuit)\n    assert is_batched is False\n    # |0> -> X -> |1>\n    assert np.allclose(state, np.array([0, 1], dtype=complex))\n\ndef test_get_final_state_batched_prep():\n    \"\"\"Batched StatePrep should set is_state_batched True.\"\"\"\n    batched = np.array([[1, 0], [0, 1]], dtype=complex)\n    prep = qml.StatePrep(batched, wires=0)\n    circuit = qml.tape.QuantumScript([prep], [])\n    state, is_batched = get_final_state(circuit)\n    assert is_batched is True\n    assert state.shape == (2, 2)\n\ndef test_measure_final_state_expval():\n    circuit = qml.tape.QuantumScript([qml.Hadamard(0)], [qml.expval(qml.PauliZ(0))])\n    state, is_batched = get_final_state(circuit)\n    res = measure_final_state(circuit, state, is_batched)\n    assert np.isclose(res, 0.0, atol=1e-8)\n\ndef test_measure_final_state_probs():\n    circuit = qml.tape.QuantumScript([qml.PauliX(0)], [qml.probs(wires=0)])\n    state, is_batched = get_final_state(circuit)\n    res = measure_final_state(circuit, state, is_batched)\n    assert np.allclose(res, [0.0, 1.0])\n\ndef test_simulate_bell_expval():\n    circuit = qml.tape.QuantumScript(\n        [qml.Hadamard(0), qml.CNOT([0, 1])],\n        [qml.expval(qml.PauliZ(0) @ qml.PauliZ(1))],\n    )\n    res = simulate(circuit)\n    assert np.isclose(res, 1.0, atol=1e-8)\n\ndef test_simulate_multiple_measurements():\n    circuit = qml.tape.QuantumScript(\n        [qml.Hadamard(0)],\n        [qml.expval(qml.PauliZ(0)), qml.probs(wires=0)],\n    )\n    res = simulate(circuit)\n    assert isinstance(res, tuple)\n    assert np.isclose(res[0], 0.0, atol=1e-8)\n    assert np.allclose(res[1], [0.5, 0.5])\n\ndef test_split_circuit_at_mcms_no_mcm():\n    circuit = qml.tape.QuantumScript([qml.Hadamard(0), qml.PauliX(1)], [])\n    result = split_circuit_at_mcms(circuit)\n    assert isinstance(result, list)\n    assert len(result) == 1\n\ndef test_split_circuit_at_mcms_with_mcm():\n    m0 = qml.measure(0)\n    circuit = qml.tape.QuantumScript([qml.Hadamard(0), m0, qml.PauliX(1)], [])\n    result = split_circuit_at_mcms(circuit)\n    assert isinstance(result, list)\n    assert len(result) >= 1\n\ndef test_prepend_state_prep_with_state():\n    circuit = qml.tape.QuantumScript([qml.PauliX(0)], [])\n    state = np.array([1, 0], dtype=complex)\n    new_circuit = prepend_state_prep(circuit, state, \"numpy\", wires=[0])\n    assert isinstance(new_circuit[0], qml.operation.StatePrepBase)\n    assert len(new_circuit) == 2\n\ndef test_branch_state_projects():\n    state = np.array([1, 0, 0, 0], dtype=complex)  # |00>\n    mcm = qml.measurements.MidMeasureMP(qml.wires.Wires(0))\n    # branch 0 should keep |00>\n    new_state = branch_state(state, 0, mcm)\n    assert np.isclose(np.sum(np.abs(new_state) ** 2), 1.0)\n\ndef test_samples_to_counts_basic():\n    samples = np.array([0, 1, 1, 0, 1])\n    counts = samples_to_counts(samples)\n    assert counts == {0: 2, 1: 3}\n\ndef test_counts_to_probs_basic():\n    counts = {0: 2, 1: 3}\n    probs = counts_to_probs(counts)\n    assert np.isclose(probs[0], 0.4)\n    assert np.isclose(probs[1], 0.6)\n    assert np.isclose(sum(probs.values()), 1.0)\n\ndef test_prune_mcm_samples_empty():\n    assert prune_mcm_samples({}) == {}\n\ndef test_prune_mcm_samples_all_none():\n    assert prune_mcm_samples({0: None, 1: None}) == {0: None, 1: None}\n\ndef test_update_mcm_samples_basic():\n    mcm = qml.measurements.MidMeasureMP(qml.wires.Wires(0))\n    samples = {mcm: np.array([0, 1, 1, 0])}\n    mcm_samples = {mcm: np.array([0, 1, 1, 0])}\n    cumcounts = {0: 0, 1: 2}\n    update_mcm_samples(samples, mcm_samples, 0, cumcounts)\n\ndef test_measurement_with_no_shots_expval():\n    m = qml.expval(qml.PauliZ(0))\n    result = measurement_with_no_shots(m)\n    assert result is None or np.isnan(result)\n\ndef test_measurement_with_no_shots_probs():\n    m = qml.probs(wires=0)\n    result = measurement_with_no_shots(m)\n    assert result is None or np.all(np.isnan(result))\n\ndef test_combine_measurements_empty_mcm_samples():\n    \"\"\"need_mcm_samples True but mcm_samples empty -> measurement_with_no_shots (line 861).\"\"\"\n    mcm = qml.measurements.MidMeasureMP(qml.wires.Wires(0))\n    m = qml.expval(qml.PauliZ(0))\n    m.mv = qml.measurements.MeasurementValue([mcm], lambda x: x)\n    results = []\n    mcm_samples = {mcm: np.array([])}\n    combined = combine_measurements([m], results, mcm_samples)\n    # empty samples -> measurement_with_no_shots -> None or nan\n    assert combined is None or np.isnan(combined)\n\ndef test_combine_measurements_with_mcm_samples():\n    \"\"\"need_mcm_samples True and non-empty -> gather_mcm branch (lines 863-865).\"\"\"\n    mcm = qml.measurements.MidMeasureMP(qml.wires.Wires(0))\n    m = qml.expval(qml.PauliZ(0))\n    m.mv = qml.measurements.MeasurementValue([mcm], lambda x: x)\n    results = []\n    mcm_samples = {mcm: np.array([0, 1, 1, 0])}\n    combined = combine_measurements([m], results, mcm_samples)\n    # gather_mcm should produce a result\n    assert combined is not None\n\ndef test_combine_measurements_empty_results():\n    \"\"\"Empty results -> measurement_with_no_shots branch (lines 866-869).\"\"\"\n    m = qml.expval(qml.PauliZ(0))\n    results = []\n    mcm_samples = {}\n    combined = combine_measurements([m], results, mcm_samples)\n    assert combined is None or np.isnan(combined)",
+    "import numpy as np\n\nimport pytest\n\nimport pennylane as qml\n\nfrom pennylane.devices.qubit.simulate import (\n    prune_mcm_samples,\n    get_final_state,\n    simulate_one_shot_native_mcm,\n    simulate,\n)\n\nfrom pennylane.measurements import MidMeasureMP\n\ndef test_prune_mcm_samples_empty_dict():\n    \"\"\"Empty dict returns unchanged.\"\"\"\n    result = prune_mcm_samples({})\n    assert result == {}\n\ndef test_prune_mcm_samples_all_none():\n    \"\"\"All-None values returns unchanged.\"\"\"\n    mcm_samples = {0: None, 1: None}\n    result = prune_mcm_samples(mcm_samples)\n    assert result is mcm_samples\n\ndef test_prune_mcm_samples_no_postselect():\n    \"\"\"When no mcm has postselect, mask stays all True and all samples kept.\"\"\"\n    mcm0 = MidMeasureMP(wires=0)\n    mcm1 = MidMeasureMP(wires=1)\n    s0 = np.array([0, 1, 0, 1])\n    s1 = np.array([1, 1, 0, 0])\n    mcm_samples = {mcm0: s0, mcm1: s1}\n    result = prune_mcm_samples(mcm_samples)\n    assert set(result.keys()) == {mcm0, mcm1}\n    np.testing.assert_array_equal(result[mcm0], s0)\n    np.testing.assert_array_equal(result[mcm1], s1)\n\ndef test_prune_mcm_samples_with_postselect():\n    \"\"\"Postselection filters samples across all mcms consistently.\"\"\"\n    mcm0 = MidMeasureMP(wires=0, postselect=1)\n    mcm1 = MidMeasureMP(wires=1)\n    s0 = np.array([0, 1, 1, 0, 1])\n    s1 = np.array([0, 0, 1, 1, 1])\n    mcm_samples = {mcm0: s0, mcm1: s1}\n    result = prune_mcm_samples(mcm_samples)\n    # mask should be s0 == 1 -> [False, True, True, False, True]\n    expected_mask = np.array([False, True, True, False, True])\n    np.testing.assert_array_equal(result[mcm0], s0[expected_mask])\n    np.testing.assert_array_equal(result[mcm1], s1[expected_mask])\n    assert result[mcm0].shape == (3,)\n    assert result[mcm1].shape == (3,)\n\ndef test_get_final_state_with_state_prep():\n    \"\"\"StatePrep at start is applied and not re-applied in loop.\"\"\"\n    prep = qml.StatePrep(np.array([0, 1]), wires=0)\n    ops = [prep, qml.PauliX(0)]\n    circuit = qml.tape.QuantumScript(ops, [])\n    state, is_batched = get_final_state(circuit)\n    assert is_batched is False\n    # Start in |1>, apply X -> |0>\n    np.testing.assert_allclose(state, np.array([1, 0]), atol=1e-8)\n\ndef test_get_final_state_batched_prep():\n    \"\"\"Batched state prep sets is_state_batched True.\"\"\"\n    prep = qml.StatePrep(np.array([[1, 0], [0, 1]]), wires=0)\n    circuit = qml.tape.QuantumScript([prep], [])\n    state, is_batched = get_final_state(circuit)\n    assert is_batched is True\n    assert state.shape == (2, 2)\n\ndef test_get_final_state_with_mid_measure():\n    \"\"\"MidMeasureMP triggers jax_random_split branch (line 189).\"\"\"\n    mcm = qml.measurements.MidMeasureMP(wires=0)\n    ops = [qml.Hadamard(0), mcm]\n    circuit = qml.tape.QuantumScript(ops, [])\n    mid_measurements = {}\n    state, is_batched = get_final_state(\n        circuit, mid_measurements=mid_measurements, prng_key=None\n    )\n    assert is_batched is False\n    assert state.shape == (2,)\n    # Mid measurement should have been recorded\n    assert mcm in mid_measurements\n\ndef test_get_final_state_interface_kwarg():\n    \"\"\"Passing interface kwarg exercises the interface branch.\"\"\"\n    ops = [qml.Hadamard(0)]\n    circuit = qml.tape.QuantumScript(ops, [])\n    state, is_batched = get_final_state(circuit, interface=\"numpy\")\n    assert is_batched is False\n    np.testing.assert_allclose(np.abs(state) ** 2, [0.5, 0.5], atol=1e-8)\n\ndef test_simulate_one_shot_native_mcm_basic():\n    \"\"\"One-shot native MCM simulation returns a valid sample.\"\"\"\n    mcm = qml.measurements.MidMeasureMP(wires=0)\n    ops = [qml.Hadamard(0), mcm]\n    circuit = qml.tape.QuantumScript(ops, [qml.expval(qml.PauliZ(0))], shots=1)\n    result = simulate_one_shot_native_mcm(circuit)\n    # Result should be a scalar (expval of Z on |+> is 0, but sampled)\n    assert np.ndim(result) == 0 or np.size(result) == 1\n\ndef test_simulate_one_shot_native_mcm_with_prng_key():\n    \"\"\"Passing prng_key exercises the pop branch (line 955).\"\"\"\n    mcm = qml.measurements.MidMeasureMP(wires=0)\n    ops = [qml.Hadamard(0), mcm]\n    circuit = qml.tape.QuantumScript(ops, [qml.expval(qml.PauliZ(0))], shots=1)\n    result = simulate_one_shot_native_mcm(circuit, prng_key=None)\n    assert np.ndim(result) == 0 or np.size(result) == 1"
+  ],
+  "covered_lines": [
+    15,
+    18,
+    19,
+    21,
+    22,
+    24,
+    25,
+    26,
+    27,
+    36,
+    37,
+    39,
+    40,
+    41,
+    42,
+    44,
+    45,
+    48,
+    52,
+    53,
+    54,
+    55,
+    56,
+    58,
+    59,
+    60,
+    61,
+    62,
+    63,
+    65,
+    67,
+    69,
+    71,
+    73,
+    75,
+    76,
+    77,
+    78,
+    79,
+    82,
+    86,
+    87,
+    88,
+    89,
+    90,
+    91,
+    93,
+    95,
+    98,
+    100,
+    101,
+    108,
+    109,
+    110,
+    116,
+    118,
+    119,
+    121,
+    142,
+    143,
+    147,
+    172,
+    173,
+    175,
+    176,
+    177,
+    179,
+    184,
+    185,
+    187,
+    188,
+    189,
+    190,
+    200,
+    208,
+    210,
+    215,
+    219,
+    243,
+    244,
+    245,
+    248,
+    249,
+    250,
+    252,
+    253,
+    255,
+    260,
+    261,
+    271,
+    272,
+    273,
+    275,
+    277,
+    281,
+    324,
+    325,
+    326,
+    328,
+    329,
+    330,
+    331,
+    358,
+    359,
+    362,
+    363,
+    364,
+    370,
+    397,
+    398,
+    399,
+    404,
+    419,
+    420,
+    429,
+    430,
+    433,
+    434,
+    437,
+    451,
+    454,
+    456,
+    457,
+    458,
+    460,
+    461,
+    465,
+    467,
+    474,
+    501,
+    502,
+    503,
+    505,
+    506,
+    514,
+    525,
+    538,
+    539,
+    541,
+    542,
+    544,
+    545,
+    551,
+    558,
+    559,
+    561,
+    569,
+    570,
+    571,
+    576,
+    577,
+    578,
+    584,
+    585,
+    588,
+    589,
+    590,
+    591,
+    592,
+    594,
+    600,
+    601,
+    602,
+    603,
+    604,
+    605,
+    606,
+    607,
+    610,
+    612,
+    613,
+    619,
+    631,
+    632,
+    634,
+    635,
+    636,
+    637,
+    640,
+    641,
+    643,
+    644,
+    646,
+    647,
+    648,
+    650,
+    655,
+    658,
+    665,
+    666,
+    668,
+    669,
+    670,
+    673,
+    676,
+    678,
+    679,
+    692,
+    698,
+    699,
+    701,
+    703,
+    704,
+    705,
+    706,
+    707,
+    708,
+    709,
+    712,
+    723,
+    725,
+    726,
+    727,
+    728,
+    729,
+    730,
+    736,
+    738,
+    741,
+    746,
+    747,
+    750,
+    752,
+    753,
+    754,
+    757,
+    765,
+    766,
+    767,
+    768,
+    769,
+    770,
+    771,
+    772,
+    775,
+    787,
+    788,
+    789,
+    790,
+    791,
+    792,
+    793,
+    794,
+    795,
+    799,
+    804,
+    805,
+    806,
+    808,
+    810,
+    811,
+    812,
+    813,
+    814,
+    815,
+    816,
+    818,
+    819,
+    820,
+    821,
+    822,
+    823,
+    824,
+    827,
+    828,
+    840,
+    842,
+    843,
+    844,
+    847,
+    849,
+    850,
+    851,
+    854,
+    855,
+    856,
+    858,
+    859,
+    860,
+    861,
+    862,
+    863,
+    864,
+    865,
+    866,
+    867,
+    868,
+    869,
+    871,
+    872,
+    873,
+    877,
+    879,
+    885,
+    887,
+    888,
+    889,
+    890,
+    892,
+    893,
+    897,
+    899,
+    900,
+    901,
+    902,
+    904,
+    905,
+    906,
+    910,
+    912,
+    913,
+    914,
+    915,
+    917,
+    918,
+    919,
+    923,
+    925,
+    928,
+    932,
+    955,
+    957,
+    958,
+    959,
+    966
+  ],
+  "fp_cache": {
+    "TreeTraversalStack.any_is_empty": [
+      {
+        "args": [
+          {
+            "type": "TreeTraversalStack",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "TreeTraversalStack(<pennylane.devices.qubit.simulate.TreeTraversalStack object at 0x00000)"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "True"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "TreeTraversalStack",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "TreeTraversalStack(<pennylane.devices.qubit.simulate.TreeTraversalStack object at 0x00000)"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "True"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "TreeTraversalStack",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "TreeTraversalStack(<pennylane.devices.qubit.simulate.TreeTraversalStack object at 0x00000)"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "False"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "TreeTraversalStack",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "TreeTraversalStack(<pennylane.devices.qubit.simulate.TreeTraversalStack object at 0x00000)"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "1"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "True"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "TreeTraversalStack",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "TreeTraversalStack(<pennylane.devices.qubit.simulate.TreeTraversalStack object at 0x00000)"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "1"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "True"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "TreeTraversalStack",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "TreeTraversalStack(<pennylane.devices.qubit.simulate.TreeTraversalStack object at 0x00000)"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "1"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "True"
+        }
+      }
+    ],
+    "TreeTraversalStack.is_full": [
+      {
+        "args": [
+          {
+            "type": "TreeTraversalStack",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "TreeTraversalStack(<pennylane.devices.qubit.simulate.TreeTraversalStack object at 0x00000)"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "False"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "TreeTraversalStack",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "TreeTraversalStack(<pennylane.devices.qubit.simulate.TreeTraversalStack object at 0x00000)"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "False"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "TreeTraversalStack",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "TreeTraversalStack(<pennylane.devices.qubit.simulate.TreeTraversalStack object at 0x00000)"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "True"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "TreeTraversalStack",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "TreeTraversalStack(<pennylane.devices.qubit.simulate.TreeTraversalStack object at 0x00000)"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "False"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "TreeTraversalStack",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "TreeTraversalStack(<pennylane.devices.qubit.simulate.TreeTraversalStack object at 0x00000)"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "1"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "False"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "TreeTraversalStack",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "TreeTraversalStack(<pennylane.devices.qubit.simulate.TreeTraversalStack object at 0x00000)"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "1"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "False"
+        }
+      }
+    ],
+    "TreeTraversalStack.prune": [
+      {
+        "args": [
+          {
+            "type": "TreeTraversalStack",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "TreeTraversalStack(<pennylane.devices.qubit.simulate.TreeTraversalStack object at 0x00000)"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "1"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "TreeTraversalStack",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "TreeTraversalStack(<pennylane.devices.qubit.simulate.TreeTraversalStack object at 0x00000)"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "1"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "TreeTraversalStack",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "TreeTraversalStack(<pennylane.devices.qubit.simulate.TreeTraversalStack object at 0x00000)"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "1"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "TreeTraversalStack",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "TreeTraversalStack(<pennylane.devices.qubit.simulate.TreeTraversalStack object at 0x00000)"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "1"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "TreeTraversalStack",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "TreeTraversalStack(<pennylane.devices.qubit.simulate.TreeTraversalStack object at 0x00000)"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "1"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      }
+    ],
+    "_postselection_postprocess": [
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 4,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "ndarray(shape=(4,), norm=2, imag_ratio=0)"
+          },
+          {
+            "type": "bool",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "False"
+          },
+          {
+            "type": "NoneType",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "None"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [ndarray(shape=(4,), norm=1, imag_ratio=0), None])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 4,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "ndarray(shape=(4,), norm=0, imag_ratio=0)"
+          },
+          {
+            "type": "bool",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "False"
+          },
+          {
+            "type": "NoneType",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "None"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [ndarray(shape=(4,), norm=nan, imag_ratio=0), None])"
+        }
+      }
+    ],
+    "get_final_state": [
+      {
+        "args": [
+          {
+            "type": "QuantumScript",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_diagonal": false,
+            "summary": "QuantumScript(n_wires=2, n_ops=2, ops=['Hadamard', 'CNOT'])"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [ndarray(shape=(2, 2), norm=1, imag_ratio=0, herm=True, sym=True, unit=False, tr=1.414+0j), False])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "QuantumScript",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "is_diagonal": false,
+            "summary": "QuantumScript(n_wires=1, n_ops=2, ops=['StatePrep', 'PauliX'])"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [ndarray(shape=(2,), norm=1, imag_ratio=0), False])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "QuantumScript",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "is_diagonal": true,
+            "summary": "QuantumScript(n_wires=1, n_ops=1, ops=['StatePrep'])"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [ndarray(shape=(2, 2), norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=2+0j), True])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "QuantumScript",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "is_diagonal": true,
+            "summary": "QuantumScript(n_wires=1, n_ops=1, ops=['Hadamard'])"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [ndarray(shape=(2,), norm=1, imag_ratio=0), False])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "QuantumScript",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_diagonal": false,
+            "summary": "QuantumScript(n_wires=2, n_ops=2, ops=['Hadamard', 'CNOT'])"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [ndarray(shape=(2, 2), norm=1, imag_ratio=0, herm=True, sym=True, unit=False, tr=1.414+0j), False])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "QuantumScript",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "is_diagonal": true,
+            "summary": "QuantumScript(n_wires=1, n_ops=1, ops=['PauliX'])"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [ndarray(shape=(2,), norm=1, imag_ratio=0), False])"
+        }
+      }
+    ],
+    "measure_final_state": [
+      {
+        "args": [
+          {
+            "type": "QuantumScript",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "is_diagonal": true,
+            "summary": "QuantumScript(n_wires=1, n_ops=1, ops=['Hadamard'])"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(2,), norm=1, imag_ratio=0)"
+          },
+          {
+            "type": "bool",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "False"
+          }
+        ],
+        "return": {
+          "type": "float64",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "0"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "QuantumScript",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "is_diagonal": true,
+            "summary": "QuantumScript(n_wires=1, n_ops=1, ops=['Hadamard'])"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(2,), norm=1, imag_ratio=0)"
+          },
+          {
+            "type": "bool",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "False"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [0, ndarray(shape=(2,), norm=0.7071, imag_ratio=0)])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "QuantumScript",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "is_diagonal": true,
+            "summary": "QuantumScript(n_wires=1, n_ops=1, ops=['Hadamard'])"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(2,), norm=1, imag_ratio=0)"
+          },
+          {
+            "type": "bool",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "False"
+          }
+        ],
+        "return": {
+          "type": "float64",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "0.04"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "QuantumScript",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "is_diagonal": true,
+            "summary": "QuantumScript(n_wires=1, n_ops=1, ops=['Hadamard'])"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(2,), norm=1, imag_ratio=0)"
+          },
+          {
+            "type": "bool",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "False"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [0.06, 0.02])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "QuantumScript",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_diagonal": false,
+            "summary": "QuantumScript(n_wires=2, n_ops=2, ops=['StatePrep', 'Hadamard'])"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": false,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(2, 2), norm=1, imag_ratio=0, herm=False, sym=False, unit=False, tr=0.7071+0j)"
+          },
+          {
+            "type": "bool",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "False"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 100,
+          "imag_ratio": 0.0,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "ndarray(shape=(100, 1), norm=6.856, imag_ratio=0)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "QuantumScript",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_diagonal": false,
+            "summary": "QuantumScript(n_wires=2, n_ops=2, ops=['StatePrep', 'PauliX'])"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": false,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(2, 2), norm=1, imag_ratio=0, herm=False, sym=False, unit=False, tr=0+0j)"
+          },
+          {
+            "type": "bool",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "False"
+          }
+        ],
+        "return": {
+          "type": "float64",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "-1"
+        }
+      }
+    ],
+    "simulate": [
+      {
+        "args": [
+          {
+            "type": "QuantumScript",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "is_diagonal": true,
+            "summary": "QuantumScript(n_wires=1, n_ops=1, ops=['Hadamard'])"
+          }
+        ],
+        "return": {
+          "type": "float64",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "0"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "QuantumScript",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "is_diagonal": true,
+            "summary": "QuantumScript(n_wires=1, n_ops=1, ops=['Hadamard'])"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": false,
+          "purity": null,
+          "summary": "ndarray(shape=(2,), norm=0.7071, imag_ratio=0)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "QuantumScript",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "is_diagonal": true,
+            "summary": "QuantumScript(n_wires=1, n_ops=1, ops=['Hadamard'])"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [0, ndarray(shape=(2,), norm=0.7071, imag_ratio=0)])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "QuantumScript",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "is_diagonal": true,
+            "summary": "QuantumScript(n_wires=1, n_ops=1, ops=['Hadamard'])"
+          }
+        ],
+        "return": {
+          "type": "float64",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "-0.004"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "QuantumScript",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_diagonal": false,
+            "summary": "QuantumScript(n_wires=2, n_ops=3, ops=['Hadamard', 'MidMeasureMP', 'PauliX'])"
+          }
+        ],
+        "return": {
+          "type": "float64",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "-1"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "QuantumScript",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "is_diagonal": true,
+            "summary": "QuantumScript(n_wires=1, n_ops=1, ops=['Hadamard'])"
+          }
+        ],
+        "return": {
+          "type": "float64",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "0"
+        }
+      }
+    ],
+    "split_circuit_at_mcms": [
+      {
+        "args": [
+          {
+            "type": "QuantumScript",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_diagonal": false,
+            "summary": "QuantumScript(n_wires=2, n_ops=3, ops=['Hadamard', 'MeasurementValue', 'PauliX'])"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "summary": "list(len=1, [QuantumScript(n_wires=2, n_ops=3, ops=['Hadamard', 'MeasurementValue', 'PauliX'])])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "QuantumScript",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_diagonal": false,
+            "summary": "QuantumScript(n_wires=2, n_ops=3, ops=['Hadamard', 'MeasurementValue', 'PauliX'])"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "summary": "list(len=1, [QuantumScript(n_wires=2, n_ops=3, ops=['Hadamard', 'MeasurementValue', 'PauliX'])])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "QuantumScript",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "is_diagonal": true,
+            "summary": "QuantumScript(n_wires=1, n_ops=1, ops=['Hadamard'])"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "summary": "list(len=1, [QuantumScript(n_wires=1, n_ops=1, ops=['Hadamard'])])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "QuantumScript",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_diagonal": false,
+            "summary": "QuantumScript(n_wires=2, n_ops=3, ops=['Hadamard', 'MidMeasureMP', 'PauliX'])"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "list(len=2, [QuantumScript(n_wires=1, n_ops=1, ops=['Hadamard']), QuantumScript(n_wires=1, n_ops=1, ops=['PauliX'])])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "QuantumScript",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_diagonal": false,
+            "summary": "QuantumScript(n_wires=2, n_ops=2, ops=['Hadamard', 'CNOT'])"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "summary": "list(len=1, [QuantumScript(n_wires=2, n_ops=2, ops=['Hadamard', 'CNOT'])])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "QuantumScript",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_diagonal": false,
+            "summary": "QuantumScript(n_wires=2, n_ops=2, ops=['Hadamard', 'CNOT'])"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "summary": "list(len=1, [QuantumScript(n_wires=2, n_ops=2, ops=['Hadamard', 'CNOT'])])"
+        }
+      }
+    ],
+    "prepend_state_prep": [
+      {
+        "args": [
+          {
+            "type": "QuantumScript",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "is_diagonal": true,
+            "summary": "QuantumScript(n_wires=1, n_ops=1, ops=['PauliX'])"
+          },
+          {
+            "type": "NoneType",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "None"
+          },
+          {
+            "type": "NoneType",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "None"
+          }
+        ],
+        "return": {
+          "type": "QuantumScript",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "is_diagonal": false,
+          "summary": "QuantumScript(n_wires=1, n_ops=2, ops=['StatePrep', 'PauliX'])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "QuantumScript",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "is_diagonal": true,
+            "summary": "QuantumScript(n_wires=1, n_ops=1, ops=['PauliX'])"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "ndarray(shape=(2,), norm=1, imag_ratio=0)"
+          },
+          {
+            "type": "NoneType",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "None"
+          }
+        ],
+        "return": {
+          "type": "QuantumScript",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "is_diagonal": false,
+          "summary": "QuantumScript(n_wires=1, n_ops=2, ops=['StatePrep', 'PauliX'])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "QuantumScript",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "is_diagonal": false,
+            "summary": "QuantumScript(n_wires=1, n_ops=2, ops=['StatePrep', 'PauliX'])"
+          },
+          {
+            "type": "NoneType",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "None"
+          },
+          {
+            "type": "NoneType",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "None"
+          }
+        ],
+        "return": {
+          "type": "QuantumScript",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "is_diagonal": false,
+          "summary": "QuantumScript(n_wires=1, n_ops=2, ops=['StatePrep', 'PauliX'])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "QuantumScript",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "is_diagonal": true,
+            "summary": "QuantumScript(n_wires=1, n_ops=1, ops=['Hadamard'])"
+          },
+          {
+            "type": "NoneType",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "None"
+          },
+          {
+            "type": "NoneType",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "None"
+          }
+        ],
+        "return": {
+          "type": "QuantumScript",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "is_diagonal": false,
+          "summary": "QuantumScript(n_wires=2, n_ops=2, ops=['StatePrep', 'Hadamard'])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "QuantumScript",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_diagonal": false,
+            "summary": "QuantumScript(n_wires=2, n_ops=2, ops=['StatePrep', 'Hadamard'])"
+          },
+          {
+            "type": "NoneType",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "None"
+          },
+          {
+            "type": "NoneType",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "None"
+          }
+        ],
+        "return": {
+          "type": "QuantumScript",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "is_diagonal": false,
+          "summary": "QuantumScript(n_wires=2, n_ops=2, ops=['StatePrep', 'Hadamard'])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "QuantumScript",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "is_diagonal": true,
+            "summary": "QuantumScript(n_wires=1, n_ops=1, ops=['PauliX'])"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": 1.0,
+            "summary": "ndarray(shape=(2, 2), norm=1, imag_ratio=0, herm=True, sym=True, unit=False, tr=1+0j, purity=1, min_eig=0)"
+          },
+          {
+            "type": "NoneType",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "None"
+          }
+        ],
+        "return": {
+          "type": "QuantumScript",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "is_diagonal": false,
+          "summary": "QuantumScript(n_wires=2, n_ops=2, ops=['StatePrep', 'PauliX'])"
+        }
+      }
+    ],
+    "insert_mcms": [
+      {
+        "args": [
+          {
+            "type": "QuantumScript",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "is_diagonal": false,
+            "summary": "QuantumScript(n_wires=1, n_ops=2, ops=['Hadamard', 'MeasurementValue'])"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=1, [0.5])"
+          },
+          {
+            "type": "dict",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "dict(len=0, keys=[])"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=1, [0.5])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "QuantumScript",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "is_diagonal": true,
+            "summary": "QuantumScript(n_wires=1, n_ops=1, ops=['Hadamard'])"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=1, [0.5])"
+          },
+          {
+            "type": "dict",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "dict(len=0, keys=[])"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=1, [0.5])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "QuantumScript",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_diagonal": false,
+            "summary": "QuantumScript(n_wires=2, n_ops=3, ops=['Hadamard', 'MidMeasureMP', 'PauliX'])"
+          },
+          {
+            "type": "float64",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "-1"
+          },
+          {
+            "type": "dict",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "dict(len=1, keys=[MidMeasureMP(wires=[0])])"
+          }
+        ],
+        "return": {
+          "type": "float64",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "-1"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "QuantumScript",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_diagonal": false,
+            "summary": "QuantumScript(n_wires=2, n_ops=3, ops=['Hadamard', 'MidMeasureMP', 'PauliX'])"
+          },
+          {
+            "type": "float64",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "-1"
+          },
+          {
+            "type": "dict",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "dict(len=1, keys=[MidMeasureMP(wires=[0])])"
+          }
+        ],
+        "return": {
+          "type": "float64",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "-1"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "QuantumScript",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "is_diagonal": true,
+            "summary": "QuantumScript(n_wires=1, n_ops=1, ops=['Hadamard'])"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=1, [0.5])"
+          },
+          {
+            "type": "dict",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "dict(len=0, keys=[])"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=1, [0.5])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "QuantumScript",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "is_diagonal": true,
+            "summary": "QuantumScript(n_wires=1, n_ops=1, ops=['Hadamard'])"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=1, [0.5])"
+          },
+          {
+            "type": "dict",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "dict(len=0, keys=[])"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=1, [0.5])"
+        }
+      }
+    ],
+    "get_measurement_dicts": [
+      {
+        "args": [
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "list(len=1, [ExpectationMP(expval(Z(0)))])"
+          },
+          {
+            "type": "TreeTraversalStack",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "TreeTraversalStack(<pennylane.devices.qubit.simulate.TreeTraversalStack object at 0x00000)"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "summary": "list(len=1, [dict(len=2, keys=[0, 1])])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "list(len=2, [ExpectationMP(expval(Z(0))), ProbabilityMP(probs(wires=[0]))])"
+          },
+          {
+            "type": "TreeTraversalStack",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "TreeTraversalStack(<pennylane.devices.qubit.simulate.TreeTraversalStack object at 0x00000)"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "list(len=2, [dict(len=2, keys=[0, 1]), dict(len=2, keys=[0, 1])])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "list(len=1, [ExpectationMP(expval(Z(1)))])"
+          },
+          {
+            "type": "TreeTraversalStack",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "TreeTraversalStack(<pennylane.devices.qubit.simulate.TreeTraversalStack object at 0x00000)"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "1"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "summary": "list(len=1, [dict(len=2, keys=[0, 1])])"
+        }
+      }
+    ],
+    "samples_to_counts": [
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 5,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(5,), norm=1.732, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "dict",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "dict(len=2, keys=[0, 1])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 4,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "ndarray(shape=(4,), norm=0, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "dict",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "dict(len=2, keys=[0, 1])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 100,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "ndarray(shape=(100, 1), norm=6.856, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "dict",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "dict(len=2, keys=[0, 1])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 5,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(5,), norm=1.732, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "dict",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "dict(len=2, keys=[0, 1])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 5,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(5,), norm=1.732, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "dict",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "dict(len=2, keys=[0, 1])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 5,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(5,), norm=1.732, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "dict",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "dict(len=2, keys=[0, 1])"
+        }
+      }
+    ],
+    "counts_to_probs": [
+      {
+        "args": [
+          {
+            "type": "dict",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "dict(len=2, keys=[0, 1])"
+          }
+        ],
+        "return": {
+          "type": "dict",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "dict(len=2, keys=[0, 1])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "dict",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "dict(len=2, keys=[0, 1])"
+          }
+        ],
+        "return": {
+          "type": "dict",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "dict(len=2, keys=[0, 1])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "dict",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "dict(len=2, keys=[0, 1])"
+          }
+        ],
+        "return": {
+          "type": "dict",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "dict(len=2, keys=[0, 1])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "dict",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "dict(len=2, keys=[0, 1])"
+          }
+        ],
+        "return": {
+          "type": "dict",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "dict(len=2, keys=[0, 1])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "dict",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "dict(len=2, keys=[0, 1])"
+          }
+        ],
+        "return": {
+          "type": "dict",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "dict(len=2, keys=[0, 1])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "dict",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "dict(len=2, keys=[0, 1])"
+          }
+        ],
+        "return": {
+          "type": "dict",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "dict(len=2, keys=[0, 1])"
+        }
+      }
+    ],
+    "prune_mcm_samples": [
+      {
+        "args": [
+          {
+            "type": "dict",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "dict(len=0, keys=[])"
+          }
+        ],
+        "return": {
+          "type": "dict",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "dict(len=0, keys=[])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "dict",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "dict(len=2, keys=[1, 2])"
+          }
+        ],
+        "return": {
+          "type": "dict",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "dict(len=2, keys=[1, 2])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "dict",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "dict(len=0, keys=[])"
+          }
+        ],
+        "return": {
+          "type": "dict",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "dict(len=0, keys=[])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "dict",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "dict(len=0, keys=[])"
+          }
+        ],
+        "return": {
+          "type": "dict",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "dict(len=0, keys=[])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "dict",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "dict(len=0, keys=[])"
+          }
+        ],
+        "return": {
+          "type": "dict",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "dict(len=0, keys=[])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "dict",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "dict(len=0, keys=[])"
+          }
+        ],
+        "return": {
+          "type": "dict",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "dict(len=0, keys=[])"
+        }
+      }
+    ],
+    "update_mcm_samples": [
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(3,), norm=1.414, imag_ratio=0)"
+          },
+          {
+            "type": "dict",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "dict(len=0, keys=[])"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "1"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [dict(len=0, keys=[]), list(len=2, [0, 0])])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(3,), norm=1.414, imag_ratio=0)"
+          },
+          {
+            "type": "dict",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "dict(len=1, keys=[1])"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "1"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [dict(len=1, keys=[1]), list(len=2, [0, 0])])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 4,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(4,), norm=1.414, imag_ratio=0)"
+          },
+          {
+            "type": "dict",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "dict(len=1, keys=[1])"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "1"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [dict(len=1, keys=[1]), list(len=2, [0, int64(np.int64(4))])])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 100,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "ndarray(shape=(100, 1), norm=6.856, imag_ratio=0)"
+          },
+          {
+            "type": "dict",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "dict(len=0, keys=[])"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "1"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [dict(len=0, keys=[]), list(len=2, [0, 0])])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "dict",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "dict(len=1, keys=[MidMeasureMP(wires=[0])])"
+          },
+          {
+            "type": "dict",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "dict(len=1, keys=[MidMeasureMP(wires=[0])])"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [dict(len=1, keys=[MidMeasureMP(wires=[0])]), dict(len=2, keys=[0, 1])])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "dict",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "dict(len=1, keys=[MidMeasureMP(wires=[0])])"
+          },
+          {
+            "type": "dict",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "dict(len=1, keys=[MidMeasureMP(wires=[0])])"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [dict(len=1, keys=[MidMeasureMP(wires=[0])]), dict(len=2, keys=[0, 1])])"
+        }
+      }
+    ],
+    "measurement_with_no_shots": [
+      {
+        "args": [
+          {
+            "type": "ProbabilityMP",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "ProbabilityMP(probs(wires=[0, 1]))"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 4,
+          "imag_ratio": 0.0,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": true,
+          "purity": null,
+          "summary": "ndarray(shape=(4,), norm=nan, imag_ratio=0)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "ExpectationMP",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "ExpectationMP(expval(Z(0)))"
+          }
+        ],
+        "return": {
+          "type": "float",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "nan"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "ExpectationMP",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "ExpectationMP(expval(Z(0)))"
+          }
+        ],
+        "return": {
+          "type": "float",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "nan"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "ExpectationMP",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "ExpectationMP(expval(Z(0)))"
+          }
+        ],
+        "return": {
+          "type": "float",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "nan"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "ExpectationMP",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "ExpectationMP(expval(Z(0)))"
+          }
+        ],
+        "return": {
+          "type": "float",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "nan"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "ExpectationMP",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "ExpectationMP(expval(Z(0)))"
+          }
+        ],
+        "return": {
+          "type": "float",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "nan"
+        }
+      }
+    ],
+    "combine_measurements_core": [
+      {
+        "args": [
+          {
+            "type": "CountsMP",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "CountsMP(CountsMP(wires=[0], all_outcomes=False))"
+          },
+          {
+            "type": "dict",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "dict(len=2, keys=[0, 1])"
+          }
+        ],
+        "return": {
+          "type": "dict",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "dict(len=2, keys=[0, 1])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "ExpectationMP",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "ExpectationMP(expval(Z(0)))"
+          },
+          {
+            "type": "dict",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "dict(len=2, keys=[0, 1])"
+          }
+        ],
+        "return": {
+          "type": "float64",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "0"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "ProbabilityMP",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "ProbabilityMP(probs(wires=[0]))"
+          },
+          {
+            "type": "dict",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "dict(len=2, keys=[0, 1])"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": false,
+          "purity": null,
+          "summary": "ndarray(shape=(2,), norm=0.7071, imag_ratio=0)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "SampleMP",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "SampleMP(sample(wires=[0]))"
+          },
+          {
+            "type": "dict",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "dict(len=2, keys=[0, 1])"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 4,
+          "imag_ratio": 0.0,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": false,
+          "purity": null,
+          "summary": "ndarray(shape=(4,), norm=1.414, imag_ratio=0)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "ExpectationMP",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "ExpectationMP(expval(Z(1)))"
+          },
+          {
+            "type": "dict",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "dict(len=2, keys=[0, 1])"
+          }
+        ],
+        "return": {
+          "type": "float64",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "-1"
+        }
+      }
+    ],
+    "combine_measurements": [
+      {
+        "args": [
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "list(len=1, [ExpectationMP(expval(Z(0)))])"
+          },
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "list(len=0, [])"
+          },
+          {
+            "type": "dict",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "dict(len=0, keys=[])"
+          }
+        ],
+        "return": {
+          "type": "float64",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "0"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "list(len=2, [ExpectationMP(expval(Z(0))), ProbabilityMP(probs(wires=[0]))])"
+          },
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "list(len=0, [])"
+          },
+          {
+            "type": "dict",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "dict(len=0, keys=[])"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [0, ndarray(shape=(2,), norm=0.7071, imag_ratio=0)])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "list(len=1, [ExpectationMP(expval(Z(0)))])"
+          },
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "list(len=0, [])"
+          },
+          {
+            "type": "dict",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "dict(len=0, keys=[])"
+          }
+        ],
+        "return": {
+          "type": "float",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "nan"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "list(len=1, [ExpectationMP(expval(Z(0)))])"
+          },
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "list(len=0, [])"
+          },
+          {
+            "type": "dict",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "dict(len=0, keys=[])"
+          }
+        ],
+        "return": {
+          "type": "float",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "nan"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "list(len=1, [ExpectationMP(expval(Z(1)))])"
+          },
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "list(len=0, [])"
+          },
+          {
+            "type": "dict",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "dict(len=0, keys=[])"
+          }
+        ],
+        "return": {
+          "type": "float64",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "-1"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "list(len=1, [ExpectationMP(expval(MeasurementValue(wires=[0])))])"
+          },
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "list(len=0, [])"
+          },
+          {
+            "type": "dict",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "dict(len=1, keys=[MidMeasureMP(wires=[0])])"
+          }
+        ],
+        "return": {
+          "type": "float",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "nan"
+        }
+      }
+    ],
+    "branch_state": [
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": false,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(2, 2), norm=1, imag_ratio=0, herm=False, sym=False, unit=False, tr=0.7071+0j)"
+          },
+          {
+            "type": "int64",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "int64(np.int64(0))"
+          },
+          {
+            "type": "MidMeasureMP",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MidMeasureMP(MidMeasureMP(wires=[0]))"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": true,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "is_hermitian": true,
+          "is_symmetric": true,
+          "is_unitary": false,
+          "is_diagonal": true,
+          "purity": 1.0,
+          "summary": "ndarray(shape=(2, 2), norm=1, imag_ratio=0, herm=True, sym=True, unit=False, tr=1+0j, purity=1, min_eig=0)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": false,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(2, 2), norm=1, imag_ratio=0, herm=False, sym=False, unit=False, tr=0.7071+0j)"
+          },
+          {
+            "type": "int64",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "int64(np.int64(1))"
+          },
+          {
+            "type": "MidMeasureMP",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MidMeasureMP(MidMeasureMP(wires=[0]))"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": true,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "is_hermitian": false,
+          "is_symmetric": false,
+          "is_unitary": false,
+          "is_diagonal": false,
+          "purity": null,
+          "summary": "ndarray(shape=(2, 2), norm=1, imag_ratio=0, herm=False, sym=False, unit=False, tr=0+0j)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "ndarray(shape=(2,), norm=1, imag_ratio=0)"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          },
+          {
+            "type": "MidMeasureMP",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MidMeasureMP(MidMeasureMP(wires=[0]))"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": true,
+          "purity": null,
+          "summary": "ndarray(shape=(2,), norm=1, imag_ratio=0)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "ndarray(shape=(2,), norm=1, imag_ratio=0)"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          },
+          {
+            "type": "MidMeasureMP",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MidMeasureMP(MidMeasureMP(wires=[0]))"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": true,
+          "purity": null,
+          "summary": "ndarray(shape=(2,), norm=1, imag_ratio=0)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "ndarray(shape=(4,), norm=1, imag_ratio=0)"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          },
+          {
+            "type": "MidMeasureMP",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MidMeasureMP(MidMeasureMP(wires=[0]))"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 4,
+          "imag_ratio": 0.0,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": true,
+          "purity": null,
+          "summary": "ndarray(shape=(4,), norm=1, imag_ratio=0)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "ndarray(shape=(4,), norm=1, imag_ratio=0)"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          },
+          {
+            "type": "MidMeasureMP",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MidMeasureMP(MidMeasureMP(wires=[0]))"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 4,
+          "imag_ratio": 0.0,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": true,
+          "purity": null,
+          "summary": "ndarray(shape=(4,), norm=1, imag_ratio=0)"
+        }
+      }
+    ],
+    "_finalize_debugger": [
+      {
+        "args": [
+          {
+            "type": "NoneType",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "None"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      }
+    ],
+    "simulate_tree_mcm": [
+      {
+        "args": [
+          {
+            "type": "QuantumScript",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_diagonal": false,
+            "summary": "QuantumScript(n_wires=2, n_ops=3, ops=['Hadamard', 'MidMeasureMP', 'PauliX'])"
+          }
+        ],
+        "return": {
+          "type": "float64",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "-1"
+        }
+      }
+    ],
+    "simulate_one_shot_native_mcm": [
+      {
+        "args": [
+          {
+            "type": "QuantumScript",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "is_diagonal": false,
+            "summary": "QuantumScript(n_wires=1, n_ops=2, ops=['Hadamard', 'MidMeasureMP'])"
+          }
+        ],
+        "return": {
+          "type": "int",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "0"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "QuantumScript",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "is_diagonal": false,
+            "summary": "QuantumScript(n_wires=1, n_ops=2, ops=['Hadamard', 'MidMeasureMP'])"
+          }
+        ],
+        "return": {
+          "type": "int",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "0"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "QuantumScript",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "is_diagonal": false,
+            "summary": "QuantumScript(n_wires=1, n_ops=2, ops=['PauliX', 'MidMeasureMP'])"
+          }
+        ],
+        "return": {
+          "type": "int",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "1"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "QuantumScript",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_diagonal": false,
+            "summary": "QuantumScript(n_wires=2, n_ops=4, ops=['Hadamard', 'MidMeasureMP', 'CNOT', 'MidMeasureMP'])"
+          }
+        ],
+        "return": {
+          "type": "int",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "0"
+        }
+      }
+    ]
+  },
+  "exc_cache": {
+    "_postselection_postprocess": [
+      {
+        "exc_type": "ValueError",
+        "msg": "Cannot postselect on circuits with broadcasting. Use the qml.transforms.broadcast_expand transform to split a broadcasted tape into multiple non-broadcasted tap",
+        "args": [
+          "ndarray(shape=(2, 4), norm=0, imag_ratio=0)",
+          "True",
+          "None"
+        ]
+      },
+      {
+        "exc_type": "TypeError",
+        "msg": "_postselection_postprocess() missing 1 required positional argument: 'shots'",
+        "args": [
+          "ndarray(shape=(4,), norm=1, imag_ratio=0)",
+          "False"
+        ]
+      },
+      {
+        "exc_type": "TypeError",
+        "msg": "_postselection_postprocess() missing 1 required positional argument: 'shots'",
+        "args": [
+          "ndarray(shape=(2, 4), norm=0, imag_ratio=0)",
+          "True"
+        ]
+      },
+      {
+        "exc_type": "TypeError",
+        "msg": "_postselection_postprocess() missing 1 required positional argument: 'shots'",
+        "args": [
+          "ndarray(shape=(4,), norm=1, imag_ratio=0)",
+          "False"
+        ]
+      }
+    ],
+    "measure_final_state": [
+      {
+        "exc_type": "TypeError",
+        "msg": "Native mid-circuit measurements are only supported with finite shots.",
+        "args": [
+          "QuantumScript(n_wires=1, n_ops=1, ops=['Hadamard'])",
+          "ndarray(shape=(2,), norm=1, imag_ratio=0)",
+          "False"
+        ]
+      }
+    ],
+    "simulate": [
+      {
+        "exc_type": "AttributeError",
+        "msg": "'MeasurementValue' object has no attribute 'data'",
+        "args": [
+          "QuantumScript(n_wires=2, n_ops=3, ops=['Hadamard', 'MeasurementValue', 'PauliX'])"
+        ]
+      },
+      {
+        "exc_type": "AttributeError",
+        "msg": "'MeasurementValue' object has no attribute 'data'",
+        "args": [
+          "QuantumScript(n_wires=2, n_ops=3, ops=['Hadamard', 'MeasurementValue', 'PauliX'])"
+        ]
+      },
+      {
+        "exc_type": "AttributeError",
+        "msg": "'int' object has no attribute 'binomial'",
+        "args": [
+          "QuantumScript(n_wires=2, n_ops=3, ops=['Hadamard', 'MidMeasureMP', 'PauliX'])"
+        ]
+      }
+    ],
+    "get_final_state": [
+      {
+        "exc_type": "AttributeError",
+        "msg": "'MeasurementValue' object has no attribute 'has_sparse_matrix'",
+        "args": [
+          "QuantumScript(n_wires=2, n_ops=3, ops=['Hadamard', 'MeasurementValue', 'PauliX'])"
+        ]
+      },
+      {
+        "exc_type": "AttributeError",
+        "msg": "'int' object has no attribute 'binomial'",
+        "args": [
+          "QuantumScript(n_wires=2, n_ops=3, ops=['Hadamard', 'MidMeasureMP', 'PauliX'])"
+        ]
+      },
+      {
+        "exc_type": "AttributeError",
+        "msg": "'int' object has no attribute 'binomial'",
+        "args": [
+          "QuantumScript(n_wires=2, n_ops=3, ops=['Hadamard', 'MidMeasureMP', 'PauliX'])"
+        ]
+      },
+      {
+        "exc_type": "AttributeError",
+        "msg": "'MeasurementValue' object has no attribute 'has_sparse_matrix'",
+        "args": [
+          "QuantumScript(n_wires=1, n_ops=2, ops=['Hadamard', 'MeasurementValue'])"
+        ]
+      }
+    ],
+    "simulate_one_shot_native_mcm": [
+      {
+        "exc_type": "AttributeError",
+        "msg": "'MeasurementValue' object has no attribute 'has_sparse_matrix'",
+        "args": [
+          "QuantumScript(n_wires=2, n_ops=3, ops=['Hadamard', 'MeasurementValue', 'PauliX'])"
+        ]
+      },
+      {
+        "exc_type": "AttributeError",
+        "msg": "'int' object has no attribute 'binomial'",
+        "args": [
+          "QuantumScript(n_wires=2, n_ops=3, ops=['Hadamard', 'MidMeasureMP', 'PauliX'])"
+        ]
+      },
+      {
+        "exc_type": "AttributeError",
+        "msg": "'int' object has no attribute 'binomial'",
+        "args": [
+          "QuantumScript(n_wires=2, n_ops=3, ops=['Hadamard', 'MidMeasureMP', 'PauliX'])"
+        ]
+      },
+      {
+        "exc_type": "AttributeError",
+        "msg": "'MeasurementValue' object has no attribute 'has_sparse_matrix'",
+        "args": [
+          "QuantumScript(n_wires=1, n_ops=2, ops=['Hadamard', 'MeasurementValue'])"
+        ]
+      }
+    ],
+    "branch_state": [
+      {
+        "exc_type": "AttributeError",
+        "msg": "'MeasurementValue' object has no attribute 'reset'",
+        "args": [
+          "ndarray(shape=(4,), norm=1, imag_ratio=0)",
+          "0",
+          "MeasurementValue(MeasurementValue(wires=[0]))"
+        ]
+      },
+      {
+        "exc_type": "AttributeError",
+        "msg": "'MeasurementValue' object has no attribute 'reset'",
+        "args": [
+          "ndarray(shape=(4,), norm=1, imag_ratio=0)",
+          "1",
+          "MeasurementValue(MeasurementValue(wires=[0]))"
+        ]
+      }
+    ],
+    "prune_mcm_samples": [
+      {
+        "exc_type": "AttributeError",
+        "msg": "'int' object has no attribute 'postselect'",
+        "args": [
+          "dict(len=1, keys=[1])"
+        ]
+      }
+    ],
+    "combine_measurements_core": [
+      {
+        "exc_type": "TypeError",
+        "msg": "Native mid-circuit measurement mode does not support VarianceMP",
+        "args": [
+          "VarianceMP(var(Z(0)))",
+          "dict(len=0, keys=[])"
+        ]
+      },
+      {
+        "exc_type": "AttributeError",
+        "msg": "'list' object has no attribute 'values'",
+        "args": [
+          "ExpectationMP(expval(Z(0)))",
+          "list(len=1, [0.5])"
+        ]
+      },
+      {
+        "exc_type": "AttributeError",
+        "msg": "'float' object has no attribute 'values'",
+        "args": [
+          "ExpectationMP(expval(Z(0)))",
+          "0.5"
+        ]
+      },
+      {
+        "exc_type": "AttributeError",
+        "msg": "'list' object has no attribute 'values'",
+        "args": [
+          "ExpectationMP(expval(Z(0)))",
+          "list(len=1, [0.5])"
+        ]
+      }
+    ],
+    "get_measurement_dicts": [
+      {
+        "exc_type": "TypeError",
+        "msg": "get_measurement_dicts() missing 1 required positional argument: 'depth'",
+        "args": [
+          "list(len=1, [ExpectationMP(expval(Z(0)))])",
+          "TreeTraversalStack(<pennylane.devices.qubit.simulate.TreeTraversalStack object at 0x00000)"
+        ]
+      },
+      {
+        "exc_type": "TypeError",
+        "msg": "get_measurement_dicts() missing 1 required positional argument: 'depth'",
+        "args": [
+          "list(len=1, [ExpectationMP(expval(Z(0)))])",
+          "TreeTraversalStack(<pennylane.devices.qubit.simulate.TreeTraversalStack object at 0x00000)"
+        ]
+      },
+      {
+        "exc_type": "TypeError",
+        "msg": "get_measurement_dicts() missing 1 required positional argument: 'depth'",
+        "args": [
+          "list(len=1, [ExpectationMP(expval(Z(0)))])",
+          "TreeTraversalStack(<pennylane.devices.qubit.simulate.TreeTraversalStack object at 0x00000)"
+        ]
+      },
+      {
+        "exc_type": "TypeError",
+        "msg": "get_measurement_dicts() missing 1 required positional argument: 'depth'",
+        "args": [
+          "list(len=1, [ExpectationMP(expval(Z(0)))])",
+          "TreeTraversalStack(<pennylane.devices.qubit.simulate.TreeTraversalStack object at 0x00000)"
+        ]
+      }
+    ],
+    "update_mcm_samples": [
+      {
+        "exc_type": "AttributeError",
+        "msg": "'dict' object has no attribute 'size'",
+        "args": [
+          "dict(len=0, keys=[])",
+          "dict(len=1, keys=[0])",
+          "0"
+        ]
+      },
+      {
+        "exc_type": "AttributeError",
+        "msg": "'dict' object has no attribute 'size'",
+        "args": [
+          "dict(len=0, keys=[])",
+          "dict(len=1, keys=[0])",
+          "0"
+        ]
+      }
+    ],
+    "combine_measurements": [
+      {
+        "exc_type": "AttributeError",
+        "msg": "'float' object has no attribute 'values'",
+        "args": [
+          "list(len=1, [ExpectationMP(expval(Z(0)))])",
+          "list(len=0, [])",
+          "dict(len=0, keys=[])"
+        ]
+      },
+      {
+        "exc_type": "AttributeError",
+        "msg": "'float' object has no attribute 'values'",
+        "args": [
+          "list(len=1, [ExpectationMP(expval(Z(0)))])",
+          "list(len=0, [])",
+          "dict(len=0, keys=[])"
+        ]
+      },
+      {
+        "exc_type": "AttributeError",
+        "msg": "'float' object has no attribute 'values'",
+        "args": [
+          "list(len=1, [ExpectationMP(expval(Z(0)))])",
+          "list(len=0, [])",
+          "dict(len=0, keys=[])"
+        ]
+      },
+      {
+        "exc_type": "AttributeError",
+        "msg": "'float' object has no attribute 'values'",
+        "args": [
+          "list(len=2, [ExpectationMP(expval(Z(0))), ProbabilityMP(probs(wires=[0]))])",
+          "list(len=1, [ndarray(shape=(2,), norm=0.7616, imag_ratio=0)])",
+          "dict(len=0, keys=[])"
+        ]
+      }
+    ],
+    "simulate_tree_mcm": [
+      {
+        "exc_type": "AttributeError",
+        "msg": "'MeasurementValue' object has no attribute 'data'",
+        "args": [
+          "QuantumScript(n_wires=1, n_ops=2, ops=['Hadamard', 'MeasurementValue'])"
+        ]
+      },
+      {
+        "exc_type": "IndexError",
+        "msg": "list index out of range",
+        "args": [
+          "QuantumScript(n_wires=1, n_ops=2, ops=['Hadamard', 'MeasurementValue'])"
+        ]
+      }
+    ],
+    "TreeTraversalStack.any_is_empty": [
+      {
+        "exc_type": "IndexError",
+        "msg": "list index out of range",
+        "args": [
+          "TreeTraversalStack(<pennylane.devices.qubit.simulate.TreeTraversalStack object at 0x00000)",
+          "1"
+        ]
+      }
+    ]
+  },
+  "base_cov_pct": 81.66,
+  "base_meta": {
+    "api_calls": 8,
+    "max_calls": 8,
+    "input_tokens": 37948,
+    "output_tokens": 38474,
+    "total_tokens": 76422,
+    "base_tokens": 76422,
+    "p3_tokens": 0,
+    "llm_error_count": 0,
+    "gen_wall_sec": 735.61,
+    "base_wall_sec": 735.61,
+    "p3_wall_sec": 0.0,
+    "diag_probe_wall_sec": 0.0,
+    "returned_models": [
+      "DeepSeek"
+    ],
+    "base_line_cov_pct": 81.66
+  }
+}

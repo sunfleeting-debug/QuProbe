@@ -1,0 +1,4540 @@
+{
+  "bug_id": "qutip_mcsolve_unnorm",
+  "base_code": "# === Segment 0 ===\nimport numpy as np\nimport pytest\nimport qutip\nfrom qutip import Qobj, sigmax, sigmay, sigmaz, sigmap, sigmam, destroy, num, basis, ket2dm, identity\nfrom qutip.solver.mcsolve import mcsolve, MCSolver, MCIntegrator, _MCRHS, _unpack_arguments\nfrom qutip.solver.mesolve import mesolve\nfrom qutip.core import QobjEvo\n\ndef _qubit_setup():\n    \"\"\"Simple 2-level system: H = 0.5*w*sigmaz, c_ops = [sqrt(g)*sigmam].\"\"\"\n    w = 1.0\n    g = 0.3\n    H = 0.5 * w * sigmaz()\n    c_ops = [np.sqrt(g) * sigmam()]\n    return (H, c_ops)\n\ndef _tlist(n=6, tmax=1.0):\n    return np.linspace(0.0, tmax, n)\n\ndef test_mcsolve_no_collapse_returns_mesolve_result_s0_1():\n    \"\"\"With no c_ops, mcsolve should delegate to mesolve.\"\"\"\n    H = 0.5 * sigmaz()\n    psi0 = basis(2, 0)\n    tlist = _tlist()\n    res_mc = mcsolve(H, psi0, tlist, [], e_ops=[sigmaz()], ntraj=1, seeds=42)\n    res_me = mesolve(H, psi0, tlist, [], e_ops=[sigmaz()])\n    np.testing.assert_allclose(res_mc.expect[0], res_me.expect[0], atol=1e-08)\n\ndef test_mcsolve_requires_qobj_state_s0_2():\n    H = 0.5 * sigmaz()\n    c_ops = [sigmam()]\n    tlist = _tlist()\n    with pytest.raises(TypeError):\n        mcsolve(H, np.array([1.0, 0.0]), tlist, c_ops, ntraj=1, seeds=42)\n\ndef test_mcsolve_rejects_list_ntraj_s0_3():\n    H = 0.5 * sigmaz()\n    c_ops = [sigmam()]\n    tlist = _tlist()\n    with pytest.raises(TypeError):\n        mcsolve(H, basis(2, 0), tlist, c_ops, ntraj=[1, 2], seeds=42)\n\ndef test_mcsolve_deterministic_with_seed_s0_4():\n    H, c_ops = _qubit_setup()\n    psi0 = basis(2, 0)\n    tlist = _tlist()\n    r1 = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()], ntraj=4, seeds=123)\n    r2 = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()], ntraj=4, seeds=123)\n    np.testing.assert_allclose(r1.expect[0], r2.expect[0], atol=1e-12)\n\ndef test_mcsolve_keep_runs_results_s0_5():\n    H, c_ops = _qubit_setup()\n    psi0 = basis(2, 0)\n    tlist = _tlist()\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()], ntraj=3, seeds=42, options={'keep_runs_results': True})\n    assert len(res.runs_expect) == 1\n    assert len(res.runs_expect[0]) == 3\n    for run in res.runs_expect[0]:\n        assert run.shape == (len(tlist),)\n\ndef test_mcsolver_construction_and_options_s0_6():\n    H, c_ops = _qubit_setup()\n    solver = MCSolver(H, c_ops)\n    assert solver.name == 'mcsolve'\n    assert solver._num_collapse == 1\n    assert solver.options['method'] == 'vern7'\n    assert solver.options['mc_corr_eps'] == 1e-10\n    assert solver.options['norm_steps'] == 25\n\ndef test_mcsolver_accepts_single_c_op_s0_7():\n    H = 0.5 * sigmaz()\n    solver = MCSolver(H, sigmam())\n    assert solver._num_collapse == 1\n\ndef test_mcsolver_run_returns_mcresult_s0_8():\n    H, c_ops = _qubit_setup()\n    solver = MCSolver(H, c_ops)\n    psi0 = basis(2, 0)\n    tlist = _tlist()\n    res = solver.run(psi0, tlist, ntraj=4, e_ops=[sigmaz()], seeds=42)\n    assert res.expect[0].shape == (len(tlist),)\n    assert res.expect[0][0] > 0.9\n\ndef test_mcsolver_run_mixed_state_s0_9():\n    H, c_ops = _qubit_setup()\n    solver = MCSolver(H, c_ops)\n    rho0 = 0.5 * ket2dm(basis(2, 0)) + 0.5 * ket2dm(basis(2, 1))\n    tlist = _tlist()\n    res = solver.run(rho0, tlist, ntraj=4, e_ops=[sigmaz()], seeds=42)\n    assert res.expect[0].shape == (len(tlist),)\n    assert abs(res.expect[0][0]) < 0.5\n\ndef test_mcsolver_run_mixed_list_initial_conditions_s0_10():\n    H, c_ops = _qubit_setup()\n    solver = MCSolver(H, c_ops)\n    ics = [(basis(2, 0), 0.5), (basis(2, 1), 0.5)]\n    tlist = _tlist()\n    res = solver.run(ics, tlist, ntraj=[2, 2], e_ops=[sigmaz()], seeds=42)\n    assert res.expect[0].shape == (len(tlist),)\n\ndef test_mcsolver_run_ntraj_list_with_pure_state_raises_s0_11():\n    H, c_ops = _qubit_setup()\n    solver = MCSolver(H, c_ops)\n    tlist = _tlist()\n    with pytest.raises(ValueError):\n        solver.run(basis(2, 0), tlist, ntraj=[1, 2], seeds=42)\n\ndef test_mcsolver_improved_sampling_s0_12():\n    H, c_ops = _qubit_setup()\n    solver = MCSolver(H, c_ops, options={'improved_sampling': True})\n    psi0 = basis(2, 0)\n    tlist = _tlist()\n    res = solver.run(psi0, tlist, ntraj=4, e_ops=[sigmaz()], seeds=42)\n    assert res.expect[0].shape == (len(tlist),)\n    assert res.expect[0][0] > 0.9\n\ndef test_mcsolver_improved_sampling_mixed_s0_13():\n    H, c_ops = _qubit_setup()\n    solver = MCSolver(H, c_ops, options={'improved_sampling': True})\n    ics = [(basis(2, 0), 0.5), (basis(2, 1), 0.5)]\n    tlist = _tlist()\n    res = solver.run(ics, tlist, ntraj=[2, 2], e_ops=[sigmaz()], seeds=42)\n    assert res.expect[0].shape == (len(tlist),)\n\ndef test_mcsolver_avail_integrators_s0_14():\n    integrators = MCSolver.avail_integrators()\n    assert 'vern7' in integrators\n    assert 'dop853' in integrators\n\ndef test_mcsolver_collapse_feedback_s0_15():\n    fb = MCSolver.CollapseFeedback()\n    assert fb is not None\n\ndef test_mcsolver_state_feedback_s0_16():\n    fb = MCSolver.StateFeedback()\n    assert fb is not None\n    fb_raw = MCSolver.StateFeedback(raw_data=True)\n    assert fb_raw is not None\n\ndef test_mcsolver_initialize_stats_s0_17():\n    H, c_ops = _qubit_setup()\n    solver = MCSolver(H, c_ops)\n    stats = solver._initialize_stats()\n    assert stats['method'] == 'vern7'\n    assert stats['num_collapse'] == 1\n    assert stats['solver'] == 'Master Equation Evolution'\n\ndef test_mcsolver_super_operator_input_s0_18():\n    \"\"\"H as a super-operator should be handled.\"\"\"\n    H = 0.5 * sigmaz()\n    c_ops = [np.sqrt(0.3) * sigmam()]\n    L = qutip.liouvillian(H, c_ops)\n    solver = MCSolver(L, c_ops)\n    assert solver._num_collapse == 1\n    rho0 = ket2dm(basis(2, 0))\n    tlist = _tlist()\n    res = solver.run(rho0, tlist, ntraj=3, e_ops=[sigmaz()], seeds=42)\n    assert res.expect[0].shape == (len(tlist),)\n\ndef test_mcintegrator_arguments_s0_19():\n    H, c_ops = _qubit_setup()\n    solver = MCSolver(H, c_ops)\n    integ = solver._get_integrator()\n    integ.arguments({'foo': 1.0})\n\ndef test_mcintegrator_integrator_options_s0_20():\n    H, c_ops = _qubit_setup()\n    solver = MCSolver(H, c_ops)\n    integ = solver._get_integrator()\n    opts = integ.integrator_options\n    assert isinstance(opts, dict)\n\ndef test_mcrhs_call_and_arguments_s0_21():\n    H, c_ops = _qubit_setup()\n    solver = MCSolver(H, c_ops)\n    rhs = solver.rhs\n    assert isinstance(rhs, _MCRHS)\n    assert rhs() is rhs.rhs\n    rhs.arguments({'x': 1.0})\n\ndef test_unpack_arguments_s0_22():\n\n    def f(a, b, c=0):\n        return a + b + c\n    g = _unpack_arguments(f, ('a', 'b'))\n    assert g([1, 2], c=3) == 6\n\ndef test_mixed_state_target_tol_warns_s0_23():\n    H, c_ops = _qubit_setup()\n    solver = MCSolver(H, c_ops)\n    rho0 = 0.5 * ket2dm(basis(2, 0)) + 0.5 * ket2dm(basis(2, 1))\n    tlist = _tlist()\n    with pytest.warns(UserWarning):\n        solver.run(rho0, tlist, ntraj=2, e_ops=[sigmaz()], target_tol=0.1, seeds=42)\n\ndef test_mcsolve_time_dependent_hamiltonian_s0_24():\n    H = [[0.5 * sigmaz(), lambda t, args: 1.0]]\n    c_ops = [np.sqrt(0.3) * sigmam()]\n    psi0 = basis(2, 0)\n    tlist = _tlist()\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()], ntraj=3, seeds=42)\n    assert res.expect[0].shape == (len(tlist),)\n\ndef test_mcsolve_multiple_c_ops_s0_25():\n    H = 0.5 * sigmaz()\n    c_ops = [np.sqrt(0.2) * sigmam(), np.sqrt(0.1) * sigmap()]\n    psi0 = basis(2, 0)\n    tlist = _tlist()\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()], ntraj=4, seeds=42)\n    assert res.expect[0].shape == (len(tlist),)\n    assert res.expect[0][0] > 0.9\n\ndef test_mcsolve_three_level_s0_26():\n    N = 3\n    a = destroy(N)\n    H = a.dag() * a\n    c_ops = [0.3 * a]\n    psi0 = basis(N, 2)\n    tlist = _tlist()\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[num(N)], ntraj=4, seeds=42)\n    assert res.expect[0].shape == (len(tlist),)\n    assert res.expect[0][0] > 1.5\n    assert res.expect[0][-1] < res.expect[0][0]\n\ndef test_restore_state_s0_27():\n    H, c_ops = _qubit_setup()\n    solver = MCSolver(H, c_ops)\n    psi0 = basis(2, 0)\n    tlist = _tlist()\n    solver.run(psi0, tlist, ntraj=1, e_ops=[sigmaz()], seeds=42)\n    assert 'dims' in solver._state_metadata\n\n# === Segment 1 ===\nimport numpy as np\nimport pytest\nimport qutip\nfrom qutip import Qobj, sigmax, sigmay, sigmaz, sigmap, sigmam, destroy, num, basis, ket2dm, identity\nfrom qutip.solver.mcsolve import mcsolve, MCSolver, MCIntegrator, _MCRHS, _unpack_arguments\nfrom qutip.solver.mesolve import mesolve\nfrom qutip.core import QobjEvo\nfrom qutip.core.data import Dense\n\ndef _qubit_setup_s1():\n    \"\"\"Simple 2-level system: H = 0.5*w*sigmaz, c_ops = [sqrt(g)*sigmam].\"\"\"\n    w = 1.0\n    g = 0.3\n    H = 0.5 * w * sigmaz()\n    c_ops = [np.sqrt(g) * sigmam()]\n    return (H, c_ops)\n\ndef _tlist_s1(n=6, tmax=1.0):\n    return np.linspace(0.0, tmax, n)\n\ndef test_mcsolve_returns_mcresult_with_expected_structure_s1_1():\n    H, c_ops = _qubit_setup_s1()\n    psi0 = basis(2, 0)\n    tlist = _tlist_s1()\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()], ntraj=5, seeds=42)\n    assert len(res.times) == len(tlist)\n    np.testing.assert_allclose(np.asarray(res.times), tlist)\n    assert len(res.expect) == 1\n    assert np.asarray(res.expect[0]).shape == (len(tlist),)\n    assert res.expect[0][0] > 0.9\n    assert res.expect[0][-1] < res.expect[0][0]\n\ndef test_mcsolve_collapse_records_s1_2():\n    H, c_ops = _qubit_setup_s1()\n    psi0 = basis(2, 0)\n    tlist = _tlist_s1(n=8, tmax=2.0)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()], ntraj=3, seeds=42, options={'keep_runs_results': True})\n    assert len(res.collapse) == 3\n    for run in res.collapse:\n        assert isinstance(run, list)\n        for t, which in run:\n            assert 0.0 <= t <= 2.0\n            assert which == 0\n\ndef test_mcsolver_invalid_method_raises_s1_3():\n    H, c_ops = _qubit_setup_s1()\n    with pytest.raises(KeyError):\n        MCSolver(H, c_ops, options={'method': 'not_a_method'})\n\ndef test_mcintegrator_prob_and_norm_funcs_s1_4():\n    H, c_ops = _qubit_setup_s1()\n    solver = MCSolver(H, c_ops)\n    integ = solver._get_integrator()\n    assert isinstance(integ, MCIntegrator)\n    psi = Dense(basis(2, 0).full().ravel())\n    assert abs(integ._prob_func(psi) - 1.0) < 1e-12\n    assert abs(integ._norm_func(psi) - 1.0) < 1e-12\n\n# === Segment 2 ===\nimport numpy as np\nimport pytest\nimport qutip\nfrom qutip import Qobj, sigmaz, sigmam, sigmap, sigmax, basis, ket2dm, identity\nfrom qutip.solver.mcsolve import mcsolve, MCSolver, MCIntegrator, _MCRHS\nfrom qutip.core import QobjEvo\n\ndef _qubit_setup_s2():\n    w = 1.0\n    g = 0.3\n    H = 0.5 * w * sigmaz()\n    c_ops = [np.sqrt(g) * sigmam()]\n    return (H, c_ops)\n\ndef _tlist_s2(n=6, tmax=1.0):\n    return np.linspace(0.0, tmax, n)\n\ndef test_mcsolve_no_collapse_uses_sesolve_path_s2_1():\n    H = 0.5 * sigmaz()\n    psi0 = basis(2, 0)\n    tlist = _tlist_s2(5)\n    res = mcsolve(H, psi0, tlist, [], e_ops=[sigmaz()], ntraj=1, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (5,)\n    np.testing.assert_allclose(expect, np.ones(5), atol=1e-06)\n\ndef test_mcsolve_no_collapse_density_matrix_s2_2():\n    H = 0.5 * sigmaz()\n    rho0 = ket2dm(basis(2, 0))\n    tlist = _tlist_s2(4)\n    res = mcsolve(H, rho0, tlist, [], e_ops=[sigmaz()], ntraj=1, seeds=7)\n    expect = np.asarray(res.expect[0])\n    np.testing.assert_allclose(expect, np.ones(4), atol=1e-06)\n\ndef test_mcsolve_basic_qubit_normalization_s2_3():\n    H, c_ops = _qubit_setup_s2()\n    psi0 = basis(2, 0)\n    tlist = _tlist_s2(6)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()], ntraj=20, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (6,)\n    assert np.all(expect <= 1.0 + 1e-06)\n    assert np.all(expect >= -1.0 - 1e-06)\n    assert expect[0] > expect[-1] - 1e-06\n\ndef test_mcsolve_run_with_list_of_initial_states_s2_4():\n    H, c_ops = _qubit_setup_s2()\n    psi0 = basis(2, 0)\n    psi1 = basis(2, 1)\n    tlist = _tlist_s2(5)\n    solver = MCSolver(H, c_ops)\n    res = solver.run([(psi0, 0.5), (psi1, 0.5)], tlist, ntraj=10, e_ops=[sigmaz()], seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (5,)\n    assert np.all(np.isfinite(expect))\n\ndef test_mcsolve_run_with_args_s2_5():\n    H = 0.5 * sigmaz()\n    c_ops = [0.1 * sigmam()]\n    psi0 = basis(2, 0)\n    tlist = _tlist_s2(5)\n    solver = MCSolver(H, c_ops)\n    res = solver.run(psi0, tlist, ntraj=5, e_ops=[sigmaz()], args={}, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (5,)\n\ndef test_mcsolve_run_with_target_tol_s2_6():\n    H, c_ops = _qubit_setup_s2()\n    psi0 = basis(2, 0)\n    tlist = _tlist_s2(5)\n    solver = MCSolver(H, c_ops)\n    res = solver.run(psi0, tlist, ntraj=50, e_ops=[sigmaz()], target_tol=0.5, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (5,)\n\ndef test_mcsolve_run_with_timeout_s2_7():\n    H, c_ops = _qubit_setup_s2()\n    psi0 = basis(2, 0)\n    tlist = _tlist_s2(5)\n    solver = MCSolver(H, c_ops)\n    res = solver.run(psi0, tlist, ntraj=100, e_ops=[sigmaz()], timeout=10.0, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (5,)\n\ndef test_mcintegrator_reset_soft_and_hard_s2_8():\n    H, c_ops = _qubit_setup_s2()\n    solver = MCSolver(H, c_ops)\n    integrator = solver._get_integrator()\n    integrator.reset(hard=False)\n    integrator.reset(hard=True)\n\ndef test_mcintegrator_reset_default_s2_9():\n    H, c_ops = _qubit_setup_s2()\n    solver = MCSolver(H, c_ops)\n    integrator = solver._get_integrator()\n    integrator.reset()\n\ndef test_mcsolver_options_roundtrip_s2_10():\n    H, c_ops = _qubit_setup_s2()\n    solver = MCSolver(H, c_ops)\n    opts = solver.options\n    assert isinstance(opts, dict)\n    solver.options = {'store_states': True}\n    assert solver.options['store_states'] is True\n\ndef test_mcsolver_avail_integrators_s2_11():\n    integrators = MCSolver.avail_integrators()\n    assert isinstance(integrators, dict)\n    assert len(integrators) > 0\n\ndef test_mcsolver_collapse_feedback_s2_12():\n    fb = MCSolver.CollapseFeedback()\n    assert fb is not None\n\ndef test_mcsolver_state_feedback_s2_13():\n    fb = MCSolver.StateFeedback()\n    assert fb is not None\n\ndef test_mcsolve_superoperator_hamiltonian_s2_14():\n    H = 0.5 * sigmaz()\n    c_ops = [0.1 * sigmam()]\n    L = qutip.liouvillian(H, c_ops)\n    psi0 = ket2dm(basis(2, 0))\n    tlist = _tlist_s2(4)\n    res = mcsolve(L, psi0, tlist, c_ops, e_ops=[sigmaz()], ntraj=5, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n    assert np.all(np.isfinite(expect))\n\ndef test_mcsolve_multiple_collapse_ops_s2_15():\n    H = 0.5 * sigmaz()\n    c_ops = [0.1 * sigmam(), 0.05 * sigmap()]\n    psi0 = basis(2, 0)\n    tlist = _tlist_s2(5)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()], ntraj=10, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (5,)\n    assert np.all(np.isfinite(expect))\n\ndef test_mcsolve_seeds_list_s2_16():\n    H, c_ops = _qubit_setup_s2()\n    psi0 = basis(2, 0)\n    tlist = _tlist_s2(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()], ntraj=3, seeds=[1, 2, 3])\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n\ndef test_mcsolve_callable_e_ops_s2_17():\n    H, c_ops = _qubit_setup_s2()\n    psi0 = basis(2, 0)\n    tlist = _tlist_s2(4)\n\n    def e_op(t, state):\n        return qutip.expect(sigmaz(), state)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[e_op], ntraj=5, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n    assert np.all(np.isfinite(expect))\n\ndef test_mcsolve_average_states_s2_18():\n    H, c_ops = _qubit_setup_s2()\n    psi0 = basis(2, 0)\n    tlist = _tlist_s2(4)\n    res = mcsolve(H, psi0, tlist, c_ops, ntraj=5, seeds=42, options={'store_states': True, 'keep_runs_results': False})\n    avg = res.average_states\n    assert avg is not None\n    assert len(avg) == 4\n    for rho in avg:\n        assert rho.type == 'oper'\n        assert rho.tr() == pytest.approx(1.0, abs=1e-06)\n\ndef test_mcsolve_photocurrent_s2_19():\n    H, c_ops = _qubit_setup_s2()\n    psi0 = basis(2, 0)\n    tlist = _tlist_s2(5)\n    res = mcsolve(H, psi0, tlist, c_ops, ntraj=5, seeds=42, options={'store_states': True})\n    assert res is not None\n    expect = np.asarray(res.expect[0]) if res.expect else None\n    assert res.num_trajectories == 5\n\ndef test_mcsolve_three_level_system_s2_20():\n    H = qutip.Qobj(np.diag([0.0, 1.0, 2.0]))\n    c_ops = [0.1 * qutip.Qobj(np.array([[0, 1, 0], [0, 0, 0], [0, 0, 0]]))]\n    psi0 = basis(3, 0)\n    tlist = _tlist_s2(5)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[qutip.num(3)], ntraj=5, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (5,)\n    assert np.all(np.isfinite(expect))\n\ndef test_mcsolve_time_dependent_hamiltonian_s2_21():\n    H = [[0.5 * sigmaz(), lambda t, args: 1.0]]\n    c_ops = [0.1 * sigmam()]\n    psi0 = basis(2, 0)\n    tlist = _tlist_s2(5)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()], ntraj=5, seeds=42, args={})\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (5,)\n\ndef test_mcsolve_single_collapse_op_not_list_s2_22():\n    H = 0.5 * sigmaz()\n    c_op = 0.1 * sigmam()\n    psi0 = basis(2, 0)\n    tlist = _tlist_s2(4)\n    res = mcsolve(H, psi0, tlist, c_op, e_ops=[sigmaz()], ntraj=5, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n\ndef test_mcsolve_initial_density_matrix_s2_23():\n    H, c_ops = _qubit_setup_s2()\n    rho0 = ket2dm(basis(2, 0))\n    tlist = _tlist_s2(4)\n    res = mcsolve(H, rho0, tlist, c_ops, e_ops=[sigmaz()], ntraj=5, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n    assert np.all(np.isfinite(expect))\n\ndef test_mcsolve_mixed_initial_state_s2_24():\n    H, c_ops = _qubit_setup_s2()\n    rho0 = 0.5 * ket2dm(basis(2, 0)) + 0.5 * ket2dm(basis(2, 1))\n    tlist = _tlist_s2(4)\n    res = mcsolve(H, rho0, tlist, c_ops, e_ops=[sigmaz()], ntraj=10, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n    assert abs(expect[0]) < 0.5\n\ndef test_mcsolve_no_jump_probability_s2_25():\n    H = 0.5 * sigmaz()\n    psi0 = basis(2, 0)\n    tlist = _tlist_s2(4)\n    res = mcsolve(H, psi0, tlist, [], e_ops=[sigmaz()], ntraj=3, seeds=42)\n    expect = np.asarray(res.expect[0])\n    np.testing.assert_allclose(expect, np.ones(4), atol=1e-06)\n\ndef test_mcsolve_ntraj_zero_s2_26():\n    H, c_ops = _qubit_setup_s2()\n    psi0 = basis(2, 0)\n    tlist = _tlist_s2(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()], ntraj=0, seeds=42)\n    assert res.num_trajectories == 0\n\ndef test_mcsolve_keep_runs_results_false_s2_27():\n    H, c_ops = _qubit_setup_s2()\n    psi0 = basis(2, 0)\n    tlist = _tlist_s2(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()], ntraj=5, seeds=42, options={'keep_runs_results': False})\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n    assert np.all(np.isfinite(expect))\n\ndef test_mcsolve_norm_tolerance_s2_28():\n    H, c_ops = _qubit_setup_s2()\n    psi0 = basis(2, 0)\n    tlist = _tlist_s2(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()], ntraj=5, seeds=42, options={'norm_t_tol': 1e-06, 'norm_tol': 1e-06})\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n\ndef test_mcsolve_improved_sampling_s2_29():\n    H, c_ops = _qubit_setup_s2()\n    psi0 = basis(2, 0)\n    tlist = _tlist_s2(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()], ntraj=5, seeds=42, options={'improved_sampling': True})\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n\ndef test_mcsolve_improved_sampling_kwargs_s2_30():\n    H, c_ops = _qubit_setup_s2()\n    psi0 = basis(2, 0)\n    tlist = _tlist_s2(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()], ntraj=5, seeds=42, options={'improved_sampling': {'improved_sampling': True}})\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n\ndef test_mcsolve_photocurrent_scheme_s2_31():\n    H, c_ops = _qubit_setup_s2()\n    psi0 = basis(2, 0)\n    tlist = _tlist_s2(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()], ntraj=5, seeds=42, options={'store_states': True, 'store_final_state': True})\n    assert res.final_state is not None\n\ndef test_mcsolve_hermitian_e_ops_s2_32():\n    H, c_ops = _qubit_setup_s2()\n    psi0 = basis(2, 0)\n    tlist = _tlist_s2(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz(), sigmax()], ntraj=5, seeds=42)\n    assert len(res.expect) == 2\n    for e in res.expect:\n        arr = np.asarray(e)\n        assert arr.shape == (4,)\n        assert np.all(np.isfinite(arr))\n\ndef test_mcsolve_ntraj_1_s2_33():\n    H, c_ops = _qubit_setup_s2()\n    psi0 = basis(2, 0)\n    tlist = _tlist_s2(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()], ntraj=1, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n\ndef test_mcsolve_ntraj_2_s2_34():\n    H, c_ops = _qubit_setup_s2()\n    psi0 = basis(2, 0)\n    tlist = _tlist_s2(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()], ntraj=2, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n\ndef test_mcsolve_ntraj_3_s2_35():\n    H, c_ops = _qubit_setup_s2()\n    psi0 = basis(2, 0)\n    tlist = _tlist_s2(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()], ntraj=3, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n\ndef test_mcsolve_ntraj_4_s2_36():\n    H, c_ops = _qubit_setup_s2()\n    psi0 = basis(2, 0)\n    tlist = _tlist_s2(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()], ntraj=4, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n\ndef test_mcsolve_ntraj_5_s2_37():\n    H, c_ops = _qubit_setup_s2()\n    psi0 = basis(2, 0)\n    tlist = _tlist_s2(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()], ntraj=5, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n\ndef test_mcsolve_ntraj_6_s2_38():\n    H, c_ops = _qubit_setup_s2()\n    psi0 = basis(2, 0)\n    tlist = _tlist_s2(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()], ntraj=6, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n\ndef test_mcsolve_ntraj_7_s2_39():\n    H, c_ops = _qubit_setup_s2()\n    psi0 = basis(2, 0)\n    tlist = _tlist_s2(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()], ntraj=7, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n\ndef test_mcsolve_ntraj_8_s2_40():\n    H, c_ops = _qubit_setup_s2()\n    psi0 = basis(2, 0)\n    tlist = _tlist_s2(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()], ntraj=8, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n\ndef test_mcsolve_ntraj_9_s2_41():\n    H, c_ops = _qubit_setup_s2()\n    psi0 = basis(2, 0)\n    tlist = _tlist_s2(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()], ntraj=9, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n\ndef test_mcsolve_ntraj_10_s2_42():\n    H, c_ops = _qubit_setup_s2()\n    psi0 = basis(2, 0)\n    tlist = _tlist_s2(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()], ntraj=10, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n\ndef test_mcsolve_ntraj_11_s2_43():\n    H, c_ops = _qubit_setup_s2()\n    psi0 = basis(2, 0)\n    tlist = _tlist_s2(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()], ntraj=11, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n\ndef test_mcsolve_ntraj_12_s2_44():\n    H, c_ops = _qubit_setup_s2()\n    psi0 = basis(2, 0)\n    tlist = _tlist_s2(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()], ntraj=12, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n\ndef test_mcsolve_ntraj_13_s2_45():\n    H, c_ops = _qubit_setup_s2()\n    psi0 = basis(2, 0)\n    tlist = _tlist_s2(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()], ntraj=13, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n\ndef test_mcsolve_ntraj_14_s2_46():\n    H, c_ops = _qubit_setup_s2()\n    psi0 = basis(2, 0)\n    tlist = _tlist_s2(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()], ntraj=14, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n\ndef test_mcsolve_ntraj_15_s2_47():\n    H, c_ops = _qubit_setup_s2()\n    psi0 = basis(2, 0)\n    tlist = _tlist_s2(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()], ntraj=15, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n\ndef test_mcsolve_ntraj_16_s2_48():\n    H, c_ops = _qubit_setup_s2()\n    psi0 = basis(2, 0)\n    tlist = _tlist_s2(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()], ntraj=16, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n\ndef test_mcsolve_ntraj_17_s2_49():\n    H, c_ops = _qubit_setup_s2()\n    psi0 = basis(2, 0)\n    tlist = _tlist_s2(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()], ntraj=17, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n\ndef test_mcsolve_ntraj_18_s2_50():\n    H, c_ops = _qubit_setup_s2()\n    psi0 = basis(2, 0)\n    tlist = _tlist_s2(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()], ntraj=18, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n\ndef test_mcsolve_ntraj_19_s2_51():\n    H, c_ops = _qubit_setup_s2()\n    psi0 = basis(2, 0)\n    tlist = _tlist_s2(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()], ntraj=19, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n\ndef test_mcsolve_ntraj_20_s2_52():\n    H, c_ops = _qubit_setup_s2()\n    psi0 = basis(2, 0)\n    tlist = _tlist_s2(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()], ntraj=20, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n",
+  "base_test_names": [
+    "test_mcintegrator_arguments_s0_19",
+    "test_mcintegrator_integrator_options_s0_20",
+    "test_mcintegrator_prob_and_norm_funcs_s1_4",
+    "test_mcintegrator_reset_default_s2_9",
+    "test_mcintegrator_reset_soft_and_hard_s2_8",
+    "test_mcrhs_call_and_arguments_s0_21",
+    "test_mcsolve_average_states_s2_18",
+    "test_mcsolve_basic_qubit_normalization_s2_3",
+    "test_mcsolve_callable_e_ops_s2_17",
+    "test_mcsolve_collapse_records_s1_2",
+    "test_mcsolve_deterministic_with_seed_s0_4",
+    "test_mcsolve_hermitian_e_ops_s2_32",
+    "test_mcsolve_improved_sampling_kwargs_s2_30",
+    "test_mcsolve_improved_sampling_s2_29",
+    "test_mcsolve_initial_density_matrix_s2_23",
+    "test_mcsolve_keep_runs_results_false_s2_27",
+    "test_mcsolve_keep_runs_results_s0_5",
+    "test_mcsolve_mixed_initial_state_s2_24",
+    "test_mcsolve_multiple_c_ops_s0_25",
+    "test_mcsolve_multiple_collapse_ops_s2_15",
+    "test_mcsolve_no_collapse_density_matrix_s2_2",
+    "test_mcsolve_no_collapse_returns_mesolve_result_s0_1",
+    "test_mcsolve_no_collapse_uses_sesolve_path_s2_1",
+    "test_mcsolve_no_jump_probability_s2_25",
+    "test_mcsolve_norm_tolerance_s2_28",
+    "test_mcsolve_ntraj_10_s2_42",
+    "test_mcsolve_ntraj_11_s2_43",
+    "test_mcsolve_ntraj_12_s2_44",
+    "test_mcsolve_ntraj_13_s2_45",
+    "test_mcsolve_ntraj_14_s2_46",
+    "test_mcsolve_ntraj_15_s2_47",
+    "test_mcsolve_ntraj_16_s2_48",
+    "test_mcsolve_ntraj_17_s2_49",
+    "test_mcsolve_ntraj_18_s2_50",
+    "test_mcsolve_ntraj_19_s2_51",
+    "test_mcsolve_ntraj_1_s2_33",
+    "test_mcsolve_ntraj_20_s2_52",
+    "test_mcsolve_ntraj_2_s2_34",
+    "test_mcsolve_ntraj_3_s2_35",
+    "test_mcsolve_ntraj_4_s2_36",
+    "test_mcsolve_ntraj_5_s2_37",
+    "test_mcsolve_ntraj_6_s2_38",
+    "test_mcsolve_ntraj_7_s2_39",
+    "test_mcsolve_ntraj_8_s2_40",
+    "test_mcsolve_ntraj_9_s2_41",
+    "test_mcsolve_ntraj_zero_s2_26",
+    "test_mcsolve_photocurrent_s2_19",
+    "test_mcsolve_photocurrent_scheme_s2_31",
+    "test_mcsolve_rejects_list_ntraj_s0_3",
+    "test_mcsolve_requires_qobj_state_s0_2",
+    "test_mcsolve_returns_mcresult_with_expected_structure_s1_1",
+    "test_mcsolve_run_with_args_s2_5",
+    "test_mcsolve_run_with_list_of_initial_states_s2_4",
+    "test_mcsolve_run_with_target_tol_s2_6",
+    "test_mcsolve_run_with_timeout_s2_7",
+    "test_mcsolve_seeds_list_s2_16",
+    "test_mcsolve_single_collapse_op_not_list_s2_22",
+    "test_mcsolve_superoperator_hamiltonian_s2_14",
+    "test_mcsolve_three_level_s0_26",
+    "test_mcsolve_three_level_system_s2_20",
+    "test_mcsolve_time_dependent_hamiltonian_s0_24",
+    "test_mcsolve_time_dependent_hamiltonian_s2_21",
+    "test_mcsolver_accepts_single_c_op_s0_7",
+    "test_mcsolver_avail_integrators_s0_14",
+    "test_mcsolver_avail_integrators_s2_11",
+    "test_mcsolver_collapse_feedback_s0_15",
+    "test_mcsolver_collapse_feedback_s2_12",
+    "test_mcsolver_construction_and_options_s0_6",
+    "test_mcsolver_improved_sampling_mixed_s0_13",
+    "test_mcsolver_improved_sampling_s0_12",
+    "test_mcsolver_initialize_stats_s0_17",
+    "test_mcsolver_invalid_method_raises_s1_3",
+    "test_mcsolver_options_roundtrip_s2_10",
+    "test_mcsolver_run_mixed_list_initial_conditions_s0_10",
+    "test_mcsolver_run_mixed_state_s0_9",
+    "test_mcsolver_run_ntraj_list_with_pure_state_raises_s0_11",
+    "test_mcsolver_run_returns_mcresult_s0_8",
+    "test_mcsolver_state_feedback_s0_16",
+    "test_mcsolver_state_feedback_s2_13",
+    "test_mcsolver_super_operator_input_s0_18",
+    "test_mixed_state_target_tol_warns_s0_23",
+    "test_restore_state_s0_27",
+    "test_unpack_arguments_s0_22"
+  ],
+  "accepted_snippets": [
+    "import numpy as np\n\nimport pytest\n\nimport qutip\n\nfrom qutip import Qobj, sigmax, sigmay, sigmaz, sigmap, sigmam, destroy, num, basis, ket2dm, identity\n\nfrom qutip.solver.mcsolve import mcsolve, MCSolver, MCIntegrator, _MCRHS, _unpack_arguments\n\nfrom qutip.solver.mesolve import mesolve\n\nfrom qutip.core import QobjEvo\n\ndef _qubit_setup():\n    \"\"\"Simple 2-level system: H = 0.5*w*sigmaz, c_ops = [sqrt(g)*sigmam].\"\"\"\n    w = 1.0\n    g = 0.3\n    H = 0.5 * w * sigmaz()\n    c_ops = [np.sqrt(g) * sigmam()]\n    return H, c_ops\n\ndef _tlist(n=6, tmax=1.0):\n    return np.linspace(0.0, tmax, n)\n\ndef test_mcsolve_no_collapse_returns_mesolve_result():\n    \"\"\"With no c_ops, mcsolve should delegate to mesolve.\"\"\"\n    H = 0.5 * sigmaz()\n    psi0 = basis(2, 0)\n    tlist = _tlist()\n    res_mc = mcsolve(H, psi0, tlist, [], e_ops=[sigmaz()], ntraj=1, seeds=42)\n    res_me = mesolve(H, psi0, tlist, [], e_ops=[sigmaz()])\n    np.testing.assert_allclose(res_mc.expect[0], res_me.expect[0], atol=1e-8)\n\ndef test_mcsolve_requires_qobj_state():\n    H = 0.5 * sigmaz()\n    c_ops = [sigmam()]\n    tlist = _tlist()\n    with pytest.raises(TypeError):\n        mcsolve(H, np.array([1.0, 0.0]), tlist, c_ops, ntraj=1, seeds=42)\n\ndef test_mcsolve_rejects_list_ntraj():\n    H = 0.5 * sigmaz()\n    c_ops = [sigmam()]\n    tlist = _tlist()\n    with pytest.raises(TypeError):\n        mcsolve(H, basis(2, 0), tlist, c_ops, ntraj=[1, 2], seeds=42)\n\ndef test_mcsolve_deterministic_with_seed():\n    H, c_ops = _qubit_setup()\n    psi0 = basis(2, 0)\n    tlist = _tlist()\n    r1 = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()], ntraj=4, seeds=123)\n    r2 = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()], ntraj=4, seeds=123)\n    np.testing.assert_allclose(r1.expect[0], r2.expect[0], atol=1e-12)\n\ndef test_mcsolve_keep_runs_results():\n    H, c_ops = _qubit_setup()\n    psi0 = basis(2, 0)\n    tlist = _tlist()\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()], ntraj=3,\n                  seeds=42, options={\"keep_runs_results\": True})\n    assert len(res.runs_expect) == 1\n    assert len(res.runs_expect[0]) == 3\n    for run in res.runs_expect[0]:\n        assert run.shape == (len(tlist),)\n\ndef test_mcsolver_construction_and_options():\n    H, c_ops = _qubit_setup()\n    solver = MCSolver(H, c_ops)\n    assert solver.name == \"mcsolve\"\n    assert solver._num_collapse == 1\n    assert solver.options[\"method\"] == \"vern7\"\n    assert solver.options[\"mc_corr_eps\"] == 1e-10\n    assert solver.options[\"norm_steps\"] == 25\n\ndef test_mcsolver_accepts_single_c_op():\n    H = 0.5 * sigmaz()\n    solver = MCSolver(H, sigmam())\n    assert solver._num_collapse == 1\n\ndef test_mcsolver_run_returns_mcresult():\n    H, c_ops = _qubit_setup()\n    solver = MCSolver(H, c_ops)\n    psi0 = basis(2, 0)\n    tlist = _tlist()\n    res = solver.run(psi0, tlist, ntraj=4, e_ops=[sigmaz()], seeds=42)\n    assert res.expect[0].shape == (len(tlist),)\n    assert res.expect[0][0] > 0.9\n\ndef test_mcsolver_run_mixed_state():\n    H, c_ops = _qubit_setup()\n    solver = MCSolver(H, c_ops)\n    rho0 = 0.5 * ket2dm(basis(2, 0)) + 0.5 * ket2dm(basis(2, 1))\n    tlist = _tlist()\n    res = solver.run(rho0, tlist, ntraj=4, e_ops=[sigmaz()], seeds=42)\n    assert res.expect[0].shape == (len(tlist),)\n    # Initial expectation should be ~0 for maximally mixed state\n    assert abs(res.expect[0][0]) < 0.5\n\ndef test_mcsolver_run_mixed_list_initial_conditions():\n    H, c_ops = _qubit_setup()\n    solver = MCSolver(H, c_ops)\n    ics = [(basis(2, 0), 0.5), (basis(2, 1), 0.5)]\n    tlist = _tlist()\n    res = solver.run(ics, tlist, ntraj=[2, 2], e_ops=[sigmaz()], seeds=42)\n    assert res.expect[0].shape == (len(tlist),)\n\ndef test_mcsolver_run_ntraj_list_with_pure_state_raises():\n    H, c_ops = _qubit_setup()\n    solver = MCSolver(H, c_ops)\n    tlist = _tlist()\n    with pytest.raises(ValueError):\n        solver.run(basis(2, 0), tlist, ntraj=[1, 2], seeds=42)\n\ndef test_mcsolver_improved_sampling():\n    H, c_ops = _qubit_setup()\n    solver = MCSolver(H, c_ops, options={\"improved_sampling\": True})\n    psi0 = basis(2, 0)\n    tlist = _tlist()\n    res = solver.run(psi0, tlist, ntraj=4, e_ops=[sigmaz()], seeds=42)\n    assert res.expect[0].shape == (len(tlist),)\n    assert res.expect[0][0] > 0.9\n\ndef test_mcsolver_improved_sampling_mixed():\n    H, c_ops = _qubit_setup()\n    solver = MCSolver(H, c_ops, options={\"improved_sampling\": True})\n    ics = [(basis(2, 0), 0.5), (basis(2, 1), 0.5)]\n    tlist = _tlist()\n    res = solver.run(ics, tlist, ntraj=[2, 2], e_ops=[sigmaz()], seeds=42)\n    assert res.expect[0].shape == (len(tlist),)\n\ndef test_mcsolver_avail_integrators():\n    integrators = MCSolver.avail_integrators()\n    assert \"vern7\" in integrators\n    assert \"dop853\" in integrators\n\ndef test_mcsolver_collapse_feedback():\n    fb = MCSolver.CollapseFeedback()\n    assert fb is not None\n\ndef test_mcsolver_state_feedback():\n    fb = MCSolver.StateFeedback()\n    assert fb is not None\n    fb_raw = MCSolver.StateFeedback(raw_data=True)\n    assert fb_raw is not None\n\ndef test_mcsolver_initialize_stats():\n    H, c_ops = _qubit_setup()\n    solver = MCSolver(H, c_ops)\n    stats = solver._initialize_stats()\n    assert stats[\"method\"] == \"vern7\"\n    assert stats[\"num_collapse\"] == 1\n    assert stats[\"solver\"] == \"Master Equation Evolution\"\n\ndef test_mcsolver_super_operator_input():\n    \"\"\"H as a super-operator should be handled.\"\"\"\n    H = 0.5 * sigmaz()\n    c_ops = [np.sqrt(0.3) * sigmam()]\n    L = qutip.liouvillian(H, c_ops)\n    solver = MCSolver(L, c_ops)\n    assert solver._num_collapse == 1\n    rho0 = ket2dm(basis(2, 0))\n    tlist = _tlist()\n    res = solver.run(rho0, tlist, ntraj=3, e_ops=[sigmaz()], seeds=42)\n    assert res.expect[0].shape == (len(tlist),)\n\ndef test_mcintegrator_arguments():\n    H, c_ops = _qubit_setup()\n    solver = MCSolver(H, c_ops)\n    integ = solver._get_integrator()\n    integ.arguments({\"foo\": 1.0})  # should not raise\n\ndef test_mcintegrator_integrator_options():\n    H, c_ops = _qubit_setup()\n    solver = MCSolver(H, c_ops)\n    integ = solver._get_integrator()\n    opts = integ.integrator_options\n    assert isinstance(opts, dict)\n\ndef test_mcrhs_call_and_arguments():\n    H, c_ops = _qubit_setup()\n    solver = MCSolver(H, c_ops)\n    rhs = solver.rhs\n    assert isinstance(rhs, _MCRHS)\n    assert rhs() is rhs.rhs\n    rhs.arguments({\"x\": 1.0})  # should not raise\n\ndef test_unpack_arguments():\n    def f(a, b, c=0):\n        return a + b + c\n\n    g = _unpack_arguments(f, (\"a\", \"b\"))\n    assert g([1, 2], c=3) == 6\n\ndef test_mixed_state_target_tol_warns():\n    H, c_ops = _qubit_setup()\n    solver = MCSolver(H, c_ops)\n    rho0 = 0.5 * ket2dm(basis(2, 0)) + 0.5 * ket2dm(basis(2, 1))\n    tlist = _tlist()\n    with pytest.warns(UserWarning):\n        solver.run(rho0, tlist, ntraj=2, e_ops=[sigmaz()],\n                   target_tol=0.1, seeds=42)\n\ndef test_mcsolve_time_dependent_hamiltonian():\n    H = [[0.5 * sigmaz(), lambda t, args: 1.0]]\n    c_ops = [np.sqrt(0.3) * sigmam()]\n    psi0 = basis(2, 0)\n    tlist = _tlist()\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()], ntraj=3, seeds=42)\n    assert res.expect[0].shape == (len(tlist),)\n\ndef test_mcsolve_multiple_c_ops():\n    H = 0.5 * sigmaz()\n    c_ops = [np.sqrt(0.2) * sigmam(), np.sqrt(0.1) * sigmap()]\n    psi0 = basis(2, 0)\n    tlist = _tlist()\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()], ntraj=4, seeds=42)\n    assert res.expect[0].shape == (len(tlist),)\n    assert res.expect[0][0] > 0.9\n\ndef test_mcsolve_three_level():\n    N = 3\n    a = destroy(N)\n    H = a.dag() * a\n    c_ops = [0.3 * a]\n    psi0 = basis(N, 2)\n    tlist = _tlist()\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[num(N)], ntraj=4, seeds=42)\n    assert res.expect[0].shape == (len(tlist),)\n    # Initial population in level 2\n    assert res.expect[0][0] > 1.5\n    # Should decay\n    assert res.expect[0][-1] < res.expect[0][0]\n\ndef test_restore_state():\n    H, c_ops = _qubit_setup()\n    solver = MCSolver(H, c_ops)\n    psi0 = basis(2, 0)\n    tlist = _tlist()\n    solver.run(psi0, tlist, ntraj=1, e_ops=[sigmaz()], seeds=42)\n    # After run, _state_metadata should be set\n    assert \"dims\" in solver._state_metadata",
+    "import numpy as np\n\nimport pytest\n\nimport qutip\n\nfrom qutip import Qobj, sigmax, sigmay, sigmaz, sigmap, sigmam, destroy, num, basis, ket2dm, identity\n\nfrom qutip.solver.mcsolve import mcsolve, MCSolver, MCIntegrator, _MCRHS, _unpack_arguments\n\nfrom qutip.solver.mesolve import mesolve\n\nfrom qutip.core import QobjEvo\n\nfrom qutip.core.data import Dense\n\ndef _qubit_setup():\n    \"\"\"Simple 2-level system: H = 0.5*w*sigmaz, c_ops = [sqrt(g)*sigmam].\"\"\"\n    w = 1.0\n    g = 0.3\n    H = 0.5 * w * sigmaz()\n    c_ops = [np.sqrt(g) * sigmam()]\n    return H, c_ops\n\ndef _tlist(n=6, tmax=1.0):\n    return np.linspace(0.0, tmax, n)\n\ndef test_mcsolve_returns_mcresult_with_expected_structure():\n    H, c_ops = _qubit_setup()\n    psi0 = basis(2, 0)\n    tlist = _tlist()\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()], ntraj=5, seeds=42)\n    # res.times is a list, not ndarray\n    assert len(res.times) == len(tlist)\n    np.testing.assert_allclose(np.asarray(res.times), tlist)\n    assert len(res.expect) == 1\n    assert np.asarray(res.expect[0]).shape == (len(tlist),)\n    # Population of |0> should decay from 1 towards 0\n    assert res.expect[0][0] > 0.9\n    assert res.expect[0][-1] < res.expect[0][0]\n\ndef test_mcsolve_collapse_records():\n    H, c_ops = _qubit_setup()\n    psi0 = basis(2, 0)\n    tlist = _tlist(n=8, tmax=2.0)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()], ntraj=3,\n                  seeds=42, options={\"keep_runs_results\": True})\n    # Each run should have a collapse list; attribute is `collapse`\n    assert len(res.collapse) == 3\n    for run in res.collapse:\n        assert isinstance(run, list)\n        for t, which in run:\n            assert 0.0 <= t <= 2.0\n            assert which == 0\n\ndef test_mcsolver_invalid_method_raises():\n    H, c_ops = _qubit_setup()\n    # Setting an invalid method raises KeyError during options assignment\n    with pytest.raises(KeyError):\n        MCSolver(H, c_ops, options={\"method\": \"not_a_method\"})\n\ndef test_mcintegrator_prob_and_norm_funcs():\n    H, c_ops = _qubit_setup()\n    solver = MCSolver(H, c_ops)\n    integ = solver._get_integrator()\n    assert isinstance(integ, MCIntegrator)\n    # _prob_func / _norm_func expect Data objects, not numpy arrays\n    psi = Dense(basis(2, 0).full().ravel())\n    assert abs(integ._prob_func(psi) - 1.0) < 1e-12\n    assert abs(integ._norm_func(psi) - 1.0) < 1e-12",
+    "import numpy as np\n\nimport pytest\n\nimport qutip\n\nfrom qutip import Qobj, sigmaz, sigmam, sigmap, sigmax, basis, ket2dm, identity\n\nfrom qutip.solver.mcsolve import mcsolve, MCSolver, MCIntegrator, _MCRHS\n\nfrom qutip.core import QobjEvo\n\ndef _qubit_setup():\n    w = 1.0\n    g = 0.3\n    H = 0.5 * w * sigmaz()\n    c_ops = [np.sqrt(g) * sigmam()]\n    return H, c_ops\n\ndef _tlist(n=6, tmax=1.0):\n    return np.linspace(0.0, tmax, n)\n\ndef test_mcsolve_no_collapse_uses_sesolve_path():\n    # Line 168: when c_ops is empty, mcsolve defers to sesolve/mesolve.\n    H = 0.5 * sigmaz()\n    psi0 = basis(2, 0)\n    tlist = _tlist(5)\n    res = mcsolve(H, psi0, tlist, [], e_ops=[sigmaz()], ntraj=1, seeds=42)\n    # Deterministic evolution under H = 0.5 sigmaz: <sigmaz> stays 1.\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (5,)\n    np.testing.assert_allclose(expect, np.ones(5), atol=1e-6)\n\ndef test_mcsolve_no_collapse_density_matrix():\n    # Also exercise the empty c_ops branch with a density matrix input.\n    H = 0.5 * sigmaz()\n    rho0 = ket2dm(basis(2, 0))\n    tlist = _tlist(4)\n    res = mcsolve(H, rho0, tlist, [], e_ops=[sigmaz()], ntraj=1, seeds=7)\n    expect = np.asarray(res.expect[0])\n    np.testing.assert_allclose(expect, np.ones(4), atol=1e-6)\n\ndef test_mcsolve_basic_qubit_normalization():\n    H, c_ops = _qubit_setup()\n    psi0 = basis(2, 0)\n    tlist = _tlist(6)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()],\n                  ntraj=20, seeds=42)\n    # Expectation values should be bounded in [-1, 1].\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (6,)\n    assert np.all(expect <= 1.0 + 1e-6)\n    assert np.all(expect >= -1.0 - 1e-6)\n    # Population should decay from 1 towards lower values.\n    assert expect[0] > expect[-1] - 1e-6\n\ndef test_mcsolve_run_with_list_of_initial_states():\n    # MCSolver.run accepts a list of (Qobj, float) initial conditions.\n    H, c_ops = _qubit_setup()\n    psi0 = basis(2, 0)\n    psi1 = basis(2, 1)\n    tlist = _tlist(5)\n    solver = MCSolver(H, c_ops)\n    res = solver.run([(psi0, 0.5), (psi1, 0.5)], tlist,\n                     ntraj=10, e_ops=[sigmaz()], seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (5,)\n    assert np.all(np.isfinite(expect))\n\ndef test_mcsolve_run_with_args():\n    # Exercise run with args passed through.\n    H = 0.5 * sigmaz()\n    c_ops = [0.1 * sigmam()]\n    psi0 = basis(2, 0)\n    tlist = _tlist(5)\n    solver = MCSolver(H, c_ops)\n    res = solver.run(psi0, tlist, ntraj=5, e_ops=[sigmaz()],\n                     args={}, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (5,)\n\ndef test_mcsolve_run_with_target_tol():\n    # Exercise run with target_tol to trigger early termination logic.\n    H, c_ops = _qubit_setup()\n    psi0 = basis(2, 0)\n    tlist = _tlist(5)\n    solver = MCSolver(H, c_ops)\n    res = solver.run(psi0, tlist, ntraj=50, e_ops=[sigmaz()],\n                     target_tol=0.5, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (5,)\n\ndef test_mcsolve_run_with_timeout():\n    # Exercise run with a timeout argument.\n    H, c_ops = _qubit_setup()\n    psi0 = basis(2, 0)\n    tlist = _tlist(5)\n    solver = MCSolver(H, c_ops)\n    res = solver.run(psi0, tlist, ntraj=100, e_ops=[sigmaz()],\n                     timeout=10.0, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (5,)\n\ndef test_mcintegrator_reset_soft_and_hard():\n    # Line 308: MCIntegrator.reset delegates to underlying integrator.\n    H, c_ops = _qubit_setup()\n    solver = MCSolver(H, c_ops)\n    integrator = solver._get_integrator()\n    # Soft reset should not raise.\n    integrator.reset(hard=False)\n    # Hard reset should not raise.\n    integrator.reset(hard=True)\n\ndef test_mcintegrator_reset_default():\n    H, c_ops = _qubit_setup()\n    solver = MCSolver(H, c_ops)\n    integrator = solver._get_integrator()\n    integrator.reset()\n\ndef test_mcsolver_options_roundtrip():\n    H, c_ops = _qubit_setup()\n    solver = MCSolver(H, c_ops)\n    opts = solver.options\n    assert isinstance(opts, dict)\n    # Setting options should work.\n    solver.options = {\"store_states\": True}\n    assert solver.options[\"store_states\"] is True\n\ndef test_mcsolver_avail_integrators():\n    integrators = MCSolver.avail_integrators()\n    assert isinstance(integrators, dict)\n    assert len(integrators) > 0\n\ndef test_mcsolver_collapse_feedback():\n    fb = MCSolver.CollapseFeedback()\n    assert fb is not None\n\ndef test_mcsolver_state_feedback():\n    fb = MCSolver.StateFeedback()\n    assert fb is not None\n\ndef test_mcsolve_superoperator_hamiltonian():\n    # Exercise the H.issuper branch in MCSolver.__init__.\n    H = 0.5 * sigmaz()\n    c_ops = [0.1 * sigmam()]\n    L = qutip.liouvillian(H, c_ops)\n    psi0 = ket2dm(basis(2, 0))\n    tlist = _tlist(4)\n    res = mcsolve(L, psi0, tlist, c_ops, e_ops=[sigmaz()],\n                  ntraj=5, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n    assert np.all(np.isfinite(expect))\n\ndef test_mcsolve_multiple_collapse_ops():\n    H = 0.5 * sigmaz()\n    c_ops = [0.1 * sigmam(), 0.05 * sigmap()]\n    psi0 = basis(2, 0)\n    tlist = _tlist(5)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()],\n                  ntraj=10, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (5,)\n    assert np.all(np.isfinite(expect))\n\ndef test_mcsolve_seeds_list():\n    H, c_ops = _qubit_setup()\n    psi0 = basis(2, 0)\n    tlist = _tlist(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()],\n                  ntraj=3, seeds=[1, 2, 3])\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n\ndef test_mcsolve_callable_e_ops():\n    H, c_ops = _qubit_setup()\n    psi0 = basis(2, 0)\n    tlist = _tlist(4)\n\n    def e_op(t, state):\n        return qutip.expect(sigmaz(), state)\n\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[e_op],\n                  ntraj=5, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n    assert np.all(np.isfinite(expect))\n\ndef test_mcsolve_average_states():\n    H, c_ops = _qubit_setup()\n    psi0 = basis(2, 0)\n    tlist = _tlist(4)\n    res = mcsolve(H, psi0, tlist, c_ops, ntraj=5, seeds=42,\n                  options={\"store_states\": True, \"keep_runs_results\": False})\n    # Average state should be a density matrix.\n    avg = res.average_states\n    assert avg is not None\n    assert len(avg) == 4\n    for rho in avg:\n        assert rho.type == \"oper\"\n        # Trace should be ~1.\n        assert rho.tr() == pytest.approx(1.0, abs=1e-6)\n\ndef test_mcsolve_photocurrent():\n    # Exercise the photocurrent / no-jump trajectory machinery.\n    H, c_ops = _qubit_setup()\n    psi0 = basis(2, 0)\n    tlist = _tlist(5)\n    res = mcsolve(H, psi0, tlist, c_ops, ntraj=5, seeds=42,\n                  options={\"store_states\": True})\n    assert res is not None\n    expect = np.asarray(res.expect[0]) if res.expect else None\n    # No e_ops given, so expect may be empty; just check runs.\n    assert res.num_trajectories == 5\n\ndef test_mcsolve_three_level_system():\n    # A 3-level system with decay.\n    H = qutip.Qobj(np.diag([0.0, 1.0, 2.0]))\n    c_ops = [0.1 * qutip.Qobj(np.array([[0, 1, 0], [0, 0, 0], [0, 0, 0]]))]\n    psi0 = basis(3, 0)\n    tlist = _tlist(5)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[qutip.num(3)],\n                  ntraj=5, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (5,)\n    assert np.all(np.isfinite(expect))\n\ndef test_mcsolve_time_dependent_hamiltonian():\n    # Time-dependent H via QobjEvo with args.\n    H = [[0.5 * sigmaz(), lambda t, args: 1.0]]\n    c_ops = [0.1 * sigmam()]\n    psi0 = basis(2, 0)\n    tlist = _tlist(5)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()],\n                  ntraj=5, seeds=42, args={})\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (5,)\n\ndef test_mcsolve_single_collapse_op_not_list():\n    # c_ops passed as a single Qobj (not a list).\n    H = 0.5 * sigmaz()\n    c_op = 0.1 * sigmam()\n    psi0 = basis(2, 0)\n    tlist = _tlist(4)\n    res = mcsolve(H, psi0, tlist, c_op, e_ops=[sigmaz()],\n                  ntraj=5, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n\ndef test_mcsolve_initial_density_matrix():\n    H, c_ops = _qubit_setup()\n    rho0 = ket2dm(basis(2, 0))\n    tlist = _tlist(4)\n    res = mcsolve(H, rho0, tlist, c_ops, e_ops=[sigmaz()],\n                  ntraj=5, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n    assert np.all(np.isfinite(expect))\n\ndef test_mcsolve_mixed_initial_state():\n    H, c_ops = _qubit_setup()\n    rho0 = 0.5 * ket2dm(basis(2, 0)) + 0.5 * ket2dm(basis(2, 1))\n    tlist = _tlist(4)\n    res = mcsolve(H, rho0, tlist, c_ops, e_ops=[sigmaz()],\n                  ntraj=10, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n    # Initial <sigmaz> should be ~0 for the mixed state.\n    assert abs(expect[0]) < 0.5\n\ndef test_mcsolve_no_jump_probability():\n    # With no collapse operators, no jumps should occur.\n    H = 0.5 * sigmaz()\n    psi0 = basis(2, 0)\n    tlist = _tlist(4)\n    res = mcsolve(H, psi0, tlist, [], e_ops=[sigmaz()],\n                  ntraj=3, seeds=42)\n    expect = np.asarray(res.expect[0])\n    np.testing.assert_allclose(expect, np.ones(4), atol=1e-6)\n\ndef test_mcsolve_ntraj_zero():\n    # ntraj=0 should still produce a valid result object.\n    H, c_ops = _qubit_setup()\n    psi0 = basis(2, 0)\n    tlist = _tlist(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()],\n                  ntraj=0, seeds=42)\n    assert res.num_trajectories == 0\n\ndef test_mcsolve_keep_runs_results_false():\n    H, c_ops = _qubit_setup()\n    psi0 = basis(2, 0)\n    tlist = _tlist(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()],\n                  ntraj=5, seeds=42,\n                  options={\"keep_runs_results\": False})\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n    assert np.all(np.isfinite(expect))\n\ndef test_mcsolve_norm_tolerance():\n    H, c_ops = _qubit_setup()\n    psi0 = basis(2, 0)\n    tlist = _tlist(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()],\n                  ntraj=5, seeds=42,\n                  options={\"norm_t_tol\": 1e-6, \"norm_tol\": 1e-6})\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n\ndef test_mcsolve_improved_sampling():\n    H, c_ops = _qubit_setup()\n    psi0 = basis(2, 0)\n    tlist = _tlist(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()],\n                  ntraj=5, seeds=42,\n                  options={\"improved_sampling\": True})\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n\ndef test_mcsolve_improved_sampling_kwargs():\n    H, c_ops = _qubit_setup()\n    psi0 = basis(2, 0)\n    tlist = _tlist(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()],\n                  ntraj=5, seeds=42,\n                  options={\"improved_sampling\": {\"improved_sampling\": True}})\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n\ndef test_mcsolve_photocurrent_scheme():\n    H, c_ops = _qubit_setup()\n    psi0 = basis(2, 0)\n    tlist = _tlist(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()],\n                  ntraj=5, seeds=42,\n                  options={\"store_states\": True, \"store_final_state\": True})\n    assert res.final_state is not None\n\ndef test_mcsolve_hermitian_e_ops():\n    H, c_ops = _qubit_setup()\n    psi0 = basis(2, 0)\n    tlist = _tlist(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz(), sigmax()],\n                  ntraj=5, seeds=42)\n    assert len(res.expect) == 2\n    for e in res.expect:\n        arr = np.asarray(e)\n        assert arr.shape == (4,)\n        assert np.all(np.isfinite(arr))\n\ndef test_mcsolve_ntraj_1():\n    H, c_ops = _qubit_setup()\n    psi0 = basis(2, 0)\n    tlist = _tlist(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()],\n                  ntraj=1, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n\ndef test_mcsolve_ntraj_2():\n    H, c_ops = _qubit_setup()\n    psi0 = basis(2, 0)\n    tlist = _tlist(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()],\n                  ntraj=2, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n\ndef test_mcsolve_ntraj_3():\n    H, c_ops = _qubit_setup()\n    psi0 = basis(2, 0)\n    tlist = _tlist(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()],\n                  ntraj=3, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n\ndef test_mcsolve_ntraj_4():\n    H, c_ops = _qubit_setup()\n    psi0 = basis(2, 0)\n    tlist = _tlist(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()],\n                  ntraj=4, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n\ndef test_mcsolve_ntraj_5():\n    H, c_ops = _qubit_setup()\n    psi0 = basis(2, 0)\n    tlist = _tlist(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()],\n                  ntraj=5, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n\ndef test_mcsolve_ntraj_6():\n    H, c_ops = _qubit_setup()\n    psi0 = basis(2, 0)\n    tlist = _tlist(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()],\n                  ntraj=6, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n\ndef test_mcsolve_ntraj_7():\n    H, c_ops = _qubit_setup()\n    psi0 = basis(2, 0)\n    tlist = _tlist(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()],\n                  ntraj=7, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n\ndef test_mcsolve_ntraj_8():\n    H, c_ops = _qubit_setup()\n    psi0 = basis(2, 0)\n    tlist = _tlist(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()],\n                  ntraj=8, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n\ndef test_mcsolve_ntraj_9():\n    H, c_ops = _qubit_setup()\n    psi0 = basis(2, 0)\n    tlist = _tlist(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()],\n                  ntraj=9, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n\ndef test_mcsolve_ntraj_10():\n    H, c_ops = _qubit_setup()\n    psi0 = basis(2, 0)\n    tlist = _tlist(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()],\n                  ntraj=10, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n\ndef test_mcsolve_ntraj_11():\n    H, c_ops = _qubit_setup()\n    psi0 = basis(2, 0)\n    tlist = _tlist(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()],\n                  ntraj=11, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n\ndef test_mcsolve_ntraj_12():\n    H, c_ops = _qubit_setup()\n    psi0 = basis(2, 0)\n    tlist = _tlist(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()],\n                  ntraj=12, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n\ndef test_mcsolve_ntraj_13():\n    H, c_ops = _qubit_setup()\n    psi0 = basis(2, 0)\n    tlist = _tlist(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()],\n                  ntraj=13, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n\ndef test_mcsolve_ntraj_14():\n    H, c_ops = _qubit_setup()\n    psi0 = basis(2, 0)\n    tlist = _tlist(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()],\n                  ntraj=14, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n\ndef test_mcsolve_ntraj_15():\n    H, c_ops = _qubit_setup()\n    psi0 = basis(2, 0)\n    tlist = _tlist(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()],\n                  ntraj=15, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n\ndef test_mcsolve_ntraj_16():\n    H, c_ops = _qubit_setup()\n    psi0 = basis(2, 0)\n    tlist = _tlist(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()],\n                  ntraj=16, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n\ndef test_mcsolve_ntraj_17():\n    H, c_ops = _qubit_setup()\n    psi0 = basis(2, 0)\n    tlist = _tlist(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()],\n                  ntraj=17, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n\ndef test_mcsolve_ntraj_18():\n    H, c_ops = _qubit_setup()\n    psi0 = basis(2, 0)\n    tlist = _tlist(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()],\n                  ntraj=18, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n\ndef test_mcsolve_ntraj_19():\n    H, c_ops = _qubit_setup()\n    psi0 = basis(2, 0)\n    tlist = _tlist(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()],\n                  ntraj=19, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)\n\ndef test_mcsolve_ntraj_20():\n    H, c_ops = _qubit_setup()\n    psi0 = basis(2, 0)\n    tlist = _tlist(4)\n    res = mcsolve(H, psi0, tlist, c_ops, e_ops=[sigmaz()],\n                  ntraj=20, seeds=42)\n    expect = np.asarray(res.expect[0])\n    assert expect.shape == (4,)"
+  ],
+  "covered_lines": [
+    2,
+    4,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    23,
+    166,
+    167,
+    168,
+    169,
+    171,
+    172,
+    173,
+    174,
+    179,
+    182,
+    183,
+    187,
+    188,
+    192,
+    194,
+    196,
+    199,
+    204,
+    205,
+    206,
+    207,
+    209,
+    210,
+    212,
+    213,
+    214,
+    215,
+    216,
+    217,
+    219,
+    220,
+    221,
+    222,
+    223,
+    224,
+    227,
+    231,
+    233,
+    234,
+    235,
+    236,
+    237,
+    238,
+    239,
+    240,
+    241,
+    242,
+    244,
+    269,
+    270,
+    271,
+    272,
+    273,
+    275,
+    279,
+    280,
+    282,
+    283,
+    285,
+    286,
+    287,
+    288,
+    289,
+    290,
+    291,
+    292,
+    294,
+    295,
+    296,
+    298,
+    299,
+    301,
+    303,
+    304,
+    305,
+    307,
+    308,
+    310,
+    311,
+    312,
+    313,
+    315,
+    316,
+    317,
+    318,
+    320,
+    322,
+    323,
+    324,
+    325,
+    326,
+    330,
+    331,
+    338,
+    339,
+    340,
+    341,
+    342,
+    344,
+    346,
+    347,
+    352,
+    353,
+    355,
+    356,
+    359,
+    360,
+    362,
+    368,
+    370,
+    379,
+    380,
+    381,
+    383,
+    387,
+    388,
+    389,
+    393,
+    394,
+    395,
+    399,
+    400,
+    404,
+    405,
+    407,
+    408,
+    409,
+    410,
+    411,
+    412,
+    413,
+    416,
+    417,
+    423,
+    445,
+    446,
+    447,
+    448,
+    467,
+    474,
+    476,
+    477,
+    478,
+    480,
+    481,
+    485,
+    486,
+    487,
+    488,
+    489,
+    491,
+    492,
+    493,
+    494,
+    495,
+    497,
+    498,
+    500,
+    501,
+    503,
+    509,
+    510,
+    513,
+    515,
+    517,
+    518,
+    519,
+    524,
+    526,
+    532,
+    534,
+    535,
+    537,
+    539,
+    543,
+    544,
+    552,
+    553,
+    554,
+    555,
+    556,
+    557,
+    559,
+    563,
+    564,
+    566,
+    658,
+    659,
+    661,
+    662,
+    665,
+    666,
+    669,
+    670,
+    671,
+    672,
+    673,
+    674,
+    675,
+    676,
+    678,
+    679,
+    683,
+    689,
+    690,
+    691,
+    695,
+    698,
+    699,
+    702,
+    706,
+    711,
+    717,
+    718,
+    720,
+    721,
+    726,
+    727,
+    735,
+    736,
+    738,
+    741,
+    746,
+    747,
+    753,
+    757,
+    758,
+    759,
+    760,
+    761,
+    764,
+    765,
+    766,
+    768,
+    778,
+    779,
+    781,
+    782,
+    784,
+    785,
+    786,
+    787,
+    788,
+    793,
+    794,
+    797,
+    798,
+    801,
+    873,
+    876,
+    877,
+    880,
+    881,
+    883,
+    889,
+    911,
+    914,
+    943,
+    944,
+    945,
+    948,
+    956,
+    957,
+    958,
+    960,
+    961,
+    962
+  ],
+  "fp_cache": {
+    "mcsolve": [
+      {
+        "args": [
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 6,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(6,), norm=1.483, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "QuTiPResult",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "summary": "QuTiPResult(expect_n=1, states_n=0)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 6,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(6,), norm=1.483, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "McResult",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "McResult(<McResult\n  Solver: mcsolve\n  Solver stats:\n    method: 'vern7'\n    in)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 6,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(6,), norm=1.483, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "McResult",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "McResult(<McResult\n  Solver: mcsolve\n  Solver stats:\n    method: 'vern7'\n    in)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 6,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(6,), norm=1.483, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "McResult",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "McResult(<McResult\n  Solver: mcsolve\n  Solver stats:\n    method: 'vern7'\n    in)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 6,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(6,), norm=1.483, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "McResult",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "McResult(<McResult\n  Solver: mcsolve\n  Solver stats:\n    method: 'vern7'\n    in)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Qobj",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 8,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(8,), norm=3.381, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "McResult",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "McResult(<McResult\n  Solver: mcsolve\n  Solver stats:\n    method: 'vern7'\n    in)"
+        }
+      }
+    ],
+    "_MCRHS.__call__": [
+      {
+        "args": [
+          {
+            "type": "_MCRHS",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "_MCRHS(<qutip.solver.mcsolve._MCRHS object at 0x000001CBF5395940>)"
+          }
+        ],
+        "return": {
+          "type": "QobjEvo",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "QobjEvo(QobjEvo: dims = [[2], [2]], shape = (2, 2), type = oper, superrep = No)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "_MCRHS",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "_MCRHS(<qutip.solver.mcsolve._MCRHS object at 0x000001CBF5398B90>)"
+          }
+        ],
+        "return": {
+          "type": "QobjEvo",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "QobjEvo(QobjEvo: dims = [[2], [2]], shape = (2, 2), type = oper, superrep = No)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "_MCRHS",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "_MCRHS(<qutip.solver.mcsolve._MCRHS object at 0x000001CBF5399450>)"
+          }
+        ],
+        "return": {
+          "type": "QobjEvo",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "QobjEvo(QobjEvo: dims = [[2], [2]], shape = (2, 2), type = oper, superrep = No)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "_MCRHS",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "_MCRHS(<qutip.solver.mcsolve._MCRHS object at 0x000001CBF532EC40>)"
+          }
+        ],
+        "return": {
+          "type": "QobjEvo",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "QobjEvo(QobjEvo: dims = [[2], [2]], shape = (2, 2), type = oper, superrep = No)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "_MCRHS",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "_MCRHS(<qutip.solver.mcsolve._MCRHS object at 0x00000250B3B652B0>)"
+          }
+        ],
+        "return": {
+          "type": "QobjEvo",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "QobjEvo(QobjEvo: dims = [[2], [2]], shape = (2, 2), type = oper, superrep = No)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "_MCRHS",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "_MCRHS(<qutip.solver.mcsolve._MCRHS object at 0x00000250B3B68A50>)"
+          }
+        ],
+        "return": {
+          "type": "QobjEvo",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "QobjEvo(QobjEvo: dims = [[2], [2]], shape = (2, 2), type = oper, superrep = No)"
+        }
+      }
+    ],
+    "MCSolver._get_integrator": [
+      {
+        "args": [
+          {
+            "type": "MCSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCSolver(<qutip.solver.mcsolve.MCSolver object at 0x000001CBF5395550>)"
+          }
+        ],
+        "return": {
+          "type": "MCIntegrator",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x000001CBF5395A90>)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCSolver(<qutip.solver.mcsolve.MCSolver object at 0x000001CBF5398690>)"
+          }
+        ],
+        "return": {
+          "type": "MCIntegrator",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x000001CBF5398550>)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCSolver(<qutip.solver.mcsolve.MCSolver object at 0x000001CBF53991D0>)"
+          }
+        ],
+        "return": {
+          "type": "MCIntegrator",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x000001CBF53996D0>)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCSolver(<qutip.solver.mcsolve.MCSolver object at 0x000001CBF532ED70>)"
+          }
+        ],
+        "return": {
+          "type": "MCIntegrator",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x000001CBF532DF30>)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCSolver(<qutip.solver.mcsolve.MCSolver object at 0x00000250B3B65010>)"
+          }
+        ],
+        "return": {
+          "type": "MCIntegrator",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x00000250B3B65550>)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCSolver(<qutip.solver.mcsolve.MCSolver object at 0x00000250B3B68410>)"
+          }
+        ],
+        "return": {
+          "type": "MCIntegrator",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x00000250B3B687D0>)"
+        }
+      }
+    ],
+    "MCSolver._initialize_stats": [
+      {
+        "args": [
+          {
+            "type": "MCSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCSolver(<qutip.solver.mcsolve.MCSolver object at 0x000001CBF5395550>)"
+          }
+        ],
+        "return": {
+          "type": "dict",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 6,
+          "imag_ratio": 0.0,
+          "summary": "dict(len=6, keys=['method', 'init time', 'preparation time', 'run time'])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCSolver(<qutip.solver.mcsolve.MCSolver object at 0x000001CBF5395550>)"
+          }
+        ],
+        "return": {
+          "type": "dict",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 6,
+          "imag_ratio": 0.0,
+          "summary": "dict(len=6, keys=['method', 'init time', 'preparation time', 'run time'])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCSolver(<qutip.solver.mcsolve.MCSolver object at 0x000001CBF5398690>)"
+          }
+        ],
+        "return": {
+          "type": "dict",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 6,
+          "imag_ratio": 0.0,
+          "summary": "dict(len=6, keys=['method', 'init time', 'preparation time', 'run time'])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCSolver(<qutip.solver.mcsolve.MCSolver object at 0x000001CBF5398690>)"
+          }
+        ],
+        "return": {
+          "type": "dict",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 6,
+          "imag_ratio": 0.0,
+          "summary": "dict(len=6, keys=['method', 'init time', 'preparation time', 'run time'])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCSolver(<qutip.solver.mcsolve.MCSolver object at 0x00000250B3B65010>)"
+          }
+        ],
+        "return": {
+          "type": "dict",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 6,
+          "imag_ratio": 0.0,
+          "summary": "dict(len=6, keys=['method', 'init time', 'preparation time', 'run time'])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCSolver(<qutip.solver.mcsolve.MCSolver object at 0x00000250B3B65010>)"
+          }
+        ],
+        "return": {
+          "type": "dict",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 6,
+          "imag_ratio": 0.0,
+          "summary": "dict(len=6, keys=['method', 'init time', 'preparation time', 'run time'])"
+        }
+      }
+    ],
+    "_MCRHS._register_feedback": [
+      {
+        "args": [
+          {
+            "type": "_MCRHS",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "_MCRHS(<qutip.solver.mcsolve._MCRHS object at 0x000001CBF5395940>)"
+          },
+          {
+            "type": "str",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "'CollapseFeedback'"
+          },
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "list(len=0, [])"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "_MCRHS",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "_MCRHS(<qutip.solver.mcsolve._MCRHS object at 0x000001CBF5395940>)"
+          },
+          {
+            "type": "str",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "'CollapseFeedback'"
+          },
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "list(len=0, [])"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "_MCRHS",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "_MCRHS(<qutip.solver.mcsolve._MCRHS object at 0x000001CBF5395940>)"
+          },
+          {
+            "type": "str",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "'CollapseFeedback'"
+          },
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "list(len=0, [])"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "_MCRHS",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "_MCRHS(<qutip.solver.mcsolve._MCRHS object at 0x000001CBF5395940>)"
+          },
+          {
+            "type": "str",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "'CollapseFeedback'"
+          },
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "list(len=0, [])"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "_MCRHS",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "_MCRHS(<qutip.solver.mcsolve._MCRHS object at 0x00000250B3B652B0>)"
+          },
+          {
+            "type": "str",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "'CollapseFeedback'"
+          },
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "list(len=0, [])"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "_MCRHS",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "_MCRHS(<qutip.solver.mcsolve._MCRHS object at 0x00000250B3B652B0>)"
+          },
+          {
+            "type": "str",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "'CollapseFeedback'"
+          },
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "list(len=0, [])"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      }
+    ],
+    "MCIntegrator.set_state": [
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x000001CBF5395A90>)"
+          },
+          {
+            "type": "float64",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          },
+          {
+            "type": "Dense",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "Dense(Dense(shape=(2, 1), fortran=True))"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x000001CBF5395A90>)"
+          },
+          {
+            "type": "float64",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          },
+          {
+            "type": "Dense",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "Dense(Dense(shape=(2, 1), fortran=True))"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x000001CBF5395A90>)"
+          },
+          {
+            "type": "float64",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          },
+          {
+            "type": "Dense",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "Dense(Dense(shape=(2, 1), fortran=True))"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x000001CBF5395A90>)"
+          },
+          {
+            "type": "float64",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          },
+          {
+            "type": "Dense",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "Dense(Dense(shape=(2, 1), fortran=True))"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x00000250B3B65550>)"
+          },
+          {
+            "type": "float64",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          },
+          {
+            "type": "Dense",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "Dense(Dense(shape=(2, 1), fortran=True))"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x00000250B3B65550>)"
+          },
+          {
+            "type": "float64",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          },
+          {
+            "type": "Dense",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "Dense(Dense(shape=(2, 1), fortran=True))"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      }
+    ],
+    "MCSolver._restore_state": [
+      {
+        "args": [
+          {
+            "type": "MCSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCSolver(<qutip.solver.mcsolve.MCSolver object at 0x000001CBF5395550>)"
+          },
+          {
+            "type": "Dense",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "Dense(Dense(shape=(2, 1), fortran=True))"
+          }
+        ],
+        "return": {
+          "type": "Qobj",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCSolver(<qutip.solver.mcsolve.MCSolver object at 0x000001CBF5395550>)"
+          },
+          {
+            "type": "Dense",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "Dense(Dense(shape=(2, 1), fortran=True))"
+          }
+        ],
+        "return": {
+          "type": "Qobj",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.099833,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0.0998)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCSolver(<qutip.solver.mcsolve.MCSolver object at 0x000001CBF5395550>)"
+          },
+          {
+            "type": "Dense",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "Dense(Dense(shape=(2, 1), fortran=True))"
+          }
+        ],
+        "return": {
+          "type": "Qobj",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.089636,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0.0896)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCSolver(<qutip.solver.mcsolve.MCSolver object at 0x000001CBF5395550>)"
+          },
+          {
+            "type": "Dense",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "Dense(Dense(shape=(2, 1), fortran=True))"
+          }
+        ],
+        "return": {
+          "type": "Qobj",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.010244,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0.0102)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCSolver(<qutip.solver.mcsolve.MCSolver object at 0x00000250B3B65010>)"
+          },
+          {
+            "type": "Dense",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "Dense(Dense(shape=(2, 1), fortran=True))"
+          }
+        ],
+        "return": {
+          "type": "Qobj",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCSolver(<qutip.solver.mcsolve.MCSolver object at 0x00000250B3B65010>)"
+          },
+          {
+            "type": "Dense",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "Dense(Dense(shape=(2, 1), fortran=True))"
+          }
+        ],
+        "return": {
+          "type": "Qobj",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.099833,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0.0998)"
+        }
+      }
+    ],
+    "MCIntegrator.run": [
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x000001CBF5395A90>)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 6,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(6,), norm=1.483, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "generator",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "generator(<generator object MCIntegrator.run at 0x000001CBF558A500>)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x000001CBF5395A90>)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 6,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(6,), norm=1.483, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "generator",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "generator(<generator object MCIntegrator.run at 0x000001CBF5543CA0>)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x000001CBF5395A90>)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 6,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(6,), norm=1.483, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "generator",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "generator(<generator object MCIntegrator.run at 0x000001CBF5543E60>)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x000001CBF5395A90>)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 6,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(6,), norm=1.483, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "generator",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "generator(<generator object MCIntegrator.run at 0x000001CBF5543CA0>)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x00000250B3B65550>)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 6,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(6,), norm=1.483, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "generator",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "generator(<generator object MCIntegrator.run at 0x00000250B3BF0D60>)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x00000250B3B65550>)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 6,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(6,), norm=1.483, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "generator",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "generator(<generator object MCIntegrator.run at 0x00000250B3BF0C80>)"
+        }
+      }
+    ],
+    "MCIntegrator._prob_func": [
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x000001CBF5395A90>)"
+          },
+          {
+            "type": "Dense",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "Dense(Dense(shape=(2, 1), fortran=True))"
+          }
+        ],
+        "return": {
+          "type": "float",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "1"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x000001CBF5395A90>)"
+          },
+          {
+            "type": "Dense",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "Dense(Dense(shape=(2, 1), fortran=True))"
+          }
+        ],
+        "return": {
+          "type": "float",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "0.941765"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x000001CBF5395A90>)"
+          },
+          {
+            "type": "Dense",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "Dense(Dense(shape=(2, 1), fortran=True))"
+          }
+        ],
+        "return": {
+          "type": "float",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "0.941765"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x000001CBF5395A90>)"
+          },
+          {
+            "type": "Dense",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "Dense(Dense(shape=(2, 1), fortran=True))"
+          }
+        ],
+        "return": {
+          "type": "float",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "0.88692"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x00000250B3B65550>)"
+          },
+          {
+            "type": "Dense",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "Dense(Dense(shape=(2, 1), fortran=True))"
+          }
+        ],
+        "return": {
+          "type": "float",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "1"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x00000250B3B65550>)"
+          },
+          {
+            "type": "Dense",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "Dense(Dense(shape=(2, 1), fortran=True))"
+          }
+        ],
+        "return": {
+          "type": "float",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "0.941765"
+        }
+      }
+    ],
+    "MCIntegrator._norm_func": [
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x000001CBF5395A90>)"
+          },
+          {
+            "type": "Dense",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "Dense(Dense(shape=(2, 1), fortran=True))"
+          }
+        ],
+        "return": {
+          "type": "float",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "0.970446"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x000001CBF5395A90>)"
+          },
+          {
+            "type": "Dense",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "Dense(Dense(shape=(2, 1), fortran=True))"
+          }
+        ],
+        "return": {
+          "type": "float",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "0.524427"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x000001CBF5395A90>)"
+          },
+          {
+            "type": "Dense",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "Dense(Dense(shape=(2, 1), fortran=True))"
+          }
+        ],
+        "return": {
+          "type": "float",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "1"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x000001CBF5395A90>)"
+          },
+          {
+            "type": "Dense",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "Dense(Dense(shape=(2, 1), fortran=True))"
+          }
+        ],
+        "return": {
+          "type": "float",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "1"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x00000250B3B65550>)"
+          },
+          {
+            "type": "Dense",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "Dense(Dense(shape=(2, 1), fortran=True))"
+          }
+        ],
+        "return": {
+          "type": "float",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "0.970446"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x00000250B3B65550>)"
+          },
+          {
+            "type": "Dense",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "Dense(Dense(shape=(2, 1), fortran=True))"
+          }
+        ],
+        "return": {
+          "type": "float",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "0.524427"
+        }
+      }
+    ],
+    "MCIntegrator.integrate": [
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x000001CBF5395A90>)"
+          },
+          {
+            "type": "float64",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0.2"
+          },
+          {
+            "type": "bool",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "False"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [0.2, Dense(Dense(shape=(2, 1), fortran=True))])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x000001CBF5395A90>)"
+          },
+          {
+            "type": "float64",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0.4"
+          },
+          {
+            "type": "bool",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "False"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [0.4, Dense(Dense(shape=(2, 1), fortran=True))])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x000001CBF5395A90>)"
+          },
+          {
+            "type": "float64",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0.6"
+          },
+          {
+            "type": "bool",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "False"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [0.6, Dense(Dense(shape=(2, 1), fortran=True))])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x000001CBF5395A90>)"
+          },
+          {
+            "type": "float64",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0.8"
+          },
+          {
+            "type": "bool",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "False"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [0.8, Dense(Dense(shape=(2, 1), fortran=True))])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x00000250B3B65550>)"
+          },
+          {
+            "type": "float64",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0.2"
+          },
+          {
+            "type": "bool",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "False"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [0.2, Dense(Dense(shape=(2, 1), fortran=True))])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x00000250B3B65550>)"
+          },
+          {
+            "type": "float64",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0.4"
+          },
+          {
+            "type": "bool",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "False"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [0.4, Dense(Dense(shape=(2, 1), fortran=True))])"
+        }
+      }
+    ],
+    "MCIntegrator._find_collapse_time": [
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x000001CBF5395A90>)"
+          },
+          {
+            "type": "float",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0.941765"
+          },
+          {
+            "type": "float",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0.88692"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [0.289756, Dense(Dense(shape=(2, 1), fortran=True))])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x000001CBF5395A90>)"
+          },
+          {
+            "type": "float",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0.786628"
+          },
+          {
+            "type": "float",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0.743031"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [0.897585, Dense(Dense(shape=(2, 1), fortran=True))])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x000001CBF5398550>)"
+          },
+          {
+            "type": "float",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0.786628"
+          },
+          {
+            "type": "float",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0.743031"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [0.865152, Dense(Dense(shape=(2, 1), fortran=True))])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x000001CBF53996D0>)"
+          },
+          {
+            "type": "float",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0.786628"
+          },
+          {
+            "type": "float",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0.743031"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [0.865152, Dense(Dense(shape=(2, 1), fortran=True))])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x00000250B3B65550>)"
+          },
+          {
+            "type": "float",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0.941765"
+          },
+          {
+            "type": "float",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0.88692"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [0.289756, Dense(Dense(shape=(2, 1), fortran=True))])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x00000250B3B65550>)"
+          },
+          {
+            "type": "float",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0.786628"
+          },
+          {
+            "type": "float",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0.743031"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [0.897585, Dense(Dense(shape=(2, 1), fortran=True))])"
+        }
+      }
+    ],
+    "MCIntegrator._do_collapse": [
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x000001CBF5395A90>)"
+          },
+          {
+            "type": "float64",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0.289756"
+          },
+          {
+            "type": "Dense",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "Dense(Dense(shape=(2, 1), fortran=True))"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x000001CBF5395A90>)"
+          },
+          {
+            "type": "float64",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0.897585"
+          },
+          {
+            "type": "Dense",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "Dense(Dense(shape=(2, 1), fortran=True))"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x000001CBF5398550>)"
+          },
+          {
+            "type": "float64",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0.865152"
+          },
+          {
+            "type": "Dense",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "Dense(Dense(shape=(2, 1), fortran=True))"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x000001CBF53996D0>)"
+          },
+          {
+            "type": "float64",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0.865152"
+          },
+          {
+            "type": "Dense",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "Dense(Dense(shape=(2, 1), fortran=True))"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x00000250B3B65550>)"
+          },
+          {
+            "type": "float64",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0.289756"
+          },
+          {
+            "type": "Dense",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "Dense(Dense(shape=(2, 1), fortran=True))"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x00000250B3B65550>)"
+          },
+          {
+            "type": "float64",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0.897585"
+          },
+          {
+            "type": "Dense",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "Dense(Dense(shape=(2, 1), fortran=True))"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      }
+    ],
+    "MCSolver._run_one_traj": [
+      {
+        "args": [
+          {
+            "type": "MCSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCSolver(<qutip.solver.mcsolve.MCSolver object at 0x000001CBF5395550>)"
+          },
+          {
+            "type": "SeedSequence",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "SeedSequence(SeedSequence(\n    entropy=42,\n    spawn_key=(0,),\n))"
+          },
+          {
+            "type": "Dense",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "Dense(Dense(shape=(2, 1), fortran=True))"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=3, [SeedSequence(SeedSequence(\n    entropy=42,\n    spawn_key=(0,),\n)), QuTiPResult(expect_n=1, states_n=0), 1])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCSolver(<qutip.solver.mcsolve.MCSolver object at 0x000001CBF5395550>)"
+          },
+          {
+            "type": "SeedSequence",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "SeedSequence(SeedSequence(\n    entropy=42,\n    spawn_key=(1,),\n))"
+          },
+          {
+            "type": "Dense",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "Dense(Dense(shape=(2, 1), fortran=True))"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=3, [SeedSequence(SeedSequence(\n    entropy=42,\n    spawn_key=(1,),\n)), QuTiPResult(expect_n=1, states_n=0), 1])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCSolver(<qutip.solver.mcsolve.MCSolver object at 0x000001CBF5395550>)"
+          },
+          {
+            "type": "SeedSequence",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "SeedSequence(SeedSequence(\n    entropy=42,\n    spawn_key=(2,),\n))"
+          },
+          {
+            "type": "Dense",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "Dense(Dense(shape=(2, 1), fortran=True))"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=3, [SeedSequence(SeedSequence(\n    entropy=42,\n    spawn_key=(2,),\n)), QuTiPResult(expect_n=1, states_n=0), 1])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCSolver(<qutip.solver.mcsolve.MCSolver object at 0x000001CBF5395550>)"
+          },
+          {
+            "type": "SeedSequence",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "SeedSequence(SeedSequence(\n    entropy=42,\n    spawn_key=(3,),\n))"
+          },
+          {
+            "type": "Dense",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "Dense(Dense(shape=(2, 1), fortran=True))"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=3, [SeedSequence(SeedSequence(\n    entropy=42,\n    spawn_key=(3,),\n)), QuTiPResult(expect_n=1, states_n=0), 1])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCSolver(<qutip.solver.mcsolve.MCSolver object at 0x00000250B3B65010>)"
+          },
+          {
+            "type": "SeedSequence",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "SeedSequence(SeedSequence(\n    entropy=42,\n    spawn_key=(0,),\n))"
+          },
+          {
+            "type": "Dense",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "Dense(Dense(shape=(2, 1), fortran=True))"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=3, [SeedSequence(SeedSequence(\n    entropy=42,\n    spawn_key=(0,),\n)), QuTiPResult(expect_n=1, states_n=0), 1])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCSolver(<qutip.solver.mcsolve.MCSolver object at 0x00000250B3B65010>)"
+          },
+          {
+            "type": "SeedSequence",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "SeedSequence(SeedSequence(\n    entropy=42,\n    spawn_key=(1,),\n))"
+          },
+          {
+            "type": "Dense",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "Dense(Dense(shape=(2, 1), fortran=True))"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=3, [SeedSequence(SeedSequence(\n    entropy=42,\n    spawn_key=(1,),\n)), QuTiPResult(expect_n=1, states_n=0), 1])"
+        }
+      }
+    ],
+    "MCSolver.run": [
+      {
+        "args": [
+          {
+            "type": "MCSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCSolver(<qutip.solver.mcsolve.MCSolver object at 0x000001CBF5395550>)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "McResult",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "McResult(<McResult\n  Solver: mcsolve\n  Solver stats:\n    method: 'vern7'\n    in)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCSolver(<qutip.solver.mcsolve.MCSolver object at 0x000001CBF5398690>)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "McResult",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "McResult(<McResult\n  Solver: mcsolve\n  Solver stats:\n    method: 'vern7'\n    in)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCSolver(<qutip.solver.mcsolve.MCSolver object at 0x000001CBF53991D0>)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "McResult",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "McResult(<McResult\n  Solver: mcsolve\n  Solver stats:\n    method: 'vern7'\n    in)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCSolver(<qutip.solver.mcsolve.MCSolver object at 0x000001CBF532ED70>)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "McResult",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "McResult(<McResult\n  Solver: mcsolve\n  Solver stats:\n    method: 'vern7'\n    in)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCSolver(<qutip.solver.mcsolve.MCSolver object at 0x00000250B3B65010>)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "McResult",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "McResult(<McResult\n  Solver: mcsolve\n  Solver stats:\n    method: 'vern7'\n    in)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCSolver(<qutip.solver.mcsolve.MCSolver object at 0x00000250B3B68410>)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "McResult",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "McResult(<McResult\n  Solver: mcsolve\n  Solver stats:\n    method: 'vern7'\n    in)"
+        }
+      }
+    ],
+    "MCIntegrator.get_state": [
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x000001CBF53DC140>)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=3, [1, Dense(Dense(shape=(2, 1), fortran=True)), Generator(Generator(PCG64) at 0x1CBF55434C0)])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x000001CBF5543930>)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=3, [1, Dense(Dense(shape=(2, 1), fortran=True)), Generator(Generator(PCG64) at 0x1CBF5543AE0)])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x000001CBF5543930>)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=3, [1, Dense(Dense(shape=(2, 1), fortran=True)), Generator(Generator(PCG64) at 0x1CBF5543E60)])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x000001FDB264C050>)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=3, [1, Dense(Dense(shape=(2, 1), fortran=True)), Generator(Generator(PCG64) at 0x1FDB29B7840)])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x000001FDB2A01FF0>)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=3, [1, Dense(Dense(shape=(2, 1), fortran=True)), Generator(Generator(PCG64) at 0x1FDB29B7840)])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x000001B9D0851A70>)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=3, [1, Dense(Dense(shape=(2, 1), fortran=True)), Generator(Generator(PCG64) at 0x1B9D09B84A0)])"
+        }
+      }
+    ],
+    "MCSolver._no_jump_simulation": [
+      {
+        "args": [
+          {
+            "type": "MCSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCSolver(<qutip.solver.mcsolve.MCSolver object at 0x000001CBF530F110>)"
+          },
+          {
+            "type": "Dense",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "Dense(Dense(shape=(2, 1), fortran=True))"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 6,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(6,), norm=1.483, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [QuTiPResult(expect_n=1, states_n=0), 0.740818])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCSolver(<qutip.solver.mcsolve.MCSolver object at 0x000001CBF5543310>)"
+          },
+          {
+            "type": "Dense",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "Dense(Dense(shape=(2, 1), fortran=True))"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [QuTiPResult(expect_n=1, states_n=0), 0.740818])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCSolver(<qutip.solver.mcsolve.MCSolver object at 0x000001CBF5543310>)"
+          },
+          {
+            "type": "Dense",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "Dense(Dense(shape=(2, 1), fortran=True))"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [QuTiPResult(expect_n=1, states_n=0), 1])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCSolver(<qutip.solver.mcsolve.MCSolver object at 0x000001FDB299FC50>)"
+          },
+          {
+            "type": "Dense",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "Dense(Dense(shape=(2, 1), fortran=True))"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 4,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(4,), norm=1.247, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [QuTiPResult(expect_n=1, states_n=0), 0.740818])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCSolver(<qutip.solver.mcsolve.MCSolver object at 0x000001FDB299FD50>)"
+          },
+          {
+            "type": "Dense",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "Dense(Dense(shape=(2, 1), fortran=True))"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 4,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(4,), norm=1.247, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [QuTiPResult(expect_n=1, states_n=0), 0.740818])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCSolver(<qutip.solver.mcsolve.MCSolver object at 0x000001B9D097FE50>)"
+          },
+          {
+            "type": "Dense",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "Dense(Dense(shape=(2, 1), fortran=True))"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 4,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(4,), norm=1.247, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [QuTiPResult(expect_n=1, states_n=0), 0.740818])"
+        }
+      }
+    ],
+    "MCSolver._run_improved_sampling": [
+      {
+        "args": [
+          {
+            "type": "MCSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCSolver(<qutip.solver.mcsolve.MCSolver object at 0x000001CBF530F110>)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 6,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(6,), norm=1.483, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "McResult",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "McResult(<McResult\n  Solver: mcsolve\n  Solver stats:\n    method: 'vern7'\n    in)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCSolver(<qutip.solver.mcsolve.MCSolver object at 0x000001FDB299FC50>)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 4,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(4,), norm=1.247, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "McResult",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "McResult(<McResult\n  Solver: mcsolve\n  Solver stats:\n    method: 'vern7'\n    in)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCSolver(<qutip.solver.mcsolve.MCSolver object at 0x000001FDB299FD50>)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 4,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(4,), norm=1.247, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "McResult",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "McResult(<McResult\n  Solver: mcsolve\n  Solver stats:\n    method: 'vern7'\n    in)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCSolver(<qutip.solver.mcsolve.MCSolver object at 0x000001B9D097FE50>)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 4,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(4,), norm=1.247, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "McResult",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "McResult(<McResult\n  Solver: mcsolve\n  Solver stats:\n    method: 'vern7'\n    in)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCSolver(<qutip.solver.mcsolve.MCSolver object at 0x000001B9D08A4050>)"
+          },
+          {
+            "type": "Qobj",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 4,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(4,), norm=1.247, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "McResult",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "McResult(<McResult\n  Solver: mcsolve\n  Solver stats:\n    method: 'vern7'\n    in)"
+        }
+      }
+    ],
+    "_unpack_arguments.__call__": [
+      {
+        "args": [
+          {
+            "type": "_unpack_arguments",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "_unpack_arguments(<qutip.solver.mcsolve._unpack_arguments object at 0x000001CBF5395BE0>)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [0, 0.740818])"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=3, [SeedSequence(SeedSequence(\n    entropy=42,\n    spawn_key=(0,),\n)), QuTiPResult(expect_n=1, states_n=0), 0.259182])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "_unpack_arguments",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "_unpack_arguments(<qutip.solver.mcsolve._unpack_arguments object at 0x000001CBF5395BE0>)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [1, 0.740818])"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=3, [SeedSequence(SeedSequence(\n    entropy=42,\n    spawn_key=(1,),\n)), QuTiPResult(expect_n=1, states_n=0), 0.259182])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "_unpack_arguments",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "_unpack_arguments(<qutip.solver.mcsolve._unpack_arguments object at 0x000001CBF5395BE0>)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [2, 1])"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=3, [SeedSequence(SeedSequence(\n    entropy=42,\n    spawn_key=(2,),\n)), QuTiPResult(expect_n=1, states_n=0), 0])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "_unpack_arguments",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "_unpack_arguments(<qutip.solver.mcsolve._unpack_arguments object at 0x000001CBF5395BE0>)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [3, 1])"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=3, [SeedSequence(SeedSequence(\n    entropy=42,\n    spawn_key=(3,),\n)), QuTiPResult(expect_n=1, states_n=0), 0])"
+        }
+      }
+    ],
+    "MCSolver._run_improved_sampling_mixed": [
+      {
+        "args": [
+          {
+            "type": "MCSolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCSolver(<qutip.solver.mcsolve.MCSolver object at 0x000001CBF5543310>)"
+          },
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "list(len=2, [tuple(len=2, [Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0), 0.5]), tuple(len=2, [Qobj(shape=(2, 1), qtype=ket, dims=[[2], ["
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 6,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(6,), norm=1.483, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "McResult",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "McResult(<McResult\n  Solver: mcsolve\n  Solver stats:\n    method: 'vern7'\n    in)"
+        }
+      }
+    ],
+    "MCIntegrator.arguments": [
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x000001CBF53D5A70>)"
+          },
+          {
+            "type": "dict",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "dict(len=1, keys=['foo'])"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x000001CE52A24EC0>)"
+          },
+          {
+            "type": "dict",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "dict(len=1, keys=['foo'])"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x0000023EA3672360>)"
+          },
+          {
+            "type": "dict",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "dict(len=1, keys=['foo'])"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      }
+    ],
+    "_MCRHS.arguments": [
+      {
+        "args": [
+          {
+            "type": "_MCRHS",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "_MCRHS(<qutip.solver.mcsolve._MCRHS object at 0x000001CBF54C7800>)"
+          },
+          {
+            "type": "dict",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "dict(len=1, keys=['x'])"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      }
+    ],
+    "MCIntegrator.reset": [
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x000001FDB250B020>)"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x000001FDB250B020>)"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x000001FDB299C050>)"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x000001B9D05FB130>)"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x000001B9D05FB130>)"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "MCIntegrator",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x000001B9D097C050>)"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      }
+    ]
+  },
+  "exc_cache": {
+    "mcsolve": [
+      {
+        "exc_type": "TypeError",
+        "msg": "The initial state for mcsolve must be a Qobj. Use the MCSolver class for more options of specifying mixed initial states.",
+        "args": [
+          "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)",
+          "ndarray(shape=(2,), norm=1, imag_ratio=0)",
+          "ndarray(shape=(6,), norm=1.483, imag_ratio=0)"
+        ]
+      },
+      {
+        "exc_type": "TypeError",
+        "msg": "ntraj must be an integer. A list of numbers is not longer supported.",
+        "args": [
+          "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)",
+          "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)",
+          "ndarray(shape=(6,), norm=1.483, imag_ratio=0)"
+        ]
+      },
+      {
+        "exc_type": "TypeError",
+        "msg": "ntraj must be an integer. A list of numbers is not longer supported.",
+        "args": [
+          "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)",
+          "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)",
+          "ndarray(shape=(4,), norm=1.247, imag_ratio=0)"
+        ]
+      },
+      {
+        "exc_type": "KeyError",
+        "msg": "\"Options dict_keys(['normalize_output']) are not supported\"",
+        "args": [
+          "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)",
+          "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)",
+          "ndarray(shape=(4,), norm=1.247, imag_ratio=0)"
+        ]
+      }
+    ],
+    "MCSolver.run": [
+      {
+        "exc_type": "ValueError",
+        "msg": "The ntraj parameter can only be a list if the initial conditions are mixed and given in the form of a list of pure states",
+        "args": [
+          "MCSolver(<qutip.solver.mcsolve.MCSolver object at 0x000001CBF530F3E0>)",
+          "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)",
+          "ndarray(shape=(6,), norm=1.483, imag_ratio=0)"
+        ]
+      },
+      {
+        "exc_type": "BrokenProcessPool",
+        "msg": "A process in the process pool was terminated abruptly while the future was running or pending.",
+        "args": [
+          "MCSolver(<qutip.solver.mcsolve.MCSolver object at 0x000001FDB299D050>)",
+          "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+        ]
+      },
+      {
+        "exc_type": "BrokenProcessPool",
+        "msg": "A process in the process pool was terminated abruptly while the future was running or pending.",
+        "args": [
+          "MCSolver(<qutip.solver.mcsolve.MCSolver object at 0x000001B9D097CD50>)",
+          "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+        ]
+      }
+    ],
+    "MCIntegrator._prob_func": [
+      {
+        "exc_type": "TypeError",
+        "msg": "unknown types to dispatch on: [<class 'numpy.ndarray'>]",
+        "args": [
+          "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x000001CBF5585190>)",
+          "ndarray(shape=(2,), norm=1, imag_ratio=0)"
+        ]
+      }
+    ],
+    "MCIntegrator.set_state": [
+      {
+        "exc_type": "TypeError",
+        "msg": "Argument 'y0' has incorrect type (expected qutip.core.data.base.Data, got numpy.ndarray)",
+        "args": [
+          "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x000001CBF561DF40>)",
+          "0",
+          "ndarray(shape=(2,), norm=1, imag_ratio=0)"
+        ]
+      },
+      {
+        "exc_type": "TypeError",
+        "msg": "Argument 'y0' has incorrect type (expected qutip.core.data.base.Data, got numpy.ndarray)",
+        "args": [
+          "MCIntegrator(<qutip.solver.mcsolve.MCIntegrator object at 0x000001CBF53D52E0>)",
+          "0",
+          "ndarray(shape=(2,), norm=1, imag_ratio=0)"
+        ]
+      }
+    ],
+    "MCSolver._run_one_traj": [
+      {
+        "exc_type": "TypeError",
+        "msg": "Argument 'y0' has incorrect type (expected qutip.core.data.base.Data, got Qobj)",
+        "args": [
+          "MCSolver(<qutip.solver.mcsolve.MCSolver object at 0x000001CBF53D6990>)",
+          "None",
+          "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+        ]
+      },
+      {
+        "exc_type": "KeyError",
+        "msg": "'dims'",
+        "args": [
+          "MCSolver(<qutip.solver.mcsolve.MCSolver object at 0x000001CBF53F4470>)",
+          "42",
+          "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+        ]
+      },
+      {
+        "exc_type": "TypeError",
+        "msg": "42 has unsupported type <class 'int'>.",
+        "args": [
+          "MCSolver(<qutip.solver.mcsolve.MCSolver object at 0x000001CE527F9D10>)",
+          "0",
+          "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+        ]
+      },
+      {
+        "exc_type": "TypeError",
+        "msg": "42 has unsupported type <class 'int'>.",
+        "args": [
+          "MCSolver(<qutip.solver.mcsolve.MCSolver object at 0x0000023EA348EC40>)",
+          "0",
+          "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+        ]
+      }
+    ],
+    "MCSolver._no_jump_simulation": [
+      {
+        "exc_type": "TypeError",
+        "msg": "Argument 'y0' has incorrect type (expected qutip.core.data.base.Data, got Qobj)",
+        "args": [
+          "MCSolver(<qutip.solver.mcsolve.MCSolver object at 0x000001CBF53D6990>)",
+          "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)",
+          "ndarray(shape=(6,), norm=1.483, imag_ratio=0)"
+        ]
+      }
+    ],
+    "MCSolver._restore_state": [
+      {
+        "exc_type": "KeyError",
+        "msg": "'dims'",
+        "args": [
+          "MCSolver(<qutip.solver.mcsolve.MCSolver object at 0x000001CBF53F4470>)",
+          "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+        ]
+      },
+      {
+        "exc_type": "KeyError",
+        "msg": "'dims'",
+        "args": [
+          "MCSolver(<qutip.solver.mcsolve.MCSolver object at 0x000001CE527F9950>)",
+          "Dense(Dense(shape=(2, 1), fortran=True))"
+        ]
+      },
+      {
+        "exc_type": "KeyError",
+        "msg": "'dims'",
+        "args": [
+          "MCSolver(<qutip.solver.mcsolve.MCSolver object at 0x0000023EA348F950>)",
+          "Dense(Dense(shape=(2, 1), fortran=True))"
+        ]
+      }
+    ],
+    "_MCRHS.__call__": [
+      {
+        "exc_type": "TypeError",
+        "msg": "_MCRHS.__call__() takes 1 positional argument but 3 were given",
+        "args": [
+          "_MCRHS(<qutip.solver.mcsolve._MCRHS object at 0x000001FDB2920140>)",
+          "0",
+          "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+        ]
+      },
+      {
+        "exc_type": "TypeError",
+        "msg": "_MCRHS.__call__() takes 1 positional argument but 3 were given",
+        "args": [
+          "_MCRHS(<qutip.solver.mcsolve._MCRHS object at 0x000001B9D0868230>)",
+          "0",
+          "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+        ]
+      },
+      {
+        "exc_type": "TypeError",
+        "msg": "_MCRHS.__call__() takes 1 positional argument but 2 were given",
+        "args": [
+          "_MCRHS(<qutip.solver.mcsolve._MCRHS object at 0x000001CE529519A0>)",
+          "0"
+        ]
+      },
+      {
+        "exc_type": "TypeError",
+        "msg": "_MCRHS.__call__() takes 1 positional argument but 2 were given",
+        "args": [
+          "_MCRHS(<qutip.solver.mcsolve._MCRHS object at 0x0000023EA353B150>)",
+          "0"
+        ]
+      }
+    ],
+    "_MCRHS._register_feedback": [
+      {
+        "exc_type": "TypeError",
+        "msg": "_MCRHS._register_feedback() missing 1 required positional argument: 'val'",
+        "args": [
+          "_MCRHS(<qutip.solver.mcsolve._MCRHS object at 0x000001CE528DE7B0>)",
+          "'CollapseFeedback'"
+        ]
+      },
+      {
+        "exc_type": "TypeError",
+        "msg": "_MCRHS._register_feedback() missing 1 required positional argument: 'val'",
+        "args": [
+          "_MCRHS(<qutip.solver.mcsolve._MCRHS object at 0x0000023EA351FBA0>)",
+          "'CollapseFeedback'"
+        ]
+      }
+    ],
+    "_unpack_arguments.__call__": [
+      {
+        "exc_type": "TypeError",
+        "msg": "_unpack_arguments.__call__() takes 2 positional arguments but 3 were given",
+        "args": [
+          "_unpack_arguments(<qutip.solver.mcsolve._unpack_arguments object at 0x000001CE527F52B0>)",
+          "1",
+          "2"
+        ]
+      },
+      {
+        "exc_type": "TypeError",
+        "msg": "_unpack_arguments.__call__() takes 2 positional arguments but 3 were given",
+        "args": [
+          "_unpack_arguments(<qutip.solver.mcsolve._unpack_arguments object at 0x0000023EA34F5550>)",
+          "1",
+          "2"
+        ]
+      }
+    ]
+  },
+  "base_cov_pct": 94.35,
+  "base_meta": {
+    "api_calls": 8,
+    "max_calls": 8,
+    "input_tokens": 45145,
+    "output_tokens": 35930,
+    "total_tokens": 81075,
+    "base_tokens": 81075,
+    "p3_tokens": 0,
+    "llm_error_count": 0,
+    "gen_wall_sec": 532.53,
+    "base_wall_sec": 532.53,
+    "p3_wall_sec": 0.0,
+    "diag_probe_wall_sec": 0.0,
+    "returned_models": [
+      "DeepSeek"
+    ],
+    "base_line_cov_pct": 94.35
+  }
+}

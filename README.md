@@ -120,16 +120,20 @@ python quantum_testgen_bench/run_exp1_v3_faithful_patch.py \
 
 ---
 
-## Sealed Experiment 2 Archive (Unseen-20 Scheme A — 6-Arm Causal Ladder)
+## Sealed Experiment 2 Archive (Unseen-20 — 11-Arm Master + Frontier Coding Agents)
 
-The sealed Experiment 2 (`Unseen-20` Scheme A) dataset, frozen mutants, 6-arm paired runs (`120/120 VALID_PASS`, `0` LLM errors, `0` Q-SemCov observer errors across 20 100%-unseen pure-quantum modules spanning **Qiskit, QuTiP, PennyLane, and Cirq**, `400` frozen AST mutants including `114` `QTM_*`), post-hoc 6-arm Q-SemCov audit, provenance manifests, and SHA-256 receipts are archived under:
+The sealed Experiment 2 (`Unseen-20`) dataset, frozen mutants (`20` 100%-unseen pure-quantum modules across **Qiskit, QuTiP, PennyLane, and Cirq**, `400` frozen AST mutants including `114` `QTM_*`), **11-Arm Master Evaluation** (6-arm causal ladder `120/120` + single-variable pure-feedback ablation `20/20` + 4 top-venue SOTA baselines `80/80`: `B2_coverup`, `B3_testweaver`, `B9_advertest`, `B10_ach`), and completed Frontier Coding Agent runs (`B6_deepseek_harness` `20/20`, `B7_claude_code` `20/20`, `B8_codex_cli` `20/20` generated / `19/20` complete) are archived under:
 
-- `quantum_testgen_bench/exp2_unseen20_v2/` — Frozen benchmark manifest (`exp2_manifest.json`), 400 frozen mutants (`exp2_frozen_mutants.json`), final report ([EXP2_EVAL_REPORT.md](quantum_testgen_bench/exp2_unseen20_v2/EXP2_EVAL_REPORT.md)), statistical summary (`exp2_statistical_summary.json`), provenance manifests (`RUN_PROVENANCE_MANIFEST.json`/`.csv`), environment lock (`ENV_LOCK_SUMMARY.json`), SHA-256 receipts (`FREEZE_SHA256.json`, `PRE_RUN_FREEZE_SHA256.json`, `POST_RUN_FINAL_SHA256.json`), post-hoc 6-arm audit (`posthoc_qsemcov_audit/posthoc_6arm_qsemcov_audit.json`), and all 120 sealed runs (`runs_deepseek/`).
+- `quantum_testgen_bench/exp2_unseen20_v2/` — Frozen benchmark manifest (`exp2_manifest.json`), 400 frozen mutants (`exp2_frozen_mutants.json`), 6-arm causal ladder report ([EXP2_EVAL_REPORT.md](quantum_testgen_bench/exp2_unseen20_v2/EXP2_EVAL_REPORT.md)), full 11-arm master summary ([UNSEEN20_11ARM_MASTER_SUMMARY.md](quantum_testgen_bench/exp2_unseen20_v2/UNSEEN20_11ARM_MASTER_SUMMARY.md) / `.json`), provenance manifests, SHA-256 receipts, and post-hoc Q-SemCov audit (`posthoc_qsemcov_audit/posthoc_6arm_qsemcov_audit.json`).
+- `quantum_testgen_bench/exp2_unseen20_v2/ablation_pure_feedback/` — Single-variable pure-feedback ablation (`QSemCov_NoObs_SameBudget`, `20/20`, `POST_RUN_FINAL_SHA256.json`).
+- `quantum_testgen_bench/exp2_unseen20_v2/sota_eval/` — 4 top-venue SOTA baselines (`B2_coverup`, `B3_testweaver`, `B9_advertest`, `B10_ach`, `80/80`, `SOTA_POST_RUN_SHA256.json`, `SOTA_FULL20_FAIR_AUDIT.json`, `sota_and_ablation_qsemcov_posthoc.json`).
+- `quantum_testgen_bench/exp2_unseen20_v2/agent_eval/runs_deepseek/` — Completed Frontier Coding Agent runs (`B6_deepseek_harness`, `B7_claude_code`, `B8_codex_cli`).
 
-**Audited Main Finding (`Unseen-20`, DeepSeek, 6-Arm Causal Ladder)**:
-- **`QSemCov_Full`** achieves **91.9% PO-LCov / 84.4% PO-BCov**, **73.5% PO-Mut (294/400)**, **79.8% PO-QMut (91/114; 91.9% of the 99 provably-killable union `QTM_*`)**, **0.4% P3-EqFP (1/223)**, **30.9% All-EqFP (147/475)**, and **1.9% unseen transpile-rewrite FP (3/158)**.
-- Against the identical-gate/identical-budget control **`FixedContract_EqGate`**, adding the white-box `Q-SemCov` semantic non-degeneracy loop raises mean Q-SemCov from `52.6%` (`BASE`) to **`74.2%`**, delivering **+10.2pp PO-QMut** (Wilcoxon `p = 0.0469`, McNemar `14:3, p = 0.0127`) and **+4.2pp PO-Mut** (McNemar `25:8, p = 0.0046`), reversing the within-quantum `CLS − QTM` gap from `+9.4pp` (`BASE`) to **`−8.8pp`**.
-- Against the gate-off ablation **`QSemCov_no_EqGate`**, enabling `EqGate` cuts new-test equivalence false positives by **28×** (`31/273 = 11.4%` → **`1/223 = 0.4%`**) with zero loss in quantum mutation killing (`90/114` → `91/114`).
+**Audited Main Finding (`Unseen-20`, DeepSeek, 11-Arm Master)**:
+- **`QSemCov_Full`** achieves **91.9% PO-LCov / 84.4% PO-BCov**, **73.5% PO-Mut (294/400)**, **79.8% PO-QMut (91/114; 89.2% of the 102 11-arm killable union `QTM_*`)**, **0.45% P3-EqFP (1/223)**, **30.9% All-EqFP (147/475)**, and **1.9% unseen transpile-rewrite FP (3/158)**.
+- Against all 4 top-venue SOTA baselines, **`QSemCov_Full`** beats every baseline on `PO-QMut` by **+25.9pp to +32.8pp** (`B2_coverup` 46.5%, `B9_advertest` 49.1%, `B10_ach` 53.5%, `B3_testweaver` 55.3%; all Holm-adjusted Wilcoxon `p <= 0.0024` and McNemar `QTM_*` `p <= 7.66e-07`), while using **2–3.5× fewer tokens** than `B2_coverup` (317.8k), `B3_testweaver` (224.4k), and `B9_advertest` (400.3k).
+- Against the identical-gate/identical-budget control **`FixedContract_EqGate`** (70.2%) and single-variable observer-off ablation **`QSemCov_NoObs_SameBudget`** (70.2%), adding the white-box `Q-SemCov` semantic non-degeneracy loop raises `Q-SemCov` from `52.6%` (`BASE`) / `60.9%` (`NoObs`) to **`74.2%`**, delivering **+9.6pp micro PO-QMut** (McNemar `14:3, p = 0.0127`), reversing the within-quantum `CLS − QTM` gap from `+9.4pp` (`BASE`) to **`−8.8pp`**.
+- Against the gate-off ablation **`QSemCov_no_EqGate`**, enabling `EqGate` cuts new-test equivalence false positives by **25×** (`31/273 = 11.4%` → **`1/223 = 0.45%`**) with zero loss in quantum mutation killing (`90/114` → `91/114`).
 
 ### Offline Table Rebuild & SHA-256 Verification (0-API)
 
@@ -137,7 +141,7 @@ The sealed Experiment 2 (`Unseen-20` Scheme A) dataset, frozen mutants, 6-arm pa
 # 1. Verify all sealed Experiment 2 repo files against POST_RUN_FINAL_SHA256.json
 python -c "import hashlib, json; from pathlib import Path; r=Path('quantum_testgen_bench'); e=r/'exp2_unseen20_v2'; d=json.loads((e/'POST_RUN_FINAL_SHA256.json').read_text(encoding='utf-8'))['files']; check={k:v for k,v in d.items() if not k.startswith('target/') and not k.startswith('TestWeaver/') and not k.startswith('utils.codetransform') and k!='get_conditional_line.py'}; res={k:(hashlib.sha256((e/k if (e/k).exists() else r/k).read_bytes()).hexdigest()==v) for k,v in check.items()}; print(f'{sum(res.values())}/{len(res)} Exp2 SHA-256 matched'); assert all(res.values())"
 
-# 2. Rebuild Experiment 2 report & statistical summary offline into a clean temporary directory
+# 2. Rebuild Experiment 2 6-arm report & statistical summary offline into a clean temporary directory
 python quantum_testgen_bench/run_exp2_eval.py \
   --mode qsemcov_ladder \
   --report-only \
@@ -145,6 +149,18 @@ python quantum_testgen_bench/run_exp2_eval.py \
   --runs-dir quantum_testgen_bench/exp2_unseen20_v2/runs_deepseek \
   --out-dir ./tmp_exp2_verify
 ```
+
+---
+
+## Sealed Battlefield 2A Archive (46 Real Historical Quantum Bugs)
+
+The sealed regression-protection evaluation (`Post-Fix -> Pre-Fix Replay`, `184/184` runs across 46 real historical quantum bugs spanning **Qiskit, QuTiP, PennyLane, and Cirq**, `0` LLM errors, `184/184` `3×` pass on `fix_commit`) is archived under:
+
+- `quantum_testgen_bench/real_bugs_demined_v1/` & `quantum_testgen_bench/quantumswe_gold_v2/` — Frozen real-bug manifests (`real_bugs_clean_manifest.json`, `quantumswe_gold_manifest.json`) and SHA-256 freeze receipts.
+- `quantum_testgen_bench/real_bugs_eval_v1/` — Final report ([REAL_BUGS_EVAL_REPORT.md](quantum_testgen_bench/real_bugs_eval_v1/progress/REAL_BUGS_EVAL_REPORT.md)), statistical summary (`progress/real_bugs_statistical_summary.json`), sensitivity & blind manual audit artifacts (`REAL_BUGS_SENSITIVITY_AND_AUDIT.json`, `progress/REAL_BUGS_MANUAL_AUDIT_SHEET_BLIND.csv`), SHA-256 receipts (`PRE_RUN_FREEZE_SHA256.json`, `REAL_BUGS_POST_RUN_SHA256.json`), and all 184 sealed runs (`runs_deepseek/{BASE,FixedContract_EqGate,QSemCov_no_EqGate,QSemCov_Full}/`). *(Local upstream repo checkout caches `_snapshots/` and `snapshots/` are excluded from Git.)*
+
+**Audited Main Finding (46 Real Historical Quantum Bugs)**:
+- **`QSemCov_Full`** achieves the highest real-bug regression detection at **41.9% (`18/43` PO `3/3 P→F`)** vs `BASE` **34.1% (`15/44`)**, `FixedContract_EqGate` **36.4% (`16/44`)**, and `QSemCov_no_EqGate` **36.6% (`15/41`)**, while slashing new-test equivalence false positives (`P3-EqFP`) from **`46.1%` (`275/597`, `QSemCov_no_EqGate`)** down to **`0.9%` (`2/220`)** (**51×** reduction) and lowering full-suite `All-EqFP` to the lowest of all arms (**`9.4%`, `42/449`**).
 
 ---
 

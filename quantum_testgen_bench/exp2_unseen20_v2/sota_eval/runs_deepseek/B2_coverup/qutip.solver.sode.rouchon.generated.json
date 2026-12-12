@@ -1,0 +1,219 @@
+{
+  "schema": 1,
+  "generation_id": "14af09f699cd4058b69cb328c5451ff5",
+  "method": "B2_coverup",
+  "module_import": "qutip.solver.sode.rouchon",
+  "freeze_id": "aeffbd2b92dc42ed60d2f19f1ac32238fe893eae782cba0f1e5adb063730a9c6",
+  "base_id": null,
+  "codes": {
+    "B2_coverup": "# === Segment 0 ===\nimport numpy as np\nimport pytest\nfrom qutip.core import data as _data\nfrom qutip.solver.sode.rouchon import RouchonSODE\nfrom qutip.solver.sode._noise import Wiener\n\nclass _FakeOp:\n    \"\"\"Minimal operator-like object supporting the operations used by\n    RouchonSODE._make_operators and set_state.\"\"\"\n\n    def __init__(self, data, issuper=False):\n        self.data = data\n        self.issuper = issuper\n\n    def __call__(self, t):\n        return self\n\n    def __add__(self, other):\n        return _FakeOp(self.data + other.data)\n\n    def __radd__(self, other):\n        if other == 0:\n            return self\n        return _FakeOp(other.data + self.data)\n\n    def __sub__(self, other):\n        return _FakeOp(self.data - other.data)\n\n    def __rsub__(self, other):\n        return _FakeOp(other.data - self.data)\n\n    def __neg__(self):\n        return _FakeOp(-self.data)\n\n    def __mul__(self, other):\n        if isinstance(other, _FakeOp):\n            return _FakeOp(self.data * other.data)\n        return _FakeOp(self.data * other)\n\n    def __rmul__(self, other):\n        return _FakeOp(other * self.data)\n\n    def dag(self):\n        return _FakeOp(self.data.adjoint())\n\n    def compress(self):\n        return None\n\n    def __matmul__(self, other):\n        return _FakeOp(self.data @ other.data)\n\nclass _FakeRHS:\n    \"\"\"Minimal stochastic RHS used to drive RouchonSODE.set_state.\"\"\"\n\n    def __init__(self, H, c_ops, sc_ops, issuper):\n        self.H = H\n        self.c_ops = c_ops\n        self.sc_ops = sc_ops\n        self.issuper = issuper\n        self.registered_feedback = None\n\n    def _register_feedback(self, wiener):\n        self.registered_feedback = wiener\n\ndef _make_rhs(issuper):\n    H_data = _data.create(np.array([[0.0, 1.0], [1.0, 0.0]], dtype=complex))\n    c_data = _data.create(np.array([[0.0, 1.0], [0.0, 0.0]], dtype=complex))\n    sc_data = _data.create(np.array([[0.0, 0.0], [1.0, 0.0]], dtype=complex))\n    H = _FakeOp(H_data, issuper=False)\n    c_ops = [_FakeOp(c_data)]\n    sc_ops = [_FakeOp(sc_data)]\n    return _FakeRHS(H, c_ops, sc_ops, issuper)\n\ndef _make_solver(issuper):\n    rhs = _make_rhs(issuper)\n    solver = RouchonSODE(rhs, {'dt': 0.001, 'tol': 1e-07})\n    return (solver, rhs)\n\ndef test_set_state_with_wiener_instance_s0_1():\n    \"\"\"Cover the branch where generator is already a Wiener instance.\"\"\"\n    solver, rhs = _make_solver(issuper=False)\n    state0 = _data.create(np.array([[1.0, 0.0], [0.0, 0.0]], dtype=complex))\n    rng = np.random.default_rng(1234)\n    wiener = Wiener(0.0, solver.options['dt'], rng, (1, solver.num_collapses))\n    solver.set_state(0.0, state0, wiener)\n    assert solver.t == 0.0\n    assert solver.state is state0\n    assert solver.wiener is wiener\n    assert rhs.registered_feedback is wiener\n    assert solver._is_set is True\n    assert solver._tmp.shape == state0.shape\n    assert solver._out.shape == state0.shape\n\ndef test_set_state_with_raw_generator_non_super_s0_2():\n    \"\"\"Cover the else branch (raw generator) and the non-super _tmp/_out path.\"\"\"\n    solver, rhs = _make_solver(issuper=False)\n    state0 = _data.create(np.array([[1.0, 0.0], [0.0, 0.0]], dtype=complex))\n    rng = np.random.default_rng(42)\n    solver.set_state(0.5, state0, rng)\n    assert isinstance(solver.wiener, Wiener)\n    assert solver.wiener.generator is rng\n    assert solver.wiener.t0 == 0.5\n    assert solver.wiener.dt == solver.options['dt']\n    assert solver.wiener.shape == (1, solver.num_collapses)\n    assert rhs.registered_feedback is solver.wiener\n    assert solver._is_set is True\n    assert solver._tmp.shape == state0.shape\n    assert solver._out.shape == state0.shape\n\ndef test_set_state_super_branch_s0_3():\n    \"\"\"Cover the _issuper True branch creating _tmp/_out from unstacked columns.\"\"\"\n    solver, rhs = _make_solver(issuper=True)\n    state0 = _data.create(np.array([[1.0], [0.0], [0.0], [0.0]], dtype=complex))\n    rng = np.random.default_rng(7)\n    solver.set_state(0.0, state0, rng)\n    assert solver._is_set is True\n    assert isinstance(solver.wiener, Wiener)\n    assert solver._tmp.shape == (2, 2)\n    assert solver._out.shape == (2, 2)\n    assert rhs.registered_feedback is solver.wiener\n\ndef test_set_state_super_branch_with_wiener_s0_4():\n    \"\"\"Cover the _issuper True branch combined with a Wiener instance.\"\"\"\n    solver, rhs = _make_solver(issuper=True)\n    state0 = _data.create(np.array([[1.0], [0.0], [0.0], [0.0]], dtype=complex))\n    rng = np.random.default_rng(99)\n    wiener = Wiener(0.0, solver.options['dt'], rng, (1, solver.num_collapses))\n    solver.set_state(0.0, state0, wiener)\n    assert solver.wiener is wiener\n    assert solver._tmp.shape == (2, 2)\n    assert solver._out.shape == (2, 2)\n    assert rhs.registered_feedback is wiener\n\n# === Segment 1 ===\nimport numpy as np\nimport pytest\nfrom qutip.solver.sode.rouchon import RouchonSODE\n\ndef _make_rouchon():\n    \"\"\"Build a minimal RouchonSODE instance without a full system.\"\"\"\n    obj = RouchonSODE.__new__(RouchonSODE)\n    obj._is_set = False\n    return obj\n\ndef test_reset_hard_when_set_raises_and_restores_s1_1(monkeypatch):\n    \"\"\"hard=True with _is_set True: get_state called, then NotImplementedError.\"\"\"\n    obj = _make_rouchon()\n    obj._is_set = True\n    sentinel_state = ('t', 'state0', 'generator')\n    get_calls = []\n    set_calls = []\n\n    def fake_get_state(copy=True):\n        get_calls.append(copy)\n        return sentinel_state\n\n    def fake_set_state(*args):\n        set_calls.append(args)\n    monkeypatch.setattr(obj, 'get_state', fake_get_state)\n    monkeypatch.setattr(obj, 'set_state', fake_set_state)\n    with pytest.raises(NotImplementedError):\n        obj.reset(hard=True)\n    assert len(get_calls) == 1\n    assert set_calls == []\n\ndef test_reset_soft_when_set_restores_state_s1_2(monkeypatch):\n    \"\"\"hard=False with _is_set True: get_state then set_state (lines 194-195, 201-202).\"\"\"\n    obj = _make_rouchon()\n    obj._is_set = True\n    sentinel_state = ('t', 'state0', 'generator')\n    get_calls = []\n    set_calls = []\n\n    def fake_get_state(copy=True):\n        get_calls.append(copy)\n        return sentinel_state\n\n    def fake_set_state(*args):\n        set_calls.append(args)\n    monkeypatch.setattr(obj, 'get_state', fake_get_state)\n    monkeypatch.setattr(obj, 'set_state', fake_set_state)\n    obj.reset(hard=False)\n    assert len(get_calls) == 1\n    assert set_calls == [sentinel_state]\n\ndef test_reset_hard_when_not_set_raises_s1_3(monkeypatch):\n    \"\"\"hard=True with _is_set False: skips get_state, raises NotImplementedError.\"\"\"\n    obj = _make_rouchon()\n    obj._is_set = False\n    get_calls = []\n    set_calls = []\n\n    def fake_get_state(copy=True):\n        get_calls.append(copy)\n        return ('t', 'state0', 'generator')\n\n    def fake_set_state(*args):\n        set_calls.append(args)\n    monkeypatch.setattr(obj, 'get_state', fake_get_state)\n    monkeypatch.setattr(obj, 'set_state', fake_set_state)\n    with pytest.raises(NotImplementedError):\n        obj.reset(hard=True)\n    assert get_calls == []\n    assert set_calls == []\n\ndef test_reset_soft_when_not_set_is_noop_s1_4(monkeypatch):\n    \"\"\"hard=False with _is_set False: no get_state, no set_state.\"\"\"\n    obj = _make_rouchon()\n    obj._is_set = False\n    get_calls = []\n    set_calls = []\n\n    def fake_get_state(copy=True):\n        get_calls.append(copy)\n        return ('t', 'state0', 'generator')\n\n    def fake_set_state(*args):\n        set_calls.append(args)\n    monkeypatch.setattr(obj, 'get_state', fake_get_state)\n    monkeypatch.setattr(obj, 'set_state', fake_set_state)\n    obj.reset(hard=False)\n    assert get_calls == []\n    assert set_calls == []\n\n# === Segment 2 ===\nimport numpy as np\nimport pytest\nimport qutip\nfrom qutip.solver.sode.rouchon import RouchonSODE\n\nclass _FakeRHS_s2:\n    \"\"\"Minimal stand-in for a StochasticSystem exposing the attributes\n    that RouchonSODE._make_operators reads.\"\"\"\n\n    def __init__(self, H, sc_ops, c_ops=()):\n        self.H = qutip.QobjEvo(H)\n        self.issuper = H.issuper\n        self.sc_ops = [qutip.QobjEvo(op) for op in sc_ops]\n        self.c_ops = [qutip.QobjEvo(op) for op in c_ops]\n\ndef test_rouchon_raises_on_premade_liouvillian_s2_1():\n    \"\"\"Line 46: passing a superoperator H must raise TypeError.\"\"\"\n    N = 2\n    a = qutip.destroy(N)\n    L = qutip.liouvillian(a)\n    assert L.issuper\n    rhs = _FakeRHS_s2(L, sc_ops=[a])\n    with pytest.raises(TypeError, match='premade Liouvillian'):\n        RouchonSODE(rhs, {})\n\ndef test_rouchon_no_sc_ops_skips_compress_loop_s2_2():\n    \"\"\"Branch 54->56: with no sc_ops, the cpcds loop body never runs.\"\"\"\n    N = 2\n    a = qutip.destroy(N)\n    H = a.dag() * a\n    rhs = _FakeRHS_s2(H, sc_ops=[])\n    integrator = RouchonSODE(rhs, {})\n    assert integrator.cpcds == []\n    assert integrator.num_collapses == 0\n    assert integrator.scc == []\n    assert integrator.M is not None\n    assert integrator._issuper == rhs.issuper\n\ndef test_rouchon_with_sc_ops_compresses_cpcds_s2_3():\n    \"\"\"Sanity check: with sc_ops, cpcds are built and compressed.\"\"\"\n    N = 2\n    a = qutip.destroy(N)\n    H = a.dag() * a\n    rhs = _FakeRHS_s2(H, sc_ops=[a])\n    integrator = RouchonSODE(rhs, {})\n    assert len(integrator.cpcds) == 1\n    assert integrator.num_collapses == 1\n    assert len(integrator.scc) == 1\n    assert integrator.M is not None\n\n# === Segment 3 ===\nimport numpy as np\nimport pytest\nimport qutip\nfrom qutip import Qobj, sigmax, sigmaz, basis, destroy\nfrom qutip.core import data as _data\nfrom qutip.solver.sode.rouchon import RouchonSODE\n\ndef _make_rhs_s3(H, sc_ops, c_ops=(), issuper=False):\n    \"\"\"Build a StochasticSystem-like RHS for the Rouchon integrator.\"\"\"\n    from qutip.solver.stochastic import _StochasticRHS\n    return _StochasticRHS(issuper, H, sc_ops, c_ops, False)\n\ndef _make_integrator(H, sc_ops, c_ops=(), dt=0.01, issuper=False):\n    rhs = _make_rhs_s3(H, sc_ops, c_ops, issuper=issuper)\n    integrator = RouchonSODE(rhs, {'dt': dt})\n    return integrator\n\ndef test_rouchon_integrate_basic_s3_1():\n    \"\"\"Cover the main integrate path (lines 104-133) for a non-super state.\"\"\"\n    H = sigmaz() * 0.5\n    sc_ops = [sigmax()]\n    integrator = _make_integrator(H, sc_ops, dt=0.01)\n    rng = np.random.default_rng(1234)\n    state0 = basis(2, 0).data\n    integrator.set_state(0.0, state0, rng)\n    t_out, state_out, dW_sum = integrator.integrate(0.05)\n    assert t_out == pytest.approx(0.05)\n    assert state_out.shape == (2, 1)\n    assert dW_sum.shape == (1,)\n    assert _data.norm.l2(state_out) == pytest.approx(1.0, abs=1e-06)\n    assert state_out is not integrator.state\n\ndef test_rouchon_integrate_copy_false_s3_2():\n    \"\"\"Cover the copy=False branch (line 131).\"\"\"\n    H = sigmaz() * 0.5\n    sc_ops = [sigmax()]\n    integrator = _make_integrator(H, sc_ops, dt=0.01)\n    rng = np.random.default_rng(7)\n    state0 = basis(2, 0).data\n    integrator.set_state(0.0, state0, rng)\n    t_out, state_out, dW_sum = integrator.integrate(0.03, copy=False)\n    assert t_out == pytest.approx(0.03)\n    assert state_out is integrator.state\n\ndef test_rouchon_integrate_negative_time_raises_s3_3():\n    \"\"\"Cover the ValueError branch (lines 106-107).\"\"\"\n    H = sigmaz() * 0.5\n    sc_ops = [sigmax()]\n    integrator = _make_integrator(H, sc_ops, dt=0.01)\n    rng = np.random.default_rng(0)\n    integrator.set_state(1.0, basis(2, 0).data, rng)\n    with pytest.raises(ValueError, match='increasing times'):\n        integrator.integrate(0.5)\n\ndef test_rouchon_integrate_step_too_small_warns_s3_4():\n    \"\"\"Cover the warning + early-return branch (lines 108-113).\"\"\"\n    H = sigmaz() * 0.5\n    sc_ops = [sigmax()]\n    dt = 0.1\n    integrator = _make_integrator(H, sc_ops, dt=dt)\n    rng = np.random.default_rng(0)\n    integrator.set_state(0.0, basis(2, 0).data, rng)\n    with pytest.warns(RuntimeWarning, match='Step under minimum step'):\n        t_out, state_out, dW_sum = integrator.integrate(0.01)\n    assert t_out == pytest.approx(0.0)\n    assert dW_sum.shape == (1,)\n    assert np.all(dW_sum == 0)\n\ndef test_rouchon_integrate_rounds_up_extra_s3_5():\n    \"\"\"Cover the branch where extra > 0.5*dt rounds N up (lines 117-119).\"\"\"\n    H = sigmaz() * 0.5\n    sc_ops = [sigmax()]\n    dt = 0.1\n    integrator = _make_integrator(H, sc_ops, dt=dt)\n    rng = np.random.default_rng(3)\n    integrator.set_state(0.0, basis(2, 0).data, rng)\n    t_out, state_out, dW_sum = integrator.integrate(0.16)\n    assert t_out == pytest.approx(0.2)\n    assert dW_sum.shape == (1,)\n\ndef test_rouchon_integrate_super_operator_s3_6():\n    \"\"\"Cover the _issuper branch (lines 122-123, 128-129).\"\"\"\n    H = sigmaz() * 0.5\n    sc_ops = [sigmax()]\n    c_ops = [destroy(2)]\n    integrator = _make_integrator(H, sc_ops, c_ops=c_ops, dt=0.01, issuper=True)\n    assert integrator._issuper is True\n    rng = np.random.default_rng(11)\n    rho0 = qutip.ket2dm(basis(2, 0))\n    state0 = qutip.stack_columns(rho0.data)\n    integrator.set_state(0.0, state0, rng)\n    t_out, state_out, dW_sum = integrator.integrate(0.05)\n    assert t_out == pytest.approx(0.05)\n    assert state_out.shape == (4, 1)\n    rho = qutip.unstack_columns(state_out)\n    assert _data.trace(rho) == pytest.approx(1.0, abs=1e-06)\n    assert dW_sum.shape == (1,)\n\ndef test_rouchon_integrate_super_operator_copy_false_s3_7():\n    \"\"\"Cover _issuper with copy=False.\"\"\"\n    H = sigmaz() * 0.5\n    sc_ops = [sigmax()]\n    c_ops = [destroy(2)]\n    integrator = _make_integrator(H, sc_ops, c_ops=c_ops, dt=0.01, issuper=True)\n    rng = np.random.default_rng(21)\n    rho0 = qutip.ket2dm(basis(2, 1))\n    state0 = qutip.stack_columns(rho0.data)\n    integrator.set_state(0.0, state0, rng)\n    t_out, state_out, dW_sum = integrator.integrate(0.03, copy=False)\n    assert t_out == pytest.approx(0.03)\n    assert state_out is integrator.state\n    assert state_out.shape == (4, 1)\n\ndef test_rouchon_integrate_multiple_collapse_ops_s3_8():\n    \"\"\"Cover the loop over multiple dW entries (lines 124-127).\"\"\"\n    H = sigmaz() * 0.5\n    sc_ops = [sigmax(), sigmaz()]\n    integrator = _make_integrator(H, sc_ops, dt=0.01)\n    rng = np.random.default_rng(99)\n    integrator.set_state(0.0, basis(2, 0).data, rng)\n    t_out, state_out, dW_sum = integrator.integrate(0.05)\n    assert t_out == pytest.approx(0.05)\n    assert dW_sum.shape == (2,)\n    assert _data.norm.l2(state_out) == pytest.approx(1.0, abs=1e-06)\n"
+  },
+  "gen_meta": {
+    "baseline_version": "B2_coverup_faithful_v2",
+    "llm_error_count": 0,
+    "llm_errors": [],
+    "api_calls": 95,
+    "input_tokens": 477919,
+    "output_tokens": 38195,
+    "total_tokens": 516114,
+    "gen_wall_sec": 765.35,
+    "returned_models": [
+      "DeepSeek"
+    ],
+    "accepted_snippets": 4,
+    "covered_during_gen": 106,
+    "total_exec_lines": 107,
+    "covered_branches_during_gen": 36,
+    "total_static_branches": 38,
+    "telemetry": {
+      "static_branch_arcs": 38,
+      "get_info_calls": 181,
+      "get_info_hits": 80,
+      "tools_fallback_triggered": false,
+      "flaky_rejected": 0,
+      "passes_executed": 2
+    },
+    "log": [
+      {
+        "pass": 1,
+        "seg": "RouchonSODE.integrate",
+        "attempt": 1,
+        "verdict": "RUNTIME_ERROR",
+        "gained_lines": 1,
+        "gained_branches": 0
+      },
+      {
+        "pass": 1,
+        "seg": "RouchonSODE.integrate",
+        "attempt": 2,
+        "verdict": "RUNTIME_ERROR",
+        "gained_lines": 1,
+        "gained_branches": 0
+      },
+      {
+        "pass": 1,
+        "seg": "RouchonSODE.integrate",
+        "attempt": 3,
+        "verdict": "RUNTIME_ERROR",
+        "gained_lines": 16,
+        "gained_branches": 8
+      },
+      {
+        "pass": 1,
+        "seg": "RouchonSODE.set_state",
+        "attempt": 1,
+        "verdict": "RUNTIME_ERROR",
+        "gained_lines": 1,
+        "gained_branches": 0
+      },
+      {
+        "pass": 1,
+        "seg": "RouchonSODE.set_state",
+        "attempt": 2,
+        "verdict": "RUNTIME_ERROR",
+        "gained_lines": 1,
+        "gained_branches": 0
+      },
+      {
+        "pass": 1,
+        "seg": "RouchonSODE.set_state",
+        "attempt": 3,
+        "verdict": "VALID_PASS",
+        "gained_lines": 14,
+        "gained_branches": 4
+      },
+      {
+        "pass": 1,
+        "seg": "RouchonSODE.reset",
+        "attempt": 1,
+        "verdict": "VALID_PASS",
+        "gained_lines": 6,
+        "gained_branches": 6
+      },
+      {
+        "pass": 1,
+        "seg": "RouchonSODE._step",
+        "attempt": 1,
+        "verdict": "RUNTIME_ERROR",
+        "gained_lines": 11,
+        "gained_branches": 5
+      },
+      {
+        "pass": 1,
+        "seg": "RouchonSODE._step",
+        "attempt": 2,
+        "verdict": "RUNTIME_ERROR",
+        "gained_lines": 24,
+        "gained_branches": 11
+      },
+      {
+        "pass": 1,
+        "seg": "RouchonSODE._step",
+        "attempt": 3,
+        "verdict": "RUNTIME_ERROR",
+        "gained_lines": 0,
+        "gained_branches": 0
+      },
+      {
+        "pass": 1,
+        "seg": "RouchonSODE._make_operators",
+        "attempt": 1,
+        "verdict": "RUNTIME_ERROR",
+        "gained_lines": 0,
+        "gained_branches": 0
+      },
+      {
+        "pass": 1,
+        "seg": "RouchonSODE._make_operators",
+        "attempt": 2,
+        "verdict": "RUNTIME_ERROR",
+        "gained_lines": 1,
+        "gained_branches": 1
+      },
+      {
+        "pass": 1,
+        "seg": "RouchonSODE._make_operators",
+        "attempt": 3,
+        "verdict": "VALID_PASS",
+        "gained_lines": 1,
+        "gained_branches": 1
+      },
+      {
+        "pass": 2,
+        "seg": "RouchonSODE.integrate",
+        "attempt": 1,
+        "verdict": "RUNTIME_ERROR",
+        "gained_lines": 0,
+        "gained_branches": 0
+      },
+      {
+        "pass": 2,
+        "seg": "RouchonSODE.integrate",
+        "attempt": 2,
+        "verdict": "RUNTIME_ERROR",
+        "gained_lines": 20,
+        "gained_branches": 10
+      },
+      {
+        "pass": 2,
+        "seg": "RouchonSODE.integrate",
+        "attempt": 3,
+        "verdict": "VALID_PASS",
+        "gained_lines": 22,
+        "gained_branches": 12
+      },
+      {
+        "pass": 2,
+        "seg": "RouchonSODE._step",
+        "attempt": 1,
+        "verdict": "RUNTIME_ERROR",
+        "gained_lines": 0,
+        "gained_branches": 0
+      },
+      {
+        "pass": 2,
+        "seg": "RouchonSODE._step",
+        "attempt": 2,
+        "verdict": "RUNTIME_ERROR",
+        "gained_lines": 0,
+        "gained_branches": 0
+      },
+      {
+        "pass": 2,
+        "seg": "RouchonSODE._step",
+        "attempt": 3,
+        "verdict": "RUNTIME_ERROR",
+        "gained_lines": 0,
+        "gained_branches": 0
+      },
+      {
+        "pass": 2,
+        "seg": "RouchonSODE._make_operators",
+        "attempt": 1,
+        "verdict": "RUNTIME_ERROR",
+        "gained_lines": 0,
+        "gained_branches": 0
+      },
+      {
+        "pass": 2,
+        "seg": "RouchonSODE._make_operators",
+        "attempt": 2,
+        "verdict": "RUNTIME_ERROR",
+        "gained_lines": 0,
+        "gained_branches": 0
+      },
+      {
+        "pass": 2,
+        "seg": "RouchonSODE._make_operators",
+        "attempt": 3,
+        "verdict": "VALID_PASS",
+        "gained_lines": 0,
+        "gained_branches": 0
+      }
+    ],
+    "token_usage_complete": true,
+    "infra_retry_count": 0
+  },
+  "base_state": null,
+  "sha256": "a91c1ddc10b9d3344a146249f29713e4937df120c0727c547f69755a37749cfa"
+}
