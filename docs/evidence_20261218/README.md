@@ -1,0 +1,59 @@
+# 证据索引
+
+[返回工作日志](../WORKLOG_2026-12-18.md)。旧计划和待办保留当时口径。仅本地保存的原始请求、轨迹和环境记录在报告中注明。
+
+- [批量梯度断言诊断原型](batch_pair_20261217_175721/report.md) · `batch_pair_20261217_175721`
+- [summary.csv](batch_pair_20261217_175721/summary.csv) · `batch_pair_20261217_175721`
+- [弱断言诊断验证记录](context_challenge_20261217_183119/report.md) · `context_challenge_20261217_183119`
+- [challenge.csv](context_challenge_20261217_185200/challenge.csv) · `context_challenge_20261217_185200`
+- [examples.csv](context_eval_20261217_185200/examples.csv) · `context_eval_20261217_185200`
+- [coverage_replay_20261218_145034.csv](coverage_replay_20261218_145034.csv) · `evidence_20261218`
+- [四框架 40 万 Token 开发对照](dev400_audit_20261217/report.md) · `dev400_audit_20261217`
+- [paired.csv](dev_compare_20261218_220818/paired.csv) · `dev_compare_20261218_220818`
+- [QuProbe 四框架开发集等预算对照](dev_compare_20261218_220818/report.md) · `dev_compare_20261218_220818`
+- [runs.csv](dev_compare_20261218_220818/runs.csv) · `dev_compare_20261218_220818`
+- [summary.csv](dev_compare_20261218_220818/summary.csv) · `dev_compare_20261218_220818`
+- [Cirq 异常断言对照与重复合并耗时](dev_control_20261218_221311/report.md) · `dev_control_20261218_221311`
+- [Cirq 异常信息提示配对开发实验](dev_diag_pair_20261218_221730/report.md) · `dev_diag_pair_20261218_221730`
+- [QuTiP 异常分支引导开发对照](dev_exception_pair_20261217_144512/report.md) · `dev_exception_pair_20261217_144512`
+- [四框架 Q-SemCov 动态反馈消融](dev_observation_20261217_150314/report.md) · `dev_observation_20261217_150314`
+- [三模块开发回放与独立评分](dev_reuse_20261218_224046/report.md) · `dev_reuse_20261218_224046`
+- [summary.csv](dev_reuse_20261218_224046/summary.csv) · `dev_reuse_20261218_224046`
+- [Exp2 续接状态（2026-12-15）](exp2_continuation_status_20261215.md) · `evidence_20261218`
+- [QuProbe 实验与论文执行计划](exp2_execution_plan.md) · `evidence_20261218`
+- [Unseen-20 等预算复验草案](exp2_fairness_protocol_draft.md) · `evidence_20261218`
+- [budget.csv](fair_preflight_20261218_143659/budget.csv) · `fair_preflight_20261218_143659`
+- [matrix.csv](fair_preflight_20261218_143659/matrix.csv) · `fair_preflight_20261218_143659`
+- [sites.csv](flow_eval_20261217_184906/sites.csv) · `flow_eval_20261217_184906`
+- [sites.csv](flow_eval_20261217_185200/sites.csv) · `flow_eval_20261217_185200`
+- [sites.csv](fresh_oracle_20261217_190342/sites.csv) · `fresh_oracle_20261217_190342`
+- [sites.csv](fresh_oracle_20261217_190535/sites.csv) · `fresh_oracle_20261217_190535`
+- [sites.csv](fresh_oracle_20261217_190708/sites.csv) · `fresh_oracle_20261217_190708`
+- [2026-12-18 两模块冻结验证](frozen_pair_20261217_205714_infra01/report.md) · `frozen_pair_20261217_205714_infra01`
+- [summary.csv](frozen_pair_20261217_205714_infra01/summary.csv) · `frozen_pair_20261217_205714_infra01`
+- [pilot_summary.json](gateway_probe_20261218_152949/pilot_summary.json) · `gateway_probe_20261218_152949`
+- [audit.csv](live400_20261218_211343/audit.csv) · `live400_20261218_211343`
+- [Qiskit measures 单模块开发对照](live400_20261218_211343/report.md) · `live400_20261218_211343`
+- [audit.csv](live400_20261218_212312/audit.csv) · `live400_20261218_212312`
+- [audit.csv](live400_20261218_213453/audit.csv) · `live400_20261218_213453`
+- [audit.csv](live400_20261218_214758/audit.csv) · `live400_20261218_214758`
+- [plan.json](oracle_pair_20261218_232606/plan.json) · `oracle_pair_20261218_232606`
+- [summary.csv](oracle_pair_20261218_232606/summary.csv) · `oracle_pair_20261218_232606`
+- [paired.csv](preserve_20261217_202512/paired.csv) · `preserve_20261217_202512`
+- [保留通用测试的双分支开发对照](preserve_20261217_202512/report.md) · `preserve_20261217_202512`
+- [summary.csv](preserve_20261217_202512/summary.csv) · `preserve_20261217_202512`
+- [summary.csv](probe_pair_20261217_185512/summary.csv) · `probe_pair_20261217_185512`
+- [paired.csv](return_extension_20261217_194056/paired.csv) · `return_extension_20261217_194056`
+- [返回值反馈的三组开发对照](return_extension_20261217_194056/report.md) · `return_extension_20261217_194056`
+- [screen.csv](return_extension_20261217_194056/screen.csv) · `return_extension_20261217_194056`
+- [summary.csv](return_extension_20261217_194056/summary.csv) · `return_extension_20261217_194056`
+- [usage.csv](return_extension_20261217_194056/usage.csv) · `return_extension_20261217_194056`
+- [返回值诊断反馈的单次配对实验](return_pair_20261217_190846/report.md) · `return_pair_20261217_190846`
+- [summary.csv](return_pair_20261217_190846/summary.csv) · `return_pair_20261217_190846`
+- [四框架返回值比较诊断](return_probe_20261217_181227/report.md) · `return_probe_20261217_181227`
+- [输入条件与返回值比较审计](return_probe_20261217_181917/report.md) · `return_probe_20261217_181917`
+- [contexts.csv](return_probe_20261217_185200/contexts.csv) · `return_probe_20261217_185200`
+- [QuProbe 返回值数值比较诊断与重放](return_probe_20261217_185200/report.md) · `return_probe_20261217_185200`
+- [summary.csv](return_probe_20261217_185200/summary.csv) · `return_probe_20261217_185200`
+- [SWE-agent 交付诊断与下一批验收规则](swe_delivery_early_20261218_112138/report.md) · `swe_delivery_early_20261218_112138`
+- [2026-12-18 SWE-agent 提前写入测试的跨框架验证](swe_three_20261218_113945/report.md) · `swe_three_20261218_113945`
