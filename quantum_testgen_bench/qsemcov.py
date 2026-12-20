@@ -588,10 +588,17 @@ class _SemCovPlugin:
     def __init__(self):
         self.passed = 0
         self.failed = 0
+        self.rows = []
 
     @pytest.hookimpl(tryfirst=True)
     def pytest_runtest_call(self, item):
         observer.active = True
+        if cfg.get("batch_oracle"):
+            self.rows = item.module._qp_rows
+            item.module._qp_refs.clear()
+        if cfg.get("return_probe"):
+            self.rows = item.module._qo_rows
+            item.module._qo_reset()
 
     @pytest.hookimpl(trylast=True)
     def pytest_runtest_teardown(self, item, nextitem):
@@ -669,6 +676,7 @@ for ob in obligations:
         })
 
 out = {
+    "batch_oracle": plug.rows,
     "rc": rc,
     "passed": plug.passed,
     "failed": plug.failed,
@@ -751,6 +759,8 @@ def run_qsemcov(
     target_python: Path | str,
     timeout_sec: int = 90,
     extra_sys_path: list[str] | None = None,
+    batch_oracle: bool = False,
+    return_probe: bool = False,
 ) -> dict[str, Any]:
     """Instrument `module_path` with read-only Q-SemCov observers and run `test_code` once."""
     if not test_code or not test_code.strip():
@@ -767,10 +777,20 @@ def run_qsemcov(
         tf = tdp / "test_qsemcov_cand.py"
         inst_f = tdp / "inst_module.py"
         wf = tdp / "_qsemcov_worker.py"
+        if return_probe and batch_oracle:
+            raise ValueError("Use separate probe passes")
+        if return_probe:
+            from return_probe import instrument
+            test_code = instrument(test_code, src, module_import)
+        if batch_oracle:
+            from batch_oracle import instrument
+            test_code = instrument(test_code, src, module_import)
         tf.write_text(test_code, encoding="utf-8")
         inst_f.write_text(inst_src, encoding="utf-8")
         wf.write_text(QSEMCOV_WORKER, encoding="utf-8")
         cfg = {
+            "batch_oracle": batch_oracle,
+            "return_probe": return_probe,
             "module_import": module_import,
             "original_path": str(orig),
             "inst_path": str(inst_f),
@@ -806,7 +826,12 @@ def run_qsemcov(
                 if proc.returncode or raw["rc"] or not raw["passed"] or not raw["overlay_loaded"] or raw["registry_incomplete"]:
                     return {"error": "incomplete measurement", "qsemcov_pct": None,
                             **{k: raw[k] for k in ("rc","passed","failed","overlay_loaded","registry_incomplete")}}
-                return summarize_qsemcov(raw)
+                summary = summarize_qsemcov(raw)
+                if batch_oracle:
+                    summary["batch_oracle"] = raw["batch_oracle"]
+                if return_probe:
+                    summary["return_probe"] = raw["batch_oracle"]
+                return summary
         return {
             "error": f"no_marker_rc={proc.returncode}",
             "stderr_tail": (proc.stderr or "")[-400:],
@@ -870,6 +895,30 @@ def audit_shallow_oracles_ast(test_code: str, sem: dict[str, Any]) -> list[str]:
 
     weak = [sc for sc in sorted(interesting_scopes) if scope_called[sc] > 0 and scope_strong[sc] == 0]
     return weak
+
+
+def saturated_oracle_focus(sem, round_index):
+    """Use only complete, nonempty runtime measurements to switch objectives."""
+    if not sem or sem.get("error") or not sem.get("atomic_total"):
+        return ""
+    if sem.get("atomic_satisfied") != sem["atomic_total"]:
+        return ""
+    task = (
+        "Derive an independent expected result for two asymmetric inputs. "
+        "Choose a pair with matching norms and different relative phases or operand order. "
+        "Assert the predicted difference using a contract-valid observable."
+        if round_index == 1 else
+        "Exercise a distinct parameter boundary or optional execution path. "
+        "Check the output against a small independent reference calculation. "
+        "For circuit synthesis, compare the action on coherent superpositions across paths."
+    )
+    return (
+        f"All measured semantic obligations are satisfied. Write standalone pytest functions "
+        f"named test_qsc_r{round_index}_*. {task} "
+        "Preserve exact coordinates when the API specifies them. For standalone circuits "
+        "with phase freedom, allow one common phase across the entire operator. "
+        "Apply the shallow-oracle diagnostics above where available."
+    )
 
 
 def format_qsemcov_obligations_for_prompt(

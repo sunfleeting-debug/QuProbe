@@ -13,6 +13,16 @@ if str(BENCH_DIR) not in sys.path:
     sys.path.insert(0, str(BENCH_DIR))
 
 import exp2_run_store as store
+
+
+def test_saturated_oracle_uses_counts_not_rounded_percentage():
+    from qsemcov import saturated_oracle_focus
+    full = dict(atomic_total=18, atomic_satisfied=18)
+    for invalid in [{}, dict(full, error="timeout"), dict(atomic_total=0, atomic_satisfied=0),
+                    dict(atomic_total=100000, atomic_satisfied=99999, qsemcov_pct=100)]:
+        assert not saturated_oracle_focus(invalid, 1)
+    for index in (1, 2):
+        assert f"test_qsc_r{index}_" in saturated_oracle_focus(full, index)
 import qsemcov
 import run_exp2_eval as runner
 from exp2_grading import grade_test_suite as real_grade

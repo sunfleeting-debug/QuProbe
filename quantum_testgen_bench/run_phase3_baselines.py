@@ -27,12 +27,13 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from token_guard import active, AccountingError
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-ROOT = Path(r"c:\Users\Lenovo\Documents\ChatGPT\QuantumPaperWriting")
+ROOT = Path(__file__).resolve().parents[1]
 BENCH_DIR = ROOT / "quantum_testgen_bench"
 TW_SCRIPTS = ROOT / "baselines" / "TestWeaver" / "scripts"
 
@@ -119,6 +120,8 @@ class BudgetedLLMClient:
         self._stream_supported = True
 
     def remaining(self) -> int:
+        if active.get() and active.get().stopped:
+            return 0
         return max(0, self.max_calls - self.calls_used)
 
     @staticmethod
@@ -194,7 +197,6 @@ class BudgetedLLMClient:
     def chat(self, messages: list[dict[str, str]], max_tokens: int | None = None) -> str:
         if self.calls_used >= self.max_calls:
             return ""
-        self.calls_used += 1
         eff_max_tokens = max_tokens if max_tokens is not None else (self.max_tokens if self.max_tokens is not None else 16384)
         body_dict: dict[str, Any] = {
             "model": self.model,
@@ -204,7 +206,11 @@ class BudgetedLLMClient:
             "max_tokens": eff_max_tokens,
             "chat_template_kwargs": {"enable_thinking": False},
         }
-        if self._stream_supported:
+        guard = active.get()
+        if guard and not guard.admit(body_dict):
+            return ""
+        self.calls_used += 1
+        if self._stream_supported and guard is None:
             body_dict["stream"] = True
             body_dict["stream_options"] = {"include_usage": True}
 
@@ -237,6 +243,9 @@ class BudgetedLLMClient:
                 if data.get("system_fingerprint"):
                     self.system_fingerprints.add(str(data["system_fingerprint"]))
                 usage = data.get("usage") or {}
+                if guard:
+                    guard.settle(usage)
+                    guard.note_finish(data)
                 self.prompt_tokens += int(usage.get("prompt_tokens") or 0)
                 self.completion_tokens += int(usage.get("completion_tokens") or 0)
                 det = usage.get("completion_tokens_details") or {}
@@ -248,6 +257,8 @@ class BudgetedLLMClient:
                 time.sleep(0.8)  # Polite pacing to avoid openresty HTTP 429
                 return (msg.get("content") or "").strip()
             except urllib.error.HTTPError as e:
+                if guard:
+                    raise AccountingError(f"HTTP {e.code}, no verified usage; retry disabled") from e
                 body_err = e.read().decode("utf-8", errors="replace")[:200]
                 last_err = f"HTTP {e.code}: {body_err}"
                 if e.code in (400, 422) and body_dict.get("stream"):
@@ -263,6 +274,8 @@ class BudgetedLLMClient:
                 if e.code == 429:
                     time.sleep(5 * (attempt + 1))
             except Exception as e:
+                if guard:
+                    raise AccountingError("invalid or interrupted response; retry disabled") from e
                 last_err = e
         self.error_count += 1
         self.errors.append(str(last_err)[:220])

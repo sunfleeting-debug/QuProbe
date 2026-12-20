@@ -31,7 +31,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-ROOT = Path(r"c:\Users\Lenovo\Documents\ChatGPT\QuantumPaperWriting")
+ROOT = Path(__file__).resolve().parents[1]
 BENCH_DIR = ROOT / "quantum_testgen_bench"
 EXP_DIR = BENCH_DIR / "exp1_motivation_v3"
 sys.path.insert(0, str(BENCH_DIR))
@@ -68,7 +68,7 @@ ALL_BASELINES = [
 
 SWEAGENT_EXE = ROOT / ".venv-sweagent" / "Scripts" / "sweagent.exe"
 SWEAGENT_CFG = BENCH_DIR / "sweagent_testgen.yaml"
-DSH_PATCH = BENCH_DIR / "dsh_csu_deepseek.patch.yml"
+DSH_PATCH = Path(os.environ.get("QPROBE_DSH_PATCH") or BENCH_DIR / "dsh_csu_deepseek.patch.yml")
 CLEAN_CODEX_HOME = BENCH_DIR / ".codex_clean_home"
 CLEAN_CLAUDE_SETTINGS = BENCH_DIR / ".claude_clean_settings.json"
 EMPTY_MCP_CONFIG = BENCH_DIR / ".claude_empty_mcp.json"
@@ -749,23 +749,53 @@ def run_B4_agentless(
 # B5. Official SWE-agent v1.1.0 (Docker + CSU DeepSeek)
 # ---------------------------------------------------------------------------
 
-def _list_docker_cids(image: str) -> set[str]:
+def _list_docker_cids(image: str, job: str) -> set[str]:
     p = subprocess.run(
-        ["docker", "ps", "-aq", "--filter", f"ancestor={image}"],
+        ["docker", "ps", "-aq", "--filter", f"ancestor={image}", "--filter", f"label=quprobe.swe={job}"],
         capture_output=True, text=True,
     )
     return {x.strip() for x in p.stdout.splitlines() if x.strip()}
 
 
+def _read_swe_suite(image, job):
+    cids = _list_docker_cids(image, job)
+    if len(cids) != 1:
+        return ""
+    try:
+        p = subprocess.run(["docker", "exec", next(iter(cids)), "sh", "-c",
+            "test -f /repo/test_generated.py && test ! -L /repo/test_generated.py && head -c 2000001 /repo/test_generated.py"],
+            capture_output=True, timeout=5)
+        if p.returncode == 0 and len(p.stdout) <= 2_000_000:
+            return p.stdout.decode("utf-8-sig")
+    except (subprocess.TimeoutExpired, OSError, UnicodeError):
+        pass
+    return ""
+
+
+def delivery_instruction():
+    return (
+        "\nThe current directory already contains the source and a placeholder test_generated.py. "
+        "Use relative paths and python. On the first turn inspect target_source_readonly.py, "
+        "then use a bash heredoc to overwrite test_generated.py with a small runnable pytest suite "
+        "on the second turn. Run python -m pytest -q test_generated.py in that same command. "
+        "Put experiments in this file as tests, instead of separate exploratory scripts. "
+        "Keep the passing tests on disk as you expand coverage. Use one tool call per response.\n"
+    )
+
+
 def run_B5_swe_agent(
-    src: str, mod_import: str, docker_image: str, base_url: str, api_key: str, model: str
+    src: str, mod_import: str, docker_image: str, base_url: str, api_key: str, model: str,
+    *, timeout_sec: int = 600, snapshots=None, early_delivery: bool = False
 ) -> tuple[str, dict[str, Any]]:
     t0 = time.perf_counter()
     td = Path(tempfile.mkdtemp(prefix="exp1_sweagent_"))
     repo_dir = td / "repo"
     out_dir = td / "out"
     repo_dir.mkdir()
-    cids_before = _list_docker_cids(docker_image)
+    archive = getattr(snapshots, 'archive', None)
+    job = archive.trial if archive else uuid.uuid4().hex
+    if snapshots is not None:
+        snapshots.read_current = lambda: _read_swe_suite(docker_image, job)
     try:
         (repo_dir / "target_source_readonly.py").write_text(src, encoding="utf-8")
         # Pre-create & track test_generated.py so git diff captures it even on exit_cost before explicit submit!
@@ -779,6 +809,7 @@ def run_B5_swe_agent(
         prob_path = td / "problem.md"
         prob_path.write_text(
             build_agent_task_prompt(mod_import, "python")
+            + (delivery_instruction() if early_delivery else "")
             + "\nOnce all tests in `test_generated.py` pass with `python -m pytest -q test_generated.py`, immediately call `submit`.\n",
             encoding="utf-8",
         )
@@ -801,9 +832,13 @@ def run_B5_swe_agent(
         for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"):
             env.pop(k, None)
         env["NO_PROXY"] = "127.0.0.1,localhost"
+        # SWE-agent logs contain Unicode even when piped on Windows.
+        env["PYTHONUTF8"] = "1"
+        env["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
+        env["QUPROBE_SWE_JOB"] = job
 
         cmd = [
-            str(SWEAGENT_EXE), "run",
+            str(SWEAGENT_EXE.with_name("python.exe")), str(BENCH_DIR / "swe_launch.py"), str(reg_path), "run",
             "--config", str(SWEAGENT_CFG),
             "--env.deployment.type", "docker",
             "--env.deployment.image", docker_image,
@@ -815,14 +850,13 @@ def run_B5_swe_agent(
             "--agent.model.name", f"openai/{model}",
             "--agent.model.api_base", base_url,
             "--agent.model.api_key", api_key,
-            "--agent.model.litellm_model_registry", str(reg_path),
             "--agent.model.per_instance_cost_limit", "0",
-            "--agent.model.per_instance_call_limit", "30",
+            "--agent.model.per_instance_call_limit", "0" if snapshots is not None else "30",
             "--agent.model.temperature", "0.0",
             "--output_dir", str(out_dir),
         ]
 
-        rc, _stdout, stderr, timed_out = run_proc_tree_safe(cmd, cwd=ROOT, env=env, timeout_sec=600)
+        rc, _stdout, stderr, timed_out = run_proc_tree_safe(cmd, cwd=ROOT, env=env, timeout_sec=timeout_sec)
 
         # Extract test_generated.py from .patch (apply cleanly onto repo_dir)
         test_code = ""
@@ -844,9 +878,11 @@ def run_B5_swe_agent(
                             break
 
         # Fallback: if SWE-agent wrote test_generated.py inside container before timeout, salvage it, then clean container!
-        new_cids = _list_docker_cids(docker_image) - cids_before
+        new_cids = _list_docker_cids(docker_image, job)
         for cid in new_cids:
-            if not test_code:
+            if snapshots is not None:
+                snapshots.capture()
+            elif not test_code:
                 salvage = td / "salvaged_test.py"
                 cp = subprocess.run(
                     ["docker", "cp", f"{cid}:/repo/test_generated.py", str(salvage)],
@@ -875,7 +911,10 @@ def run_B5_swe_agent(
 
         # Fallback 2: salvage last complete test block from trajectory if still empty
         salvaged_from_log = False
-        if not test_code and trajs:
+        if snapshots is not None:
+            snapshots.observe(test_code)
+            test_code = snapshots.latest
+        elif not test_code and trajs:
             sal = _salvage_code_from_logs(trajs[0].read_text(encoding="utf-8", errors="replace"))
             if sal:
                 test_code = sal
@@ -884,6 +923,7 @@ def run_B5_swe_agent(
         meta = {
             "rc": rc,
             "exit_status": exit_status,
+            "suite_snapshots": snapshots.records if snapshots is not None else None,
             "timed_out": timed_out,
             "salvaged_from_log": salvaged_from_log,
             "api_calls": api_calls,
@@ -898,7 +938,7 @@ def run_B5_swe_agent(
         return test_code, meta
     finally:
         # Guarantee zero orphaned Docker containers
-        for cid in (_list_docker_cids(docker_image) - cids_before):
+        for cid in _list_docker_cids(docker_image, job):
             subprocess.run(["docker", "rm", "-f", cid], capture_output=True)
         shutil.rmtree(td, ignore_errors=True)
 
@@ -919,16 +959,30 @@ def _make_venv_env(base_env: dict[str, str], target_py: Path) -> dict[str, str]:
 
 
 def run_B6_deepseek_harness(
-    src: str, mod_import: str, docker_image: str, api_key: str, *, timeout_sec: int = 600
+    src: str, mod_import: str, docker_image: str, api_key: str, *, timeout_sec: int = 600,
+    relay_port=None, relay_model=None, snapshots=None,
 ) -> tuple[str, dict[str, Any]]:
     """Run official DeepSeek Harness (@deepseek-ai/dsh --profile headless) inside isolated Python 3.13 Linux Docker."""
     t0 = time.perf_counter()
     td = Path(tempfile.mkdtemp(prefix="exp1_dsh_"))
     cname = f"exp1-dsh-{int(time.time()*1000)%10000000}-{os.getpid()}-{uuid.uuid4().hex[:6]}"
+    if snapshots is not None:
+        if getattr(snapshots, 'archive', None):
+            cname = 'quprobe-fair-' + snapshots.archive.trial
+        snapshots.workspace = td
     try:
         (td / "target_source_readonly.py").write_text(src, encoding="utf-8")
         (td / "TASK.md").write_text(build_agent_task_prompt(mod_import, "python"), encoding="utf-8")
         shutil.copy2(DSH_PATCH, td / "dsh_patch.yml")
+        if relay_port:
+            import yaml
+            path = td / "dsh_patch.yml"
+            cfg = yaml.safe_load(path.read_text(encoding="utf8"))
+            provider = cfg[0]["config"]["providers"]["csu-deepseek"]
+            provider["baseURL"] = f"http://host.docker.internal:{relay_port}/v1"
+            provider["models"][0].update(id=relay_model, name=relay_model)
+            cfg[1]["config"]["model"] = relay_model
+            path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf8")
 
         short_prompt = (
             "Read TASK.md and target_source_readonly.py in the current directory. "
@@ -966,7 +1020,10 @@ def run_B6_deepseek_harness(
 
         test_code = ""
         cand = td / "test_generated.py"
-        if cand.exists():
+        if snapshots is not None:
+            snapshots.capture()
+            test_code = snapshots.latest
+        elif cand.exists():
             test_code = cand.read_text(encoding="utf-8", errors="replace")
         else:
             for pyf in sorted(td.glob("test_*.py")):
@@ -974,7 +1031,7 @@ def run_B6_deepseek_harness(
                 break
 
         salvaged_from_log = False
-        if not test_code:
+        if not test_code and snapshots is None:
             sal = _salvage_code_from_logs(stdout)
             if sal:
                 test_code = sal
@@ -984,6 +1041,7 @@ def run_B6_deepseek_harness(
         meta = {
             "rc": rc,
             "timed_out": timed_out,
+            "suite_snapshots": snapshots.records if snapshots is not None else None,
             "salvaged_from_log": salvaged_from_log,
             "api_calls": steps,
             "input_tokens": in_tok,

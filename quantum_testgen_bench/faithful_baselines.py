@@ -64,7 +64,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-ROOT = Path(r"c:\Users\Lenovo\Documents\ChatGPT\QuantumPaperWriting")
+ROOT = Path(__file__).resolve().parents[1]
 BENCH_DIR = ROOT / "quantum_testgen_bench"
 TW_SCRIPTS = ROOT / "baselines" / "TestWeaver" / "scripts"
 

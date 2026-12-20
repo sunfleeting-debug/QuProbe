@@ -215,10 +215,22 @@ def _mutation_score(suite, python, module, original, mutants, sandbox, template,
             "cond_quantum_mutation_score_pct": pct(qcov)}
 
 
+def measure_generation_coverage(suite, mod_info):
+    """Only run the unmodified target. No access to mutants or EqGate scores."""
+    from sandbox_runner import run_test_in_sandbox
+    if not suite.strip():
+        return {"verdict": "EMPTY_OUTPUT", "valid_line_coverage_pct": 0.0}
+    result = asdict(run_test_in_sandbox(
+        suite, Path(mod_info["module_path"]).resolve(), Path(mod_info["target_python"]).resolve(),
+        timeout_sec=90, rerun_count=3))
+    if any(row.get("status") == "CRASH" for row in result["per_run_summaries"]):
+        raise IncompleteGrade("INFRA_ERROR: coverage worker crashed")
+    return result
+
+
 def grade_test_suite(test_code, mod_info, frozen_mutants):
     from fair_harness import extract_passing_subset_ast
     from run_exp1_v3_baselines import _compute_testcase_stats, grade_test_suite as legacy_grade
-    from sandbox_runner import run_test_in_sandbox
 
     # Reuse the exact fixed denominators and empty-suite schema of Experiment 1.
     empty = legacy_grade("", mod_info, frozen_mutants)
@@ -229,10 +241,7 @@ def grade_test_suite(test_code, mod_info, frozen_mutants):
     module = mod_info["module_import"]
 
     def sandbox(suite):
-        result = asdict(run_test_in_sandbox(suite, original, python, timeout_sec=90, rerun_count=3))
-        if any(row.get("status") == "CRASH" for row in result["per_run_summaries"]):
-            raise IncompleteGrade("INFRA_ERROR: coverage worker crashed")
-        return result
+        return measure_generation_coverage(suite, mod_info)
 
     with tempfile.TemporaryDirectory(prefix="exp2_grade_") as tmp:
         directory = Path(tmp)

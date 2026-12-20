@@ -3956,19 +3956,21 @@ class _P:
 
 
 rejected = {}  # test_name -> eq_name
+checks = {}
 triggered_all = {}  # eq_name -> sorted list of test names
 for eq in ("GLOBAL_PHASE_STATE", "EIGENSPACE_UNITARY_ROT", "GLOBAL_PHASE_CIRCUIT", "KRAUS_UNITARY_MIX"):
     active_eq[0] = eq
     trig_map[eq] = set()
     p = _P()
-    pytest.main(["-q", "--tb=no", "--no-header", "-p", "no:cacheprovider", test_file], plugins=[p])
+    rc = pytest.main(["-q", "--tb=no", "--no-header", "-p", "no:cacheprovider", test_file], plugins=[p])
     active_eq[0] = None
+    checks[eq] = dict(triggered=sorted(trig_map[eq]), failed=sorted(p.failed), rc=int(rc))
     triggered_all[eq] = sorted(nid.split("::")[-1] for nid in trig_map[eq])
     for nid in (trig_map[eq] & p.failed):
         tname = nid.split("::")[-1]
         rejected.setdefault(tname, eq)
 
-print("QPROBE_EQGATE_JSON:" + json.dumps({"rejected": rejected, "triggered": triggered_all}, ensure_ascii=False))
+print("QPROBE_EQGATE_JSON:" + json.dumps({"rejected": rejected, "triggered": triggered_all, "checks": checks}, ensure_ascii=False))
 '''
 
 
@@ -4041,7 +4043,7 @@ def filter_equiv_stable_tests(
 
     if not rej_map:
         st = "VERIFIED_CLEAN" if trig_count > 0 else "NOT_TRIGGERED"
-        return _ret(snippet_code, [], {"status": st, "triggered_count": trig_count, "triggered_by_eq": trig_by_eq, "error": ""})
+        return _ret(snippet_code, [], {"status": st, "triggered_count": trig_count, "triggered_by_eq": trig_by_eq, "checks": payload["checks"], "error": ""})
 
     lines = snippet_code.splitlines()
     kept_parts: list[str] = []
@@ -4063,6 +4065,7 @@ def filter_equiv_stable_tests(
     kept_code = "\n\n".join(kept_parts) + "\n" if kept_test_count > 0 else ""
     return _ret(kept_code, rejected_items, {
         "status": "REJECTED_SOME",
+        "checks": payload["checks"],
         "triggered_count": trig_count,
         "triggered_by_eq": trig_by_eq,
         "rejected_count": len(rejected_items),

@@ -1,0 +1,227 @@
+\section{Methodology: \qsemcov{} and \eqgate{}}
+\label{sec:methodology}
+
+\subsection{From Diagnostic Feedback to Test Refinement}
+\label{sec:meth_overview}
+
+Table~\ref{tab:challenge_design} motivates two decisions in Figure~\ref{fig:architecture}.
+First, the generator needs to know which operations the current inputs exercise
+nontrivially (C1) and where to observe them in a hybrid runtime (C2).
+Second, it needs feedback when an assertion rejects a change permitted by
+the API contract (C3). We obtain the first signal from the original module
+and the second by replaying new tests under selected equivalence transformations.
+
+Starting with a passing baseline suite $T_0$, we allow two refinement rounds
+with at most two synthesis calls each. A retry consumes the same budget as
+an initial proposal. The observer instruments the module in memory, leaving
+installed source files intact. The generator receives site diagnostics,
+functional failures, and any gate rejections. It has no access to evaluation
+mutants. The separate grading stage reruns the resulting suite three times
+and measures fault detection and equivalence false positives.
+
+\begin{figure}[!htbp]
+  \centering
+  \includegraphics[width=\linewidth]{figures/fig3_architecture.pdf}
+  \caption{Refining a baseline suite $T_0$ for module $M$. The solid return path carries the merged suite to the next round. The dashed return path supplies rejected tests and transformation identifiers for a retry. (a) Conjugation leaves a real input unchanged, prompting a nonreal input. (b) When the API permits a global phase, a retry can compare normalized states $v$ and $u$ through their projectors $P(v)=vv^\dagger$.}
+  \Description{Q-SemCov observes algebraic operations, table reads, and complex phases. An LLM generates tests that undergo functional filtering and contract-aware replay. EqGate skips phase shifts for fixed-coordinate APIs. Only the frozen suite proceeds to independent evaluation.}
+  \label{fig:architecture}
+\end{figure}
+
+\subsection{Formalization of \qsemcov{} Adequacy Criterion}
+\label{sec:meth_qsemcov}
+
+Let $M$ denote the AST of a Python quantum library module, and let $T$ be a passing test suite executed via \texttt{pytest}. To avoid false activation from module-level initialization code, an observer plugin activates runtime recording exclusively inside the \texttt{pytest\_runtest\_call} hook and deactivates it during setup, import, and teardown.
+
+We define the static set of semantic coverage obligations of $M$ as the disjoint union
+\begin{equation}
+  \label{eq:obligations}
+  \mathcal{O}(M) \;=\; \mathcal{O}_{\text{AIC}}(M) \;\cup\; \mathcal{O}_{\text{TDS}}(M) \;\cup\; \mathcal{O}_{\text{PCV}}(M),
+\end{equation}
+formalized across three structural families below. For any runtime object $v$, let $\mathcal{A}(v)$ denote its finite complex-valued numerical array view (extracted seamlessly from \texttt{np.ndarray}, QuTiP \texttt{Qobj}/\texttt{QobjEvo}, sparse matrices, or tensor-like objects), and let $\varepsilon = 10^{-9}$ be the numerical non-degeneracy threshold.
+
+\begin{definition}[Algebraic Identity Collapse (\aic{})]
+\label{def:aic}
+Let $\mathcal{O}_{\text{AIC}}(M)$ be the set of AST sites in $M$ invoking algebraic conjugation, adjoint, transpose, or inversion operations: method calls in $\{\texttt{conj},\allowbreak\ \texttt{conjugate},\allowbreak\ \texttt{dag},\allowbreak\ \texttt{adjoint},\allowbreak\ \texttt{inverse},\allowbreak\ \texttt{inv},\allowbreak\ \texttt{transpose}\}$, property accesses in $\{\texttt{.T},\allowbreak\ \texttt{.H}\}$, and function calls in $\{\texttt{conj},\allowbreak\ \texttt{conjugate},\allowbreak\ \texttt{transpose},\allowbreak\ \texttt{adjoint},\allowbreak\ \texttt{dagger},\allowbreak\ \texttt{dag},\allowbreak\ \texttt{inv},\allowbreak\ \texttt{pinv}\}$. Let $\mathcal{E}_T(o) = \{(x_k, y_k)\}_{k=1}^{m}$ denote the sequence of input--output pairs observed at site $o \in \mathcal{O}_{\text{AIC}}(M)$ during test calls of $T$, where $y_k = \operatorname{op}(x_k)$. Obligation $o$ is \emph{satisfied} by $T$, written $T \vDash_{\text{AIC}} o$, iff there exists $(x_k, y_k) \in \mathcal{E}_T(o)$ such that $\mathcal{A}(x_k), \mathcal{A}(y_k)$ are finite non-empty arrays and
+\begin{equation}
+  \label{eq:aic}
+  \operatorname{shape}(\mathcal{A}(x_k)) \neq \operatorname{shape}(\mathcal{A}(y_k))
+  \;\;\lor\;\;
+  \max \big|\mathcal{A}(x_k) - \mathcal{A}(y_k)\big| > \varepsilon.
+\end{equation}
+If $m > 0$ and $T \nvDash_{\text{AIC}} o$ (and no non-algebraic type exclusion applies), site $o$ is diagnosed as \emph{collapsed} (\texttt{COLLAPSED}). For conjugation-sensitive sites (\texttt{conj}, \texttt{dag}, \texttt{adjoint}, \texttt{.H}), the observer additionally logs an imaginary-activation witness $\max |\operatorname{Im}(\mathcal{A}(x_k))| > \varepsilon$ to guide complex-valued input construction.
+\end{definition}
+
+\begin{definition}[Table / Dispatch Starvation (\tds{})]
+\label{def:tds}
+Let $\mathcal{D}(M)$ contain dictionary literals with at least three constant keys (scalars or constant tuples). Examples include Pauli phase tables and gate maps. Each key $k$ in a dictionary $D$ defines one obligation $(D,k)\in\mathcal{O}_{\text{TDS}}(M)$. A suite satisfies this obligation, written $T\vDash_{\text{TDS}}(D,k)$, when a test directly queries $k$ by subscripting or calling \texttt{.get}. Reading a bulk view through \texttt{.items()}, \texttt{.values()}, or \texttt{.keys()} leaves the use of individual entries uncertain. For such tables we mark keys without direct reads as \texttt{BULK\_VIEW\_UNKNOWN}.
+\end{definition}
+
+\begin{definition}[Phase / Complex-Subspace Vanishing (\pcv{})]
+\label{def:pcv}
+Let $\mathcal{O}_{\text{PCV}}(M)$ be the set of AST expressions in $M$ containing explicit complex literals (e.g., \texttt{1j * ...}, \texttt{1j ** ...}) or calls to complex exponential primitives (\texttt{exp}, \texttt{expm}) with complex-bearing arguments (excluding nested sub-expressions already inside an instrumented \pcv{} root). Let $\{v_k\}_{k=1}^{m}$ be the evaluated outputs at $o \in \mathcal{O}_{\text{PCV}}(M)$ during test calls of $T$. Obligation $o$ is \emph{satisfied} by $T$, written $T \vDash_{\text{PCV}} o$, iff there exists $v_k$ with finite non-empty array view $\mathcal{A}(v_k)$ such that
+\begin{equation}
+  \label{eq:pcv}
+  \max \big|\operatorname{Im}(\mathcal{A}(v_k))\big| > \varepsilon.
+\end{equation}
+If $m > 0$ and $T \nvDash_{\text{PCV}} o$, site $o$ is diagnosed as \emph{phase-vanished}, informing the synthesizer that real-valued boundary parameters suppressed imaginary interference.
+\end{definition}
+
+\begin{definition}[\qsemcovpct{} Adequacy Score]
+\label{def:qsemcov_score}
+Let $\mathcal{O}_{\text{valid}}(M) \subseteq \mathcal{O}(M)$ denote all atomic obligations in $M$ excluding dynamically classified non-algebraic property accesses (\texttt{NOT\_ALGEBRAIC}, e.g., module attributes). The \emph{Quantum Semantic Coverage} of test suite $T$ on module $M$ is defined as
+\begin{equation}
+  \label{eq:qsemcov}
+  \operatorname{Q-SemCov}(T, M) \;=\;
+  \frac{\big|\{ o \in \mathcal{O}_{\text{valid}}(M) \mid T \vDash o \}\big|}{\big|\mathcal{O}_{\text{valid}}(M)\big|} \times 100\%.
+\end{equation}
+\end{definition}
+
+\noindent When the denominator is zero, we report the score as unavailable.
+A bulk view alone earns no key-level credit, but we suppress the corresponding
+starvation prompt because direct lookup evidence is inconclusive.
+Figure~\ref{fig:witnesses} connects the input choice in (a) to the oracle in (d).
+Consider a routine returning the normalized vector $(1,\overline z)^\top/\sqrt{1+|z|^2}$ up to global phase.
+At $z=1$, omitting conjugation leaves the result unchanged. At $z=i$, the
+reference $v=(1,-i)^\top/\sqrt{2}$ and the faulty result
+$u=(1,i)^\top/\sqrt{2}$ are orthogonal. This input satisfies the algebraic
+obligation, but an assertion on the norm alone would still pass for both.
+Comparing projectors distinguishes $u$ from $v$ while accepting $iv$.
+
+\begin{figure}[tb]
+\centering
+\includegraphics[width=\linewidth]{figures/fig_witnesses.pdf}
+\caption{Semantic coverage and oracle choice. Rows 1 and 2 in (a)--(c) show initial and revised tests. Panel (d) compares $v$, $iv$, and the result of omitting conjugation at $z=i$. The circle and square mark the phases of the first and second amplitudes. Only the global shift preserves their relative phase $\Delta\phi$.}
+  \Description{A complex input exposes conjugation, a direct read covers key Y, and a quarter turn produces a nonzero imaginary part. Coordinate equality rejects a legal shift. Projector equality accepts that shift and detects the missing conjugation.}
+  \label{fig:witnesses}
+\end{figure}
+
+\subsection{Formalization of \eqgate{} and Disjoint \equivfp{} Evaluation}
+\label{sec:meth_eqgate}
+
+Strengthening inputs and assertions without regard for physical symmetries introduces brittle tests that break under valid refactorings. We formalize oracle soundness under documented quantum API contracts.
+
+\begin{definition}[Contract-Aware Gauge-Equivalence-Preserving Oracle Soundness]
+\label{def:eqgate}
+Let $f$ be a callable API in module $M$. Let $\mathcal{C}_{\text{canon}}$ denote the set of documented canonical-coordinate constructors whose official API specification fixes coordinate amplitudes (e.g., \texttt{basis}, \texttt{fock}, \texttt{ket}, \texttt{bra}, \texttt{bell\_state}, \texttt{ghz\_state}, \texttt{w\_state}, \texttt{coherent}, \texttt{Statevector.from\_label}) or explicit global-phase contracts (\texttt{global\_phase}, \texttt{controlled}). We associate $f$ with a contract-preserving set of admissible transformations $\mathcal{G}(f)$:
+\begin{itemize}[leftmargin=*,nosep]
+  \item $\mathcal{G}(f) = \emptyset$ if $f \in \mathcal{C}_{\text{canon}}$;
+  \item Otherwise, $\mathcal{G}(f)$ comprises the physical gauge transformations matching $f$'s return type:
+    (1) pure-state global phase $|\psi\rangle \mapsto e^{i\theta}|\psi\rangle$ on gauge-free state/eigensolver APIs;
+    (2) degenerate eigensubspace rotation $V_{\text{deg}} \mapsto V_{\text{deg}} U$ ($U \in U(m)$ for eigenvalues with multiplicity $m \ge 2$ and relative gap $\le 10^{-12}$);
+    (3) standalone circuit global-phase shift $C \mapsto e^{i\theta} C$; and
+    (4) Kraus operator unitary mixing $K'_a = \sum_b W_{ab} K_b$ ($W \in U(r)$).
+\end{itemize}
+A passing test case $t$ on $M$ is \emph{gauge-equivalence-preserving} iff
+\begin{equation}
+  \label{eq:eqgate}
+  \forall g \in \mathcal{G}(f),\quad \operatorname{Pass}(t, f) \implies \operatorname{Pass}(t, g \circ f).
+\end{equation}
+A test $t$ that passes on $f$ but fails with an assertion or focal-API mismatch on $g \circ f$ constitutes an \emph{equivalence false positive} (EqFP).
+\end{definition}
+
+\paragraph{Execution-Side Gating and Repair Routing.}
+The universal condition above specifies the desired property. The gate
+samples a finite set of transformations with internal parameters
+$(\theta,\alpha,\phi)=(0.73,0.67,0.91)$.
+A successful replay provides evidence only for the transformations triggered
+in that run. For each rejected test the gate returns its name, source, and
+transformation family. A retry can replace a coordinate assertion with a
+projector comparison, for example, while preserving the original inputs.
+When no transformation triggers or the gate fails to run, the implementation
+retains the functional tests and logs a distinct status. Neither outcome
+counts as a verified replay.
+
+\paragraph{Independent Disjoint Evaluation Protocol (\equivfp{}).}
+To evaluate transfer beyond the internal checks, our independent evaluator (\texttt{equiv\_fp\_v3}) differs from \eqgate{} in three ways:
+\begin{enumerate}[leftmargin=*,nosep]
+  \item \textbf{Disjoint Transformation Angles:} Evaluation applies strictly unseen parameters ($\theta_{\text{eval}} = 0.91$, $\alpha_{\text{eval}} = 0.77$, $\phi_{\text{eval}} = -1.11$).
+  \item \textbf{Unseen Compiler-Level Equivalence Transform:} Evaluation adds a fifth confirmed transform---never present inside \eqgate{}---\texttt{EQ\_CIRCUIT\_TRANSPILE\_REWRITE}, which compiles standalone Qiskit circuits via \texttt{transpile(..., basis\_gates=["u","cx"])} and verifies unitary equivalence up to global phase ($|\operatorname{Tr}(U_0^\dagger U_1)|/d = 1$) before scoring.
+    \item \textbf{Transparent Uncertain-Contract Stratum:} Pure-state returns from APIs that are neither documented canonical constructors nor explicitly documented gauge-free solvers are separated into \texttt{EQ\_UNCERTAIN\_PURE\_STATE\_GLOBAL\_PHASE} (\texttt{CONTRACT\_UNCERTAIN}) and reported alongside primary \equivfp{} without inflating or hiding confirmed counts.
+\end{enumerate}
+
+\subsection{Refinement Algorithm and Overhead Analysis}
+\label{sec:meth_algo}
+
+Algorithm~\ref{alg:qsemcov} allocates calls to proposals and retries.
+Algorithm~\ref{alg:observe} supplies the diagnostic feedback, and
+Algorithm~\ref{alg:gate} separates rejected tests from retained ones.
+The observer checks a saturation flag before converting an array at an
+already satisfied algebraic or phase site. This check costs $O(1)$, whereas
+an unsatisfied site may require scanning the entire numerical array.
+Only new functional tests enter the gate.
+
+\begin{algorithm}[!htbp]
+\small
+\caption{Refine a baseline suite under a shared call budget}
+\label{alg:qsemcov}
+\KwIn{Module $M$, passing suite $T_0$, synthesizer $L$, call limit $K=4$}
+\KwOut{Merged suite $T$ and recorded gate outcomes}
+$T\gets T_0$; $b\gets K$\;
+\For{$r\gets 1$ \KwTo $2$}{
+  \If{$b=0$}{\textbf{break}\;}
+  $D\gets\textsc{Observe}(M,T)$\;
+  $P\gets\textsc{RoundPrompt}(M,T,D,r)$\;
+  \For{$a\gets 1$ \KwTo $2$}{
+    $C\gets L(P)$; $b\gets b-1$\;
+    \If{$C$ is empty}{\textbf{break}\;}
+    $(F,E)\gets\textsc{HarvestFunctionalTests}(C,M)$\;
+    $(A,R,s)\gets\textsc{Gate}(M,F)$; record $s$\;
+    $T\gets\textsc{Merge}(T,A)$\;
+    \If{$a=2$ or $b=0$}{\textbf{break}\;}
+    $G\gets\emptyset$\;
+    \If{$A\neq\emptyset$}{$G\gets\textsc{PriorityGaps}(\textsc{Observe}(M,T))$\;}
+    \If{harvest succeeded and $R=G=\emptyset$}{\textbf{break}\;}
+    $P\gets\textsc{RetryPrompt}(P,E,R,G)$\;
+  }
+}
+\Return $T$\;
+\end{algorithm}
+
+\begin{algorithm}[!htbp]
+\small
+\caption{Observe test-call events and compute atomic coverage}
+\label{alg:observe}
+\KwIn{Module $M$, suite $T$, tolerance $\varepsilon=10^{-9}$}
+\KwOut{Coverage score and site diagnostics}
+$O\gets\textsc{ExtractObligations}(M)$; $H\gets\emptyset$; $B\gets\emptyset$\;
+\ForEach{event $e$ during test calls in the instrumented module}{
+  Record the site and event type, preserving the original runtime value\;
+  \If{$e$ directly reads key $k$ of table $D$}{$H\gets H\cup\{(D,k)\}$\;}
+  \If{$e$ requests a bulk view of $D$}{$B\gets B\cup\{D\}$\;}
+  \If{$e$ is an unsatisfied algebraic or phase site $o$}{
+    Obtain finite, nonempty numerical views when available\;
+    \If{$e$ witnesses Definition~\ref{def:aic} or~\ref{def:pcv} for its family}{
+      $H\gets H\cup\{o\}$\;
+    }
+  }
+}
+$V\gets O\setminus\textsc{NonAlgebraicSites}()$\;
+$q\gets\mathrm{NA}$\;
+\If{$V\neq\emptyset$}{$q\gets 100\,|H\cap V|/|V|$\;}
+\Return $(q,\textsc{Diagnose}(V\setminus H,B,\text{event log}))$\;
+\end{algorithm}
+
+\begin{algorithm}[!htbp]
+\small
+\caption{Gate an incremental batch under sampled API equivalences}
+\label{alg:gate}
+\KwIn{Module $M$, functional candidate tests $F$}
+\KwOut{Retained tests, rejected test records, batch status}
+\If{$F=\emptyset$}{\Return $(F, \emptyset,\, \textsc{NotRun})$\;}
+Install wrappers for eligible APIs, excluding fixed-coordinate contracts\;
+Replay $F$ in an isolated worker using the internal parameters\;
+\If{timeout, worker error, or missing result}{
+  \Return $(F, \emptyset,\, \textsc{GateErrorOrTimeout})$\;
+}
+$R\gets\emptyset$\;
+\ForEach{test $t$ rejected under a triggered transformation $g$}{
+  Add the name and source of $t$ and the family of $g$ to $R$\;
+}
+\If{$R\neq\emptyset$}{
+  \Return $(F\setminus\textsc{Tests}(R),\, R,\, \textsc{RejectedSome})$\;
+}
+\If{no confirmed transformation triggered}{
+  \Return $(F, \emptyset,\, \textsc{NotTriggered})$\;
+}
+\Return $(F, \emptyset,\, \textsc{VerifiedClean})$\;
+\end{algorithm}

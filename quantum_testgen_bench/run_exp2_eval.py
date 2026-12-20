@@ -65,6 +65,8 @@ if str(BENCH_DIR) not in sys.path:
     sys.path.insert(0, str(BENCH_DIR))
 
 import exp2_run_store as store
+from token_guard import budget_job
+from fair_archive import save_full
 from exp2_grading import IncompleteGrade, grade_test_suite
 from equiv_fp_eval import CONFIRMED_TRANSFORMS, evaluate_equiv_fp
 from fair_harness import (
@@ -82,7 +84,7 @@ from faithful_baselines import (
     run_B10_ach,
 )
 from quantum_mutator import MutantSpec
-from qsemcov import format_qsemcov_obligations_for_prompt, run_qsemcov
+from qsemcov import format_qsemcov_obligations_for_prompt, run_qsemcov, saturated_oracle_focus
 from quprobe_final import (
     format_unmasked_witness_lines as format_v41_witness_lines,
     run_diag_final_probe,
@@ -542,6 +544,7 @@ def _generate_base(mod_info, base_url, api_key, model, base_budget):
             code, mi, target_file, target_py,
             accepted_snippets, covered_so_far, fp_cache, exc_cache, require_cov_gain=False,
         )
+        save_full(accepted_snippets)
         if ok:
             break
         if failed_blks and accepted_snippets:
@@ -616,6 +619,7 @@ def _generate_base(mod_info, base_url, api_key, model, base_budget):
                 code, mi, target_file, target_py,
                 accepted_snippets, covered_so_far, fp_cache, exc_cache, require_cov_gain=True,
             )
+            save_full(accepted_snippets)
             if len(covered_so_far) > prev_n:
                 batch_gained = True
             if ok:
@@ -767,7 +771,7 @@ def _invalidate(root, method, mi, *, regrade=False):
 
 
 def ensure_shared_base(mod_info, frozen_mutants, runs_dir, base_url, api_key, model,
-                       base_budget=8, force=False, *, regrade_only=False):
+                       base_budget=8, force=False, *, regrade_only=False, generation_only=False):
     mi = mod_info["module_import"]
     with _lock_for_module(mi):
         freeze_id = _job_freeze(runs_dir, mod_info, frozen_mutants, model, base_budget, base_url=base_url)
@@ -776,12 +780,22 @@ def ensure_shared_base(mod_info, frozen_mutants, runs_dir, base_url, api_key, mo
         entry = _existing_generation(runs_dir, "BASE", mi, freeze_id)
         if entry is None:
             store.require(not regrade_only, f"BASE/{mi}: missing generation for regrade")
-            code, meta, state = _generate_base(mod_info, base_url, api_key, model, base_budget)
+            with budget_job(mod_info, "BASE") as guard:
+                code, meta, state = _generate_base(mod_info, base_url, api_key, model, base_budget)
+                if guard:
+                    meta["budget_audit"] = guard.audit(meta["total_tokens"])
             meta["token_usage_complete"] = _known_token_usage(meta, {})
+            save_full(code=code)
             state["base_meta"] = meta
             if _generation_outage(code, meta, {}):
                 raise RuntimeError(f"BASE/{mi}: generation infrastructure failure")
             entry = store.checkpoint(runs_dir, "BASE", mi, {"BASE": code}, meta, freeze_id, state=state)
+        if generation_only:
+            from exp2_grading import measure_generation_coverage
+            coverage = measure_generation_coverage(entry["codes"]["BASE"], mod_info)
+            return None, {**entry["base_state"],
+                          "base_cov_pct": coverage["valid_line_coverage_pct"],
+                          "generation_sha256": entry["sha256"]}
         rec = _grade_checkpoint(runs_dir, entry, "BASE", mod_info, [asdict(m) for m in frozen_mutants])
         state = {**entry["base_state"], "base_cov_pct": rec["sandbox"]["valid_line_coverage_pct"],
                  "generation_sha256": entry["sha256"]}
@@ -1871,17 +1885,32 @@ def run_p3_qsemcov(
     fp_agg = {"cand_passed_fns": 0, "cand_failed_fns": 0, "cand_total_fns": 0, "accepted_fns": 0, "rejected_runtime_d": 0}
     round_logs: list[dict[str, Any]] = []
 
+    # Opt-in reuse only within a single observation and its prompt construction.
+    observed_code = None
+
     def _measure_sem(tag: str) -> dict[str, Any]:
+        nonlocal observed_code
+        observed_code = None
         nonlocal diag_wall_sec
         if not enable_qsemcov:
             return {}
         mcode = _strict_merge(accepted_snippets, target_file, target_py)
+        if mod_info.get("dev_reuse_merge") is True:
+            observed_code = mcode
         if not mcode:
             return {}
         t_s = time.perf_counter()
-        sem = run_qsemcov(mcode, mi, target_file, target_py, timeout_sec=120)
+        options = {"batch_oracle": True} if mod_info.get("dev_batch_probe") else {}
+        if mod_info.get("dev_return_probe"):
+            if options:
+                raise ValueError("choose one return probe")
+            options = {"return_probe": True}
+        sem = run_qsemcov(mcode, mi, target_file, target_py, timeout_sec=120, **options)
+        if options and sem.get("error"):
+            raise RuntimeError("return observation incomplete")
         diag_wall_sec += time.perf_counter() - t_s
         sem_logs.append({
+            **{key: sem[key] for key in options},
             "tag": tag,
             "wall_sec": sem.get("wall_sec", 0.0),
             "error": sem.get("error", ""),
@@ -1950,12 +1979,13 @@ def run_p3_qsemcov(
                         })
                         failed_blks.append((rj["name"], rj["source"]))
 
+            save_full(accepted_snippets)
             sem_after: dict[str, Any] = {}
             rem_block = ""
             if att + 1 < max_att and llm.remaining() > 0 and enable_qsemcov and len(accepted_snippets) > prev_n_snips:
                 sem_after = _measure_sem(f"{tag}_att{att+1}_post")
                 if _has_priority_gaps(sem_after):
-                    mcode_now = _strict_merge(accepted_snippets, target_file, target_py)
+                    mcode_now = observed_code if observed_code is not None else _strict_merge(accepted_snippets, target_file, target_py)
                     rem_block = format_qsemcov_obligations_for_prompt(sem_after, test_code=mcode_now, max_items=12)
 
             round_logs.append({
@@ -2005,13 +2035,23 @@ def run_p3_qsemcov(
                     msgs.append({"role": "assistant", "content": reply})
                     msgs.append({"role": "user", "content": f"Failed ({res.verdict}, wall={res.wall_time_sec:.1f}s):\n{res.error_excerpt}\nFix and return ONLY ```python ... ```."})
 
-    for r_idx in (1, 2):
+    shared = mod_info.get("dev_replay_round1")
+    if shared:
+        accepted_snippets = shared["snippets"]
+        covered_so_far = set(shared["covered"])
+        fp_cache, exc_cache = shared["fp"], shared["exc"]
+        sem_logs, round_logs = shared["sem"], shared["rounds"]
+        initial_sem, fp_agg = shared["initial"], shared["agg"]
+        llm.calls_used = shared["calls"]
+        llm.prompt_tokens, llm.completion_tokens = shared["tokens"]
+        llm.returned_models.update(shared["models"])
+    for r_idx in ((2,) if shared else (1, 2)):
         if llm.remaining() <= 0:
             break
         sem_now = _measure_sem(f"R{r_idx}_pre")
         if r_idx == 1:
             initial_sem = sem_now
-        cur_merged = _strict_merge(accepted_snippets, target_file, target_py)
+        cur_merged = observed_code if observed_code is not None else _strict_merge(accepted_snippets, target_file, target_py)
         sem_block = format_qsemcov_obligations_for_prompt(sem_now, test_code=cur_merged, max_items=16) if enable_qsemcov else ""
         alg_ctx = format_algebraic_context(fp_cache, exc_cache)
 
@@ -2023,6 +2063,8 @@ def run_p3_qsemcov(
                 uncov_note = "Remaining uncovered branches:\n" + "\n".join(u_lines) + "\n\n"
 
         sem_section = (sem_block + "\n\n") if sem_block else ""
+        if mod_info.get("dev_observation_pair") and enable_qsemcov:
+            sem_logs[-1]["feedback_chars"] = len(sem_block)
         if r_idx == 1:
             focus = (
                 "Round 1/2 Focus (Priority-1 White-Box `Q-SemCov` Obligations + Full-Module Quantum Hardening):\n"
@@ -2050,6 +2092,30 @@ def run_p3_qsemcov(
                 "non-commuting qubit-swap asymmetry `[I5]`, and boundary/exception contracts), strictly obeying the contract-safe equivalence rules below."
             )
 
+        if enable_qsemcov and mod_info.get("dev_saturated_oracle") is True:
+            oracle_focus = saturated_oracle_focus(sem_now, r_idx)
+            if oracle_focus:
+                sem_logs[-1]["saturated_oracle"] = True
+                focus = oracle_focus
+        if enable_qsemcov and r_idx == 1 and mod_info.get("dev_action_focus") is True:
+            from action_focus import action_hints
+            hints = action_hints(sem_now, src)
+            sem_logs[-1]["action_hints"] = sorted(hints)
+            for hint in hints.values():
+                focus += "\n" + hint
+        if enable_qsemcov and r_idx == 2 and mod_info.get("dev_phase_focus") is True:
+            from phase_focus import phase_hint
+            hint = phase_hint(sem_now)
+            if hint:
+                sem_logs[-1]["phase_hint"] = True
+                focus += "\n" + hint
+        if enable_qsemcov and r_idx == 2 and mod_info.get("dev_backend_focus") is True:
+            from backend_focus import backend_hint
+            hint = backend_hint(src, covered_so_far, target_py,
+                                joint_gradient=mod_info.get("dev_joint_gradient") is True)
+            sem_logs[-1]["backend_hint"] = hint
+            if hint:
+                focus += "\n" + hint
         p_body = (
             f"Module `{mi}` currently achieves {base_cov_pct:.1f}% valid line coverage (White-Box Q-SemCov Hardening Round {r_idx}/2).\n"
             f"{sem_section}{uncov_note}"
@@ -2057,10 +2123,50 @@ def run_p3_qsemcov(
             f"{working_preamble}{alg_ctx}\n\n{focus}\n{HIGH_LEVEL_QUANTUM_PRINCIPLES}{BUDGET_NOTE}\n"
             f"Target module source (docstring-compacted):\n```python\n{compact_full_src}\n```"
         )
-        _run_round(f"QSEMCOV_R{r_idx}", r_idx, p_body, max_att=2)
+        if mod_info.get("dev_return_probe"):
+            from return_feedback import build_feedback
+            note = build_feedback(sem_now["return_probe"])
+            sem_logs[-1].update(return_candidate=note, common_prompt_sha256=sha256_str(p_body))
+            if note and mod_info.get("dev_return_feedback"):
+                p_body += "\n" + note
+            sem_logs[-1]["prompt_sha256"] = sha256_str(p_body)
+        if mod_info.get("dev_batch_probe"):
+            from batch_oracle import hint
+            note = hint(sem_now["batch_oracle"], contract=mod_info.get("dev_vjp_contract") is True) if mod_info.get("dev_batch_feedback") else ""
+            sem_logs[-1]["batch_hint"] = note
+            if note:
+                p_body += "\n" + note
+        if mod_info.get("dev_interior_focus") and sem_logs:
+            from interior_focus import interior_hint
+            note = interior_hint(src, covered_so_far)
+            sem_logs[-1]["interior_hint"] = note
+            if note:
+                p_body += "\n" + note
+        if r_idx == 2 and mod_info.get("dev_diagnostic_focus") is True:
+            from exception_focus import diagnostic_hint
+            note = diagnostic_hint(src, covered_so_far)
+            if sem_logs:
+                sem_logs[-1]["diagnostic_hint"] = note
+            if note:
+                p_body += "\n" + note
+        if r_idx == 2 and mod_info.get("dev_exception_focus") is True:
+            from exception_focus import exception_hint
+            hint = exception_hint(src, covered_so_far)
+            sem_logs[-1]["exception_hint"] = hint
+            if hint:
+                p_body += "\n" + hint
+        _run_round(f"QSEMCOV_R{r_idx}", r_idx, p_body,
+                   max_att=1 if mod_info.get("dev_one_attempt") is True else 2)
+        if r_idx == 1 and mod_info.get("dev_save_round1") and not llm.error_count:
+            from exp2_run_store import atomic_json
+            atomic_json(Path(mod_info["dev_save_round1"]), dict(
+                snippets=accepted_snippets, covered=sorted(covered_so_far), fp=fp_cache,
+                exc=exc_cache, sem=sem_logs, rounds=round_logs, initial=initial_sem,
+                agg=fp_agg, calls=llm.calls_used, models=sorted(llm.returned_models),
+                tokens=[llm.prompt_tokens, llm.completion_tokens]))
 
     final_sem = _measure_sem("FINAL")
-    final_code = _strict_merge(accepted_snippets, target_file, target_py)
+    final_code = observed_code if observed_code is not None else _strict_merge(accepted_snippets, target_file, target_py)
     p3_wall = round(time.perf_counter() - t0, 2)
     bm = base_state.get("base_meta") or {}
     p3_in, p3_out = llm.prompt_tokens, llm.completion_tokens
@@ -2171,9 +2277,15 @@ def run_one_exp2(
     p3_budget: int = 4,
     agent_timeout: int = 1800,
     force: bool = False,
-    *, regrade_only: bool = False,
+    *, regrade_only: bool = False, generation_only: bool = False, fair_archive=None,
 ) -> list[dict[str, Any]]:
     mi = mod_info["module_import"]
+    if generation_only:
+        store.require(not regrade_only and not force and method in {
+            "QSemCov_Full", "B5_swe_agent", "B6_deepseek_harness"}, "invalid fair generation mode")
+        for arm in (["BASE", method] if method == "QSemCov_Full" else [method]):
+            store.require(not store.path_for(runs_dir, arm, mi, ".generated.json").exists(),
+                          "fair generation requires fresh checkpoints")
     if method not in RQ1_FULL_METHODS:
         raise ValueError(f"Unknown method: {method}")
     if method == "BASE":
@@ -2185,7 +2297,7 @@ def run_one_exp2(
     base_state = None
     if method in BASE_DEPENDENT_ARMS:
         _, base_state = ensure_shared_base(mod_info, frozen_mutants, runs_dir, base_url, api_key,
-                                           model, base_budget, regrade_only=regrade_only)
+                                           model, base_budget, regrade_only=regrade_only, generation_only=generation_only)
     if force:
         _invalidate(runs_dir, method, mi)
     base_id = base_state["generation_sha256"] if base_state is not None else None
@@ -2267,14 +2379,56 @@ def run_one_exp2(
         elif method == "QSemCov_Full":
             assert base_state is not None
             c, m = run_p3_qsemcov(mod_info, base_state, base_url, api_key, model, p3_budget=p3_budget, enable_qsemcov=True, enable_equiv_gate=True)
+            if "standalone_phase_scopes" in mod_info or "standalone_phase_apis" in mod_info:
+                from full_suite_gate import refine
+                scopes = mod_info.get("standalone_phase_scopes", [])
+                apis = mod_info.get("standalone_phase_apis", [])
+                store.require(isinstance(apis, list) and all(isinstance(s, str) and s.isidentifier() for s in apis),
+                              "expected reviewed standalone circuit API names")
+                store.require(isinstance(scopes, list) and all(isinstance(s, str) for s in scopes),
+                              "expected a list of reviewed standalone circuit assertion scopes")
+                start = time.perf_counter()
+                c, audit = refine(c, mi, Path(mod_info["target_python"]), scopes, apis=apis)
+                audit["wall_sec"] = round(time.perf_counter() - start, 3)
+                m["full_suite_gate"] = audit
+                m["gen_wall_sec"] += audit["wall_sec"]
+            save_full(code=c)
             return c, None, m
         raise ValueError(f"Unknown method: {method}")
 
     if entry is None:
         store.require(not regrade_only, f"{method}/{mi}: missing generation for regrade")
-        code, filtered, meta = _invoke()
         base_meta = base_state["base_meta"] if base_state else {}
+        via_relay = "dev_token_limit" in mod_info and method in {"B5_swe_agent", "B6_deepseek_harness"}
+        with budget_job(mod_info, method, base_meta.get("total_tokens", 0), relayed=via_relay) as guard:
+            if via_relay:
+                from agent_relay import SuiteSnapshots, provider, relay
+                src = target_file.read_text(encoding="utf-8", errors="replace")
+                snapshots = SuiteSnapshots(fair_archive)
+                journal = store.path_for(runs_dir, method, mi, ".relay.json")
+                store.require(not journal.exists(), "an earlier relay attempt exists; use a new run directory")
+                with relay(guard, model, provider(base_url, api_key), snapshots, journal) as (port, ticket):
+                    if method == "B6_deepseek_harness":
+                        code, meta = run_B6_deepseek_harness(
+                            src, mi, mod_info["docker_image"], ticket, timeout_sec=agent_timeout,
+                            relay_port=port, relay_model=model, snapshots=snapshots)
+                        meta["timeout_sec_budget"] = agent_timeout
+                    else:
+                        code, meta = run_B5_swe_agent(src, mi, mod_info["swe_docker_image"],
+                                                     f"http://127.0.0.1:{port}/v1", ticket, model,
+                                                     timeout_sec=agent_timeout, snapshots=snapshots)
+                        meta["timeout_sec_budget"] = agent_timeout
+                filtered = None
+                charged = [e for e in guard.events if e["status"] == "charged"]
+                meta.update(api_calls=len(charged), input_tokens=sum(e["prompt"] for e in charged),
+                            output_tokens=sum(e["completion"] for e in charged), total_tokens=guard.used)
+            else:
+                code, filtered, meta = _invoke()
+            if guard:
+                meta["budget_audit"] = guard.audit(meta["total_tokens"])
         retry = _generation_outage(code, meta, base_meta)
+        if retry and guard:
+            raise RuntimeError("budgeted generation incomplete; automatic retry disabled")
         if retry:
             first = meta
             code, filtered, meta = _invoke()
@@ -2297,6 +2451,8 @@ def run_one_exp2(
         path = store.path_for(runs_dir, arm, mi, ".py")
         if not path.exists():
             store.atomic_text(path, suite)
+    if generation_only:
+        return []
     names = set(base_state["base_test_names"]) if base_state is not None else None
     raw_mutants = [asdict(item) for item in frozen_mutants]
     recs = [_grade_checkpoint(runs_dir, entry, arm, mod_info, raw_mutants, names)
@@ -2459,8 +2615,23 @@ def _freeze_inputs(exp2_dir, model, base_budget, p3_budget, agent_timeout, endpo
     modules = {}
     for mod in store.read_json(exp2_dir / "exp2_manifest.json")["quantum_modules"]:
         mi = mod["module_import"]
+        if "standalone_phase_scopes" in mod or "standalone_phase_apis" in mod:
+            files["full_suite_gate.py"] = sha256_file(BENCH_DIR / "full_suite_gate.py")
         files["target/" + mi] = sha256_file(Path(mod["module_path"]))
         modules[mi] = store.digest([mod, pools[mi]])
+        if mod.get("dev_interior_focus"):
+            files["interior_focus.py"] = sha256_file(BENCH_DIR / "interior_focus.py")
+        if mod.get("dev_batch_probe"):
+            files["batch_oracle.py"] = sha256_file(BENCH_DIR / "batch_oracle.py")
+        if mod.get("dev_diagnostic_focus") or mod.get("dev_exception_focus"):
+            files["exception_focus.py"] = sha256_file(BENCH_DIR / "exception_focus.py")
+        if "dev_token_limit" in mod:
+            files["token_guard.py"] = sha256_file(BENCH_DIR / "token_guard.py")
+            files["deepseek_meter.py"] = sha256_file(BENCH_DIR / "deepseek_meter.py")
+            files["agent_relay.py"] = sha256_file(BENCH_DIR / "agent_relay.py")
+            files["swe_launch.py"] = sha256_file(BENCH_DIR / "swe_launch.py")
+            for name in ("sweagent_testgen.yaml", "dsh_csu_deepseek.patch.yml"):
+                files[name] = sha256_file(BENCH_DIR / name)
     return dict(schema=store.SCHEMA, files=files, module_inputs=modules, model=model, base_budget_calls=base_budget,
                 p3_budget_calls=p3_budget, agent_timeout=agent_timeout, endpoint_sha256=endpoint_hash,
                 shared_toolbox_sha256=sha256_str(SHARED_QUANTUM_TOOLBOX), seed=42)
