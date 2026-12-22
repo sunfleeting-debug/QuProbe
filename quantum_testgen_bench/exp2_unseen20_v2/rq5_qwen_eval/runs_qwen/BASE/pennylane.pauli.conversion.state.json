@@ -1,0 +1,1652 @@
+{
+  "module_import": "pennylane.pauli.conversion",
+  "base_code": "# === Segment 0 ===\nimport numpy as np\n\nimport scipy.sparse as sps\n\nimport pytest\n\nimport pennylane as qp\n\nfrom pennylane.pauli.conversion import (\n    pauli_decompose,\n    pauli_sentence,\n    is_pauli_sentence,\n    _validate_and_normalize_decomposition_inputs,\n    _validate_sparse_matrix_shape,\n    _check_hermitian_sparse,\n    _generalized_pauli_decompose,\n    _generalized_pauli_decompose_sparse,\n)\n\nfrom pennylane.pauli.pauli_arithmetic import (\n    I,\n    X,\n    Y,\n    Z,\n    PauliWord,\n    PauliSentence,\n)\n\nfrom pennylane.ops import PauliX, PauliY, PauliZ, Identity, Prod, SProd, Sum\n\ndef _reconstruct_from_pauli_sentence(ps, wire_order):\n    \"\"\"Reconstruct the matrix from a PauliSentence using tensor products.\"\"\"\n    n = len(wire_order)\n    dim = 2 ** n\n    pauli_mats = {\n        I: np.eye(2, dtype=complex),\n        X: np.array([[0, 1], [1, 0]], dtype=complex),\n        Y: np.array([[0, -1j], [1j, 0]], dtype=complex),\n        Z: np.array([[1, 0], [0, -1]], dtype=complex),\n    }\n    result = np.zeros((dim, dim), dtype=complex)\n    for word, coeff in ps.items():\n        mats = []\n        for w in wire_order:\n            op = word[w]\n            mats.append(pauli_mats[op])\n        full = mats[0]\n        for m in mats[1:]:\n            full = np.kron(full, m)\n        result += complex(coeff) * full\n    return result\n\nclass TestValidateAndNormalizeDecompositionInputs:\n    def test_valid_1qubit(self):\n        num_qubits, wire_order = _validate_and_normalize_decomposition_inputs((2, 2))\n        assert num_qubits == 1\n        assert list(wire_order) == [0]\n\n    def test_valid_2qubit(self):\n        num_qubits, wire_order = _validate_and_normalize_decomposition_inputs((4, 4))\n        assert num_qubits == 2\n        assert list(wire_order) == [0, 1]\n\n    def test_valid_3qubit(self):\n        num_qubits, wire_order = _validate_and_normalize_decomposition_inputs((8, 8))\n        assert num_qubits == 3\n        assert list(wire_order) == [0, 1, 2]\n\n    def test_custom_wire_order(self):\n        num_qubits, wire_order = _validate_and_normalize_decomposition_inputs(\n            (4, 4), wire_order=[5, 3]\n        )\n        assert num_qubits == 2\n        assert list(wire_order) == [5, 3]\n\n    def test_non_square_raises(self):\n        with pytest.raises(ValueError, match=\"square\"):\n            _validate_and_normalize_decomposition_inputs((2, 4))\n\n    def test_non_power_of_two_raises(self):\n        with pytest.raises(ValueError, match=\"power of 2\"):\n            _validate_and_normalize_decomposition_inputs((3, 3))\n\n    def test_empty_sparse_raises(self):\n        with pytest.raises(ValueError, match=\"empty\"):\n            _validate_and_normalize_decomposition_inputs((0, 0), is_sparse=True)\n\n    def test_wire_order_mismatch_raises(self):\n        with pytest.raises(ValueError, match=\"not compatible\"):\n            _validate_and_normalize_decomposition_inputs((4, 4), wire_order=[0, 1, 2])\n\n    def test_1x1_matrix(self):\n        num_qubits, wire_order = _validate_and_normalize_decomposition_inputs((1, 1))\n        assert num_qubits == 0\n        assert list(wire_order) == []\n\nclass TestValidateSparseMatrixShape:\n    def test_valid_shape(self):\n        _validate_sparse_matrix_shape((4, 4))  # should not raise\n\n    def test_empty_raises(self):\n        with pytest.raises(ValueError, match=\"empty\"):\n            _validate_sparse_matrix_shape((0, 0))\n\n    def test_non_square_raises(self):\n        with pytest.raises(ValueError, match=\"square\"):\n            _validate_sparse_matrix_shape((2, 4))\n\n    def test_non_power_of_two_raises(self):\n        with pytest.raises(ValueError, match=\"power of 2\"):\n            _validate_sparse_matrix_shape((6, 6))\n\nclass TestCheckHermitianSparse:\n    def test_hermitian_passes(self):\n        H = sps.csr_matrix(np.array([[2, 1 + 1j], [1 - 1j, 3]], dtype=complex))\n        _check_hermitian_sparse(H)  # should not raise\n\n    def test_non_hermitian_raises(self):\n        H = sps.csr_matrix(np.array([[1, 2], [0, 1]], dtype=complex))\n        with pytest.raises(ValueError, match=\"not Hermitian\"):\n            _check_hermitian_sparse(H)\n\n    def test_identity_hermitian(self):\n        H = sps.eye(4, format=\"csr\")\n        _check_hermitian_sparse(H)  # should not raise\n\nclass TestPauliDecomposeDense:\n    def test_single_qubit_Z(self):\n        H = np.array([[1, 0], [0, -1]], dtype=complex)\n        ps = pauli_decompose(H, pauli=True)\n        assert isinstance(ps, PauliSentence)\n        reconstructed = _reconstruct_from_pauli_sentence(ps, [0])\n        np.testing.assert_allclose(reconstructed, H, atol=1e-10)\n\n    def test_single_qubit_X(self):\n        H = np.array([[0, 1], [1, 0]], dtype=complex)\n        ps = pauli_decompose(H, pauli=True)\n        reconstructed = _reconstruct_from_pauli_sentence(ps, [0])\n        np.testing.assert_allclose(reconstructed, H, atol=1e-10)\n\n    def test_single_qubit_Y(self):\n        H = np.array([[0, -1j], [1j, 0]], dtype=complex)\n        ps = pauli_decompose(H, pauli=True)\n        reconstructed = _reconstruct_from_pauli_sentence(ps, [0])\n        np.testing.assert_allclose(reconstructed, H, atol=1e-10)\n\n    def test_single_qubit_identity(self):\n        H = np.eye(2, dtype=complex)\n        ps = pauli_decompose(H, pauli=True)\n        reconstructed = _reconstruct_from_pauli_sentence(ps, [0])\n        np.testing.assert_allclose(reconstructed, H, atol=1e-10)\n\n    def test_two_qubit_ZZ(self):\n        H = np.diag([1, -1, -1, 1]).astype(complex)\n        ps = pauli_decompose(H, pauli=True)\n        reconstructed = _reconstruct_from_pauli_sentence(ps, [0, 1])\n        np.testing.assert_allclose(reconstructed, H, atol=1e-10)\n\n    def test_two_qubit_hermitian_random(self):\n        rng = np.random.default_rng(42)\n        A = rng.standard_normal((4, 4)) + 1j * rng.standard_normal((4, 4))\n        H = A + A.conj().T  # Hermitian\n        ps = pauli_decompose(H, pauli=True)\n        reconstructed = _reconstruct_from_pauli_sentence(ps, [0, 1])\n        np.testing.assert_allclose(reconstructed, H, atol=1e-10)\n\n    def test_three_qubit_hermitian(self):\n        rng = np.random.default_rng(42)\n        A = rng.standard_normal((8, 8)) + 1j * rng.standard_normal((8, 8))\n        H = A + A.conj().T\n        ps = pauli_decompose(H, pauli=True)\n        reconstructed = _reconstruct_from_pauli_sentence(ps, [0, 1, 2])\n        np.testing.assert_allclose(reconstructed, H, atol=1e-10)\n\n    def test_hide_identity(self):\n        H = np.diag([1, -1]).astype(complex)\n        ps = pauli_decompose(H, pauli=True, hide_identity=True)\n        # Should not contain identity-only word\n        for word in ps.keys():\n            assert not all(op == I for op in word.values())\n\n    def test_non_hermitian_raises(self):\n        H = np.array([[1, 2], [0, -1]], dtype=complex)\n        with pytest.raises(ValueError, match=\"not Hermitian\"):\n            pauli_decompose(H, check_hermitian=True)\n\n    def test_check_hermitian_false_allows_non_hermitian(self):\n        H = np.array([[1, 2], [0, -1]], dtype=complex)\n        # Should not raise\n        result = pauli_decompose(H, check_hermitian=False, pauli=True)\n        assert isinstance(result, PauliSentence)\n\n    def test_wire_order(self):\n        H = np.diag([1, -1]).astype(complex)\n        ps = pauli_decompose(H, pauli=True, wire_order=[5])\n        # The PauliWord should use wire 5\n        words = list(ps.keys())\n        assert len(words) >= 1\n        # Check that wire 5 is used\n        found_wire5 = any(5 in word.wires for word in words)\n        assert found_wire5\n\n    def test_pauli_coefficients_real_for_hermitian(self):\n        rng = np.random.default_rng(42)\n        A = rng.standard_normal((4, 4)) + 1j * rng.standard_normal((4, 4))\n        H = A + A.conj().T\n        ps = pauli_decompose(H, pauli=True, check_hermitian=True)\n        for coeff in ps.values():\n            assert abs(np.imag(coeff)) < 1e-10\n\n    def test_decompose_pauliX_matrix(self):\n        \"\"\"Decompose the matrix representation of PauliX.\"\"\"\n        H = qp.matrix(PauliX(0))\n        ps = pauli_decompose(H, pauli=True)\n        reconstructed = _reconstruct_from_pauli_sentence(ps, [0])\n        np.testing.assert_allclose(reconstructed, H, atol=1e-10)\n\n    def test_decompose_pauliY_matrix(self):\n        H = qp.matrix(PauliY(0))\n        ps = pauli_decompose(H, pauli=True)\n        reconstructed = _reconstruct_from_pauli_sentence(ps, [0])\n        np.testing.assert_allclose(reconstructed, H, atol=1e-10)\n\n    def test_decompose_pauliZ_matrix(self):\n        H = qp.matrix(PauliZ(0))\n        ps = pauli_decompose(H, pauli=True)\n        reconstructed = _reconstruct_from_pauli_sentence(ps, [0])\n        np.testing.assert_allclose(reconstructed, H, atol=1e-10)\n\n    def test_two_qubit_XY(self):\n        H = qp.matrix(qp.ops.Prod(PauliX(0), PauliY(1)))\n        ps = pauli_decompose(H, pauli=True)\n        reconstructed = _reconstruct_from_pauli_sentence(ps, [0, 1])\n        np.testing.assert_allclose(reconstructed, H, atol=1e-10)\n\nclass TestPauliDecomposeSparse:\n    def test_sparse_Z(self):\n        H = sps.csr_matrix(np.array([[1, 0], [0, -1]], dtype=complex))\n        ps = pauli_decompose(H, pauli=True)\n        reconstructed = _reconstruct_from_pauli_sentence(ps, [0])\n        np.testing.assert_allclose(reconstructed, H.toarray(), atol=1e-10)\n\n    def test_sparse_hermitian_2qubit(self):\n        rng = np.random.default_rng(42)\n        A = rng.standard_normal((4, 4)) + 1j * rng.standard_normal((4, 4))\n        H_dense = A + A.conj().T\n        H = sps.csr_matrix(H_dense)\n        ps = pauli_decompose(H, pauli=True)\n        reconstructed = _reconstruct_from_pauli_sentence(ps, [0, 1])\n        np.testing.assert_allclose(reconstructed, H_dense, atol=1e-10)\n\n    def test_sparse_non_hermitian_raises(self):\n        H = sps.csr_matrix(np.array([[1, 2], [0, -1]], dtype=complex))\n        with pytest.raises(ValueError, match=\"not Hermitian\"):\n            pauli_decompose(H, check_hermitian=True)\n\n    def test_sparse_3qubit(self):\n        rng = np.random.default_rng(42)\n        A = rng.standard_normal((8, 8)) + 1j * rng.standard_normal((8, 8))\n        H_dense = A + A.conj().T\n        H = sps.csr_matrix(H_dense)\n        ps = pauli_decompose(H, pauli=True)\n        reconstructed = _reconstruct_from_pauli_sentence(ps, [0, 1, 2])\n        np.testing.assert_allclose(reconstructed, H_dense, atol=1e-10)\n\n    def test_sparse_hide_identity(self):\n        H = sps.csr_matrix(np.diag([1, -1]).astype(complex))\n        ps = pauli_decompose(H, pauli=True, hide_identity=True)\n        for word in ps.keys():\n            assert not all(op == I for op in word.values())\n\nclass TestGeneralizedPauliDecompose:\n    def test_identity_decomposition(self):\n        H = np.eye(2, dtype=complex)\n        coeffs, obs = _generalized_pauli_decompose(H, pauli=True)\n        # Should have exactly one term: identity with coeff 1\n        assert len(coeffs) == 1\n        assert np.allclose(coeffs[0], 1.0)\n\n    def test_pauli_x_decomposition(self):\n        H = np.array([[0, 1], [1, 0]], dtype=complex)\n        coeffs, obs = _generalized_pauli_decompose(H, pauli=True)\n        # Should have exactly one term: X with coeff 1\n        assert len(coeffs) == 1\n        assert np.allclose(coeffs[0], 1.0)\n\n    def test_reconstruction_from_coeffs_obs(self):\n        rng = np.random.default_rng(42)\n        A = rng.standard_normal((4, 4)) + 1j * rng.standard_normal((4, 4))\n        H = A + A.conj().T\n        coeffs, obs = _generalized_pauli_decompose(H, pauli=True)\n        # Reconstruct\n        pauli_mats = {\n            I: np.eye(2, dtype=complex),\n            X: np.array([[0, 1], [1, 0]], dtype=complex),\n            Y: np.array([[0, -1j], [1j, 0]], dtype=complex),\n            Z: np.array([[1, 0], [0, -1]], dtype=complex),\n        }\n        reconstructed = np.zeros((4, 4), dtype=complex)\n        for coeff, obs_term in zip(coeffs, obs):\n            mats = [pauli_mats[op] for op, w in obs_term]\n            full = mats[0]\n            for m in mats[1:]:\n                full = np.kron(full, m)\n            reconstructed += complex(coeff) * full\n        np.testing.assert_allclose(reconstructed, H, atol=1e-10)\n\nclass TestGeneralizedPauliDecomposeSparse:\n    def test_sparse_identity(self):\n        H = sps.csr_matrix(np.eye(2, dtype=complex))\n        coeffs, obs = _generalized_pauli_decompose_sparse(H, pauli=True)\n        assert len(coeffs) == 1\n        assert np.allclose(coeffs[0], 1.0)\n\n    def test_sparse_reconstruction(self):\n        rng = np.random.default_rng(42)\n        A = rng.standard_normal((4, 4)) + 1j * rng.standard_normal((4, 4))\n        H_dense = A + A.conj().T\n        H = sps.csr_matrix(H_dense)\n        coeffs, obs = _generalized_pauli_decompose_sparse(H, pauli=True)\n        pauli_mats = {\n            I: np.eye(2, dtype=complex),\n            X: np.array([[0, 1], [1, 0]], dtype=complex),\n            Y: np.array([[0, -1j], [1j, 0]], dtype=complex),\n            Z: np.array([[1, 0], [0, -1]], dtype=complex),\n        }\n        reconstructed = np.zeros((4, 4), dtype=complex)\n        for coeff, obs_term in zip(coeffs, obs):\n            mats = [pauli_mats[op] for op, w in obs_term]\n            full = mats[0]\n            for m in mats[1:]:\n                full = np.kron(full, m)\n            reconstructed += complex(coeff) * full\n        np.testing.assert_allclose(reconstructed, H_dense, atol=1e-10)\n\nclass TestPauliSentence:\n    def test_from_pauliX(self):\n        op = PauliX(0)\n        ps = pauli_sentence(op)\n        assert isinstance(ps, PauliSentence)\n        assert len(ps) == 1\n        word = list(ps.keys())[0]\n        assert word[0] == X\n        assert np.isclose(ps[word], 1.0)\n\n    def test_from_pauliY(self):\n        op = PauliY(2)\n        ps = pauli_sentence(op)\n        assert isinstance(ps, PauliSentence)\n        word = list(ps.keys())[0]\n        assert word[2] == Y\n        assert np.isclose(ps[word], 1.0)\n\n    def test_from_pauliZ(self):\n        op = PauliZ(1)\n        ps = pauli_sentence(op)\n        assert isinstance(ps, PauliSentence)\n        word = list(ps.keys())[0]\n        assert word[1] == Z\n        assert np.isclose(ps[word], 1.0)\n\n    def test_from_identity(self):\n        op = Identity(wires=0)\n        ps = pauli_sentence(op)\n        assert isinstance(ps, PauliSentence)\n        assert len(ps) == 1\n        assert np.isclose(list(ps.values())[0], 1.0)\n\n    def test_from_sprod(self):\n        op = SProd(2.5, PauliZ(0))\n        ps = pauli_sentence(op)\n        assert isinstance(ps, PauliSentence)\n        word = list(ps.keys())[0]\n        coeff = ps[word]\n        assert np.isclose(coeff, 2.5)\n        assert word[0] == Z\n\n    def test_from_prod(self):\n        op = Prod(PauliX(0), PauliY(1))\n        ps = pauli_sentence(op)\n        assert isinstance(ps, PauliSentence)\n        word = list(ps.keys())[0]\n        assert word[0] == X\n        assert word[1] == Y\n        assert np.isclose(ps[word], 1.0)\n\n    def test_from_sum(self):\n        op = Sum(PauliX(0), PauliZ(0))\n        ps = pauli_sentence(op)\n        assert isinstance(ps, PauliSentence)\n        # Should have two terms\n        assert len(ps) == 2\n        coeffs = sorted([abs(c) for c in ps.values()])\n        assert np.allclose(coeffs, [1.0, 1.0])\n\n    def test_from_pauli_word(self):\n        pw = PauliWord({0: X, 1: Z})\n        ps = pauli_sentence(pw)\n        assert isinstance(ps, PauliSentence)\n        assert len(ps) == 1\n        assert np.isclose(list(ps.values())[0], 1.0)\n\n    def test_from_pauli_sentence_passthrough(self):\n        pw = PauliWord({0: X})\n        original = PauliSentence({pw: 3.0})\n        result = pauli_sentence(original)\n        assert result is original\n\n    def test_from_hamiltonian(self):\n        ham = qp.Hamiltonian([2.0, 3.0], [PauliX(0), PauliZ(0)])\n        ps = pauli_sentence(ham)\n        assert isinstance(ps, PauliSentence)\n        assert len(ps) == 2\n        # Check coefficients\n        coeff_vals = sorted(ps.values())\n        assert np.isclose(coeff_vals[0], 2.0) or np.isclose(coeff_vals[0], 3.0)\n        assert np.isclose(coeff_vals[1], 3.0) or np.isclose(coeff_vals[1], 2.0)\n\n    def test_unsupported_op_raises(self):\n        # A non-Pauli operator should raise\n        op = qp.RX(0.5, wires=0)\n        with pytest.raises(ValueError, match=\"linear combination of Pauli\"):\n            pauli_sentence(op)\n\n    def test_sprod_negative_scalar(self):\n        op = SProd(-1.5, PauliY(0))\n        ps = pauli_sentence(op)\n        word = list(ps.keys())[0]\n        assert np.isclose(ps[word], -1.5)\n        assert word[0] == Y\n\n    def test_prod_three_factors(self):\n        op = Prod(PauliX(0), PauliY(1), PauliZ(2))\n        ps = pauli_sentence(op)\n        assert isinstance(ps, PauliSentence)\n        word = list(ps.keys())[0]\n        assert word[0] == X\n        assert word[1] == Y\n        assert word[2] == Z\n\nclass TestIsPauliSentence:\n    def test_pauliX_is_pauli_sentence(self):\n        assert is_pauli_sentence(PauliX(0)) is True\n\n    def test_pauliY_is_pauli_sentence(self):\n        assert is_pauli_sentence(PauliY(0)) is True\n\n    def test_pauliZ_is_pauli_sentence(self):\n        assert is_pauli_sentence(PauliZ(0)) is True\n\n    def test_identity_is_pauli_sentence(self):\n        assert is_pauli_sentence(Identity(wires=0)) is True\n\n    def test_sprod_is_pauli_sentence(self):\n        assert is_pauli_sentence(SProd(2.0, PauliX(0))) is True\n\n    def test_prod_is_pauli_sentence(self):\n        assert is_pauli_sentence(Prod(PauliX(0), PauliZ(1))) is True\n\n    def test_sum_is_pauli_sentence(self):\n        assert is_pauli_sentence(Sum(PauliX(0), PauliZ(0))) is True\n\n    def test_hamiltonian_is_pauli_sentence(self):\n        ham = qp.Hamiltonian([1.0], [PauliX(0)])\n        assert is_pauli_sentence(ham) is True\n\n    def test_rx_is_not_pauli_sentence(self):\n        assert is_pauli_sentence(qp.RX(0.5, wires=0)) is False\n\n    def test_cnot_is_not_pauli_sentence(self):\n        assert is_pauli_sentence(qp.CNOT(wires=[0, 1])) is False\n\nclass TestAlgebraicInvariants:\n    def test_trace_equals_identity_coefficient(self):\n        \"\"\"For a Hermitian H, Tr(H) = 2^n * coefficient of identity term.\"\"\"\n        rng = np.random.default_rng(42)\n        A = rng.standard_normal((4, 4)) + 1j * rng.standard_normal((4, 4))\n        H = A + A.conj().T\n        ps = pauli_decompose(H, pauli=True)\n        trace = np.trace(H).real\n        # Find identity coefficient\n        identity_coeff = 0.0\n        for word, coeff in ps.items():\n            if all(op == I for op in word.values()):\n                identity_coeff = coeff.real\n        assert np.isclose(trace, 4 * identity_coeff, atol=1e-10)\n\n    def test_hermitian_conjugate_symmetry(self):\n        \"\"\"Pauli decomposition of H^dagger should give conjugated coefficients.\"\"\"\n        rng = np.random.default_rng(42)\n        A = rng.standard_normal((4, 4)) + 1j * rng.standard_normal((4, 4))\n        H = A + A.conj().T  # Hermitian, so H^dagger = H\n        ps = pauli_decompose(H, pauli=True)\n        # For Hermitian H, all coefficients should be real\n        for coeff in ps.values():\n            assert abs(np.imag(coeff)) < 1e-10\n\n    def test_pauli_decompose_sum_of_two(self):\n        \"\"\"Decompose X + Z and verify reconstruction.\"\"\"\n        X_mat = np.array([[0, 1], [1, 0]], dtype=complex)\n        Z_mat = np.array([[1, 0], [0, -1]], dtype=complex)\n        H = X_mat + Z_mat\n        ps = pauli_decompose(H, pauli=True)\n        reconstructed = _reconstruct_from_pauli_sentence(ps, [0])\n        np.testing.assert_allclose(reconstructed, H, atol=1e-10)\n\n    def test_scaled_pauli(self):\n        \"\"\"Decompose 3*X and verify coefficient.\"\"\"\n        H = 3.0 * np.array([[0, 1], [1, 0]], dtype=complex)\n        ps = pauli_decompose(H, pauli=True)\n        reconstructed = _reconstruct_from_pauli_sentence(ps, [0])\n        np.testing.assert_allclose(reconstructed, H, atol=1e-10)\n        # Check that the X coefficient is 3\n        found_x = False\n        for word, coeff in ps.items():\n            if len(word) == 1 and word[0] == X:\n                assert np.isclose(coeff, 3.0, atol=1e-10)\n                found_x = True\n        assert found_x\n\n    def test_sparse_dense_consistency(self):\n        \"\"\"Sparse and dense decompositions should give the same result.\"\"\"\n        rng = np.random.default_rng(42)\n        A = rng.standard_normal((4, 4)) + 1j * rng.standard_normal((4, 4))\n        H_dense = A + A.conj().T\n        H_sparse = sps.csr_matrix(H_dense)\n\n        ps_dense = pauli_decompose(H_dense, pauli=True)\n        ps_sparse = pauli_decompose(H_sparse, pauli=True)\n\n        mat_dense = _reconstruct_from_pauli_sentence(ps_dense, [0, 1])\n        mat_sparse = _reconstruct_from_pauli_sentence(ps_sparse, [0, 1])\n\n        np.testing.assert_allclose(mat_dense, mat_sparse, atol=1e-10)\n        np.testing.assert_allclose(mat_dense, H_dense, atol=1e-10)\n\n    def test_pauli_sentence_matrix_reconstruction(self):\n        \"\"\"pauli_sentence -> reconstruct matrix should match original.\"\"\"\n        op = SProd(2.0, Prod(PauliX(0), PauliZ(1)))\n        ps = pauli_sentence(op)\n        mat = _reconstruct_from_pauli_sentence(ps, [0, 1])\n        expected = 2.0 * qp.matrix(Prod(PauliX(0), PauliZ(1)))\n        np.testing.assert_allclose(mat, expected, atol=1e-10)\n\n    def test_sum_pauli_sentence_reconstruction(self):\n        \"\"\"Sum of Pauli ops -> pauli_sentence -> reconstruct.\"\"\"\n        op = Sum(SProd(2.0, PauliX(0)), SProd(-1.0, PauliZ(0)))\n        ps = pauli_sentence(op)\n        mat = _reconstruct_from_pauli_sentence(ps, [0])\n        expected = 2.0 * qp.matrix(PauliX(0)) - 1.0 * qp.matrix(PauliZ(0))\n        np.testing.assert_allclose(mat, expected, atol=1e-10)\n\n    def test_two_qubit_identity(self):\n        H = np.eye(4, dtype=complex)\n        ps = pauli_decompose(H, pauli=True)\n        reconstructed = _reconstruct_from_pauli_sentence(ps, [0, 1])\n        np.testing.assert_allclose(reconstructed, H, atol=1e-10)\n        # Only identity term should be present\n        assert len(ps) == 1\n        word = list(ps.keys())[0]\n        assert all(op == I for op in word.values())\n        assert np.isclose(list(ps.values())[0], 1.0)\n\n    def test_pauli_word_wire_mapping(self):\n        \"\"\"Verify wire mapping in PauliSentence from decompose.\"\"\"\n        H = np.diag([1, -1]).astype(complex)\n        ps = pauli_decompose(H, pauli=True, wire_order=[7])\n        # The word should use wire 7\n        for word in ps.keys():\n            if len(word) > 0:\n                assert 7 in word.wires or all(op == I for op in word.values())\n\n# === Segment 1 ===\nimport numpy as np\nimport scipy.sparse as sps\nimport pytest\nimport pennylane as qp\nfrom pennylane.pauli.conversion import pauli_decompose, pauli_sentence, is_pauli_sentence, _validate_and_normalize_decomposition_inputs, _validate_sparse_matrix_shape, _check_hermitian_sparse, _generalized_pauli_decompose, _generalized_pauli_decompose_sparse\nfrom pennylane.pauli.pauli_arithmetic import I, X, Y, Z, PauliWord, PauliSentence\nfrom pennylane.ops import PauliX, PauliY, PauliZ, Identity, Prod, SProd, Sum\n\ndef _reconstruct_from_pauli_sentence_s1(ps, wire_order):\n    \"\"\"Reconstruct the matrix from a PauliSentence using tensor products.\"\"\"\n    n = len(wire_order)\n    dim = 2 ** n\n    pauli_mats = {I: np.eye(2, dtype=complex), X: np.array([[0, 1], [1, 0]], dtype=complex), Y: np.array([[0, -1j], [1j, 0]], dtype=complex), Z: np.array([[1, 0], [0, -1]], dtype=complex)}\n    result = np.zeros((dim, dim), dtype=complex)\n    for word, coeff in ps.items():\n        mats = []\n        for w in wire_order:\n            op = word[w]\n            mats.append(pauli_mats[op])\n        full = mats[0]\n        for m in mats[1:]:\n            full = np.kron(full, m)\n        result += coeff * full\n    return result\n\ndef test_pauli_decompose_hide_identity_s1_1():\n    \"\"\"Test pauli_decompose with hide_identity=True to cover line 536.\"\"\"\n    Zmat = np.array([[1, 0], [0, -1]], dtype=complex)\n    H = np.kron(Zmat, Zmat)\n    ps_normal = pauli_decompose(H, pauli=True)\n    ps_hidden = pauli_decompose(H, hide_identity=True, pauli=True)\n    wire_order = [0, 1]\n    mat_normal = _reconstruct_from_pauli_sentence_s1(ps_normal, wire_order)\n    mat_hidden = _reconstruct_from_pauli_sentence_s1(ps_hidden, wire_order)\n    np.testing.assert_allclose(mat_normal, H, atol=1e-10)\n    np.testing.assert_allclose(mat_hidden, H, atol=1e-10)\n    assert len(ps_hidden) <= len(ps_normal)\n\ndef test_pauli_decompose_wire_order_custom_s1_2():\n    \"\"\"Test pauli_decompose with custom wire_order to cover lines 563-564.\"\"\"\n    Zmat = np.array([[1, 0], [0, -1]], dtype=complex)\n    wire_order = ['a', 'b']\n    H = np.kron(Zmat, Zmat)\n    ps = pauli_decompose(H, wire_order=wire_order, pauli=True)\n    for word in ps.keys():\n        assert set(word.keys()) == {'a', 'b'}\n    mat_reconstructed = _reconstruct_from_pauli_sentence_s1(ps, wire_order)\n    np.testing.assert_allclose(mat_reconstructed, H, atol=1e-10)\n\ndef test_pauli_decompose_pauli_true_returns_pauli_sentence_s1_3():\n    \"\"\"Test that pauli=True returns a PauliSentence instance.\"\"\"\n    Xmat = np.array([[0, 1], [1, 0]], dtype=complex)\n    result = pauli_decompose(Xmat, pauli=True)\n    assert isinstance(result, PauliSentence)\n    wire_order = [0]\n    mat_reconstructed = _reconstruct_from_pauli_sentence_s1(result, wire_order)\n    np.testing.assert_allclose(mat_reconstructed, Xmat, atol=1e-10)\n\ndef test_pauli_decompose_sparse_matrix_s1_4():\n    \"\"\"Test pauli_decompose with a sparse matrix input.\"\"\"\n    Zmat = np.array([[1, 0], [0, -1]], dtype=complex)\n    H_dense = np.kron(Zmat, Zmat)\n    H_sparse = sps.csr_matrix(H_dense)\n    result = pauli_decompose(H_sparse, pauli=True)\n    assert isinstance(result, PauliSentence)\n    wire_order = [0, 1]\n    mat_reconstructed = _reconstruct_from_pauli_sentence_s1(result, wire_order)\n    np.testing.assert_allclose(mat_reconstructed, H_dense, atol=1e-10)\n\ndef test_pauli_decompose_non_hermitian_raises_s1_5():\n    \"\"\"Test that non-Hermitian matrix raises ValueError.\"\"\"\n    H = np.array([[1, 2], [0, -1]], dtype=complex)\n    with pytest.raises(ValueError, match='not Hermitian'):\n        pauli_decompose(H)\n\ndef test_pauli_decompose_check_hermitian_false_s1_6():\n    \"\"\"Test pauli_decompose with check_hermitian=False on non-Hermitian matrix.\"\"\"\n    H = np.array([[1, 2], [0, -1]], dtype=complex)\n    result = pauli_decompose(H, check_hermitian=False, pauli=True)\n    assert isinstance(result, PauliSentence)\n\ndef test_generalized_pauli_decompose_sparse_padding_s1_7():\n    \"\"\"Test _generalized_pauli_decompose_sparse with padding=True for non-power-of-2 matrix.\"\"\"\n    H = np.array([[2, 1, 0], [1, 3, 1], [0, 1, 2]], dtype=complex)\n    H_sparse = sps.csr_matrix(H)\n    coeffs, terms = _generalized_pauli_decompose_sparse(H_sparse, padding=True, pauli=True)\n    assert len(coeffs) > 0\n    assert len(terms) == len(coeffs)\n\ndef test_generalized_pauli_decompose_sparse_hide_identity_s1_8():\n    \"\"\"Test _generalized_pauli_decompose_sparse with hide_identity=True.\"\"\"\n    Xmat = np.array([[0, 1], [1, 0]], dtype=complex)\n    H_sparse = sps.csr_matrix(Xmat)\n    coeffs_normal, terms_normal = _generalized_pauli_decompose_sparse(H_sparse, hide_identity=False, pauli=True)\n    coeffs_hidden, terms_hidden = _generalized_pauli_decompose_sparse(H_sparse, hide_identity=True, pauli=True)\n    assert len(coeffs_normal) == len(coeffs_hidden)\n\ndef test_generalized_pauli_decompose_sparse_wire_order_s1_9():\n    \"\"\"Test _generalized_pauli_decompose_sparse with custom wire_order.\"\"\"\n    Zmat = np.array([[1, 0], [0, -1]], dtype=complex)\n    H = np.kron(Zmat, Zmat)\n    H_sparse = sps.csr_matrix(H)\n    wire_order = ['q0', 'q1']\n    coeffs, terms = _generalized_pauli_decompose_sparse(H_sparse, wire_order=wire_order, pauli=True)\n    for term_list in terms:\n        for char, wire in term_list:\n            assert wire in wire_order\n\ndef test_generalized_pauli_decompose_sparse_empty_matrix_raises_s1_10():\n    \"\"\"Test that empty sparse matrix raises ValueError.\"\"\"\n    empty = sps.csr_matrix((0, 0))\n    with pytest.raises(ValueError, match='empty'):\n        _generalized_pauli_decompose_sparse(empty)\n\ndef test_generalized_pauli_decompose_sparse_non_square_raises_s1_11():\n    \"\"\"Test that non-square sparse matrix raises ValueError without padding.\"\"\"\n    H = sps.csr_matrix(np.array([[1, 2, 3], [4, 5, 6]], dtype=complex))\n    with pytest.raises(ValueError):\n        _generalized_pauli_decompose_sparse(H, padding=False)\n\ndef test_generalized_pauli_decompose_padding_s1_12():\n    \"\"\"Test _generalized_pauli_decompose with padding=True for non-power-of-2 matrix.\"\"\"\n    H = np.array([[2, 1, 0], [1, 3, 1], [0, 1, 2]], dtype=complex)\n    coeffs, terms = _generalized_pauli_decompose(H, padding=True, pauli=True)\n    assert len(coeffs) > 0\n    assert len(terms) == len(coeffs)\n\ndef test_generalized_pauli_decompose_hide_identity_s1_13():\n    \"\"\"Test _generalized_pauli_decompose with hide_identity=True.\"\"\"\n    Zmat = np.array([[1, 0], [0, -1]], dtype=complex)\n    H = np.kron(Zmat, Zmat)\n    coeffs_normal, terms_normal = _generalized_pauli_decompose(H, hide_identity=False, pauli=True)\n    coeffs_hidden, terms_hidden = _generalized_pauli_decompose(H, hide_identity=True, pauli=True)\n    np.testing.assert_allclose(coeffs_normal, coeffs_hidden, atol=1e-10)\n\ndef test_generalized_pauli_decompose_wire_order_s1_14():\n    \"\"\"Test _generalized_pauli_decompose with custom wire_order.\"\"\"\n    Xmat = np.array([[0, 1], [1, 0]], dtype=complex)\n    Ymat = np.array([[0, -1j], [1j, 0]], dtype=complex)\n    H = np.kron(Xmat, Ymat)\n    wire_order = ['a', 'b']\n    coeffs, terms = _generalized_pauli_decompose(H, wire_order=wire_order, pauli=True)\n    for term_list in terms:\n        for char, wire in term_list:\n            assert wire in wire_order\n\ndef test_generalized_pauli_decompose_rectangular_no_padding_raises_s1_15():\n    \"\"\"Test that rectangular matrix without padding raises ValueError.\"\"\"\n    H = np.array([[1, 2, 3], [4, 5, 6]], dtype=complex)\n    with pytest.raises(ValueError):\n        _generalized_pauli_decompose(H, padding=False)\n\ndef test_generalized_pauli_decompose_1qubit_s1_16():\n    \"\"\"Test decomposition of a single-qubit matrix.\"\"\"\n    Ymat = np.array([[0, -1j], [1j, 0]], dtype=complex)\n    coeffs, terms = _generalized_pauli_decompose(Ymat, pauli=True)\n    assert len(coeffs) == 1\n    assert np.isclose(coeffs[0], 1.0, atol=1e-10)\n    assert terms[0] == [(Y, 0)]\n\ndef test_generalized_pauli_decompose_identity_s1_17():\n    \"\"\"Test decomposition of identity matrix.\"\"\"\n    I_mat = np.eye(2, dtype=complex)\n    coeffs, terms = _generalized_pauli_decompose(I_mat, pauli=True)\n    assert len(coeffs) == 1\n    assert np.isclose(coeffs[0], 1.0, atol=1e-10)\n    assert terms[0] == [(I, 0)]\n\ndef test_validate_and_normalize_decomposition_inputs_non_square_s1_18():\n    \"\"\"Test that non-square matrix raises ValueError.\"\"\"\n    with pytest.raises(ValueError, match='square'):\n        _validate_and_normalize_decomposition_inputs((2, 4))\n\ndef test_validate_sparse_matrix_shape_empty_s1_19():\n    \"\"\"Test that empty matrix raises ValueError.\"\"\"\n    with pytest.raises(ValueError, match='empty'):\n        _validate_sparse_matrix_shape((0, 0))\n\ndef test_check_hermitian_sparse_non_hermitian_s1_20():\n    \"\"\"Test that non-Hermitian sparse matrix raises ValueError.\"\"\"\n    data = np.array([1 + 0j, 2 + 0j, 0 + 0j, -1 + 0j])\n    rows = np.array([0, 0, 1, 1])\n    cols = np.array([0, 1, 0, 1])\n    H = sps.csr_matrix((data, (rows, cols)), shape=(2, 2))\n    with pytest.raises(ValueError, match='not Hermitian'):\n        _check_hermitian_sparse(H)\n\ndef test_check_hermitian_sparse_hermitian_s1_21():\n    \"\"\"Test that Hermitian sparse matrix passes validation.\"\"\"\n    Zmat = np.array([[1, 0], [0, -1]], dtype=complex)\n    H = sps.csr_matrix(Zmat)\n    _check_hermitian_sparse(H)\n\ndef test_pauli_sentence_from_pauli_x_s1_22():\n    \"\"\"Test pauli_sentence conversion from PauliX.\"\"\"\n    ps = pauli_sentence(PauliX(0))\n    assert isinstance(ps, PauliSentence)\n    assert len(ps) == 1\n    word = list(ps.keys())[0]\n    coeff = list(ps.values())[0]\n    assert coeff == 1.0\n    assert word[0] == X\n\ndef test_pauli_sentence_from_sprod_s1_23():\n    \"\"\"Test pauli_sentence conversion from SProd.\"\"\"\n    op = SProd(2.5, PauliY(0))\n    ps = pauli_sentence(op)\n    assert isinstance(ps, PauliSentence)\n    assert len(ps) == 1\n    word = list(ps.keys())[0]\n    coeff = list(ps.values())[0]\n    assert np.isclose(coeff, 2.5)\n    assert word[0] == Y\n\ndef test_pauli_sentence_invalid_op_raises_s1_24():\n    \"\"\"Test that invalid operation raises ValueError.\"\"\"\n    rx = qp.ops.RX(0.5, wires=0)\n    with pytest.raises(ValueError, match='linear combination of Pauli'):\n        pauli_sentence(rx)\n\ndef test_is_pauli_sentence_true_s1_25():\n    \"\"\"Test is_pauli_sentence returns True for PauliSentence.\"\"\"\n    ps = PauliSentence({PauliWord({0: X}): 1.0})\n    assert is_pauli_sentence(ps) is True\n\ndef test_pauli_decompose_roundtrip_2qubit_s1_26():\n    \"\"\"Test roundtrip: create PauliSentence, decompose matrix, verify match.\"\"\"\n    Zmat = np.array([[1, 0], [0, -1]], dtype=complex)\n    Xmat = np.array([[0, 1], [1, 0]], dtype=complex)\n    Ymat = np.array([[0, -1j], [1j, 0]], dtype=complex)\n    I2 = np.eye(2, dtype=complex)\n    H = 2.0 * np.kron(Zmat, Zmat) - 0.5 * np.kron(Xmat, Zmat) + 1.0 * np.kron(Ymat, I2)\n    ps = pauli_decompose(H, pauli=True)\n    wire_order = [0, 1]\n    H_reconstructed = _reconstruct_from_pauli_sentence_s1(ps, wire_order)\n    np.testing.assert_allclose(H_reconstructed, H, atol=1e-10)\n\ndef test_pauli_decompose_sparse_vs_dense_s1_27():\n    \"\"\"Test that sparse and dense decompositions give same results.\"\"\"\n    rng = np.random.default_rng(42)\n    A = rng.standard_normal((4, 4)) + 1j * rng.standard_normal((4, 4))\n    H = A + A.conj().T\n    H_sparse = sps.csr_matrix(H)\n    ps_dense = pauli_decompose(H, pauli=True)\n    ps_sparse = pauli_decompose(H_sparse, pauli=True)\n    wire_order = [0, 1]\n    H_dense_recon = _reconstruct_from_pauli_sentence_s1(ps_dense, wire_order)\n    H_sparse_recon = _reconstruct_from_pauli_sentence_s1(ps_sparse, wire_order)\n    np.testing.assert_allclose(H_dense_recon, H, atol=1e-10)\n    np.testing.assert_allclose(H_sparse_recon, H, atol=1e-10)\n    np.testing.assert_allclose(H_dense_recon, H_sparse_recon, atol=1e-10)\n\ndef test_pauli_decompose_3qubit_s1_28():\n    \"\"\"Test decomposition of a 3-qubit matrix.\"\"\"\n    rng = np.random.default_rng(123)\n    A = rng.standard_normal((8, 8)) + 1j * rng.standard_normal((8, 8))\n    H = A + A.conj().T\n    ps = pauli_decompose(H, pauli=True)\n    wire_order = [0, 1, 2]\n    H_reconstructed = _reconstruct_from_pauli_sentence_s1(ps, wire_order)\n    np.testing.assert_allclose(H_reconstructed, H, atol=1e-10)\n\n# === Segment 2 ===\nimport numpy as np\nimport scipy.sparse as sps\nimport pytest\nimport pennylane as qp\nfrom pennylane.pauli.conversion import pauli_decompose, pauli_sentence, is_pauli_sentence, _validate_and_normalize_decomposition_inputs, _validate_sparse_matrix_shape, _check_hermitian_sparse, _generalized_pauli_decompose, _generalized_pauli_decompose_sparse\nfrom pennylane.pauli.pauli_arithmetic import I, X, Y, Z, PauliWord, PauliSentence\nfrom pennylane.ops import PauliX, PauliY, PauliZ, Identity, Prod, SProd, Sum\n\ndef _reconstruct_from_pauli_sentence_s2(ps, wire_order):\n    \"\"\"Reconstruct the matrix from a PauliSentence using tensor products.\"\"\"\n    n = len(wire_order)\n    dim = 2 ** n\n    pauli_mats = {I: np.eye(2, dtype=complex), X: np.array([[0, 1], [1, 0]], dtype=complex), Y: np.array([[0, -1j], [1j, 0]], dtype=complex), Z: np.array([[1, 0], [0, -1]], dtype=complex)}\n    result = np.zeros((dim, dim), dtype=complex)\n    for word, coeff in ps.items():\n        mats = []\n        for w in wire_order:\n            op = word[w]\n            mats.append(pauli_mats[op])\n        full = mats[0]\n        for m in mats[1:]:\n            full = np.kron(full, m)\n        result += coeff * full\n    return result\n\ndef test_pauli_decompose_hide_identity_s2_1():\n    \"\"\"Test pauli_decompose with hide_identity=True to cover line 536.\"\"\"\n    Zmat = np.array([[1, 0], [0, -1]], dtype=complex)\n    H = np.kron(Zmat, Zmat)\n    ps_normal = pauli_decompose(H, pauli=True)\n    ps_hidden = pauli_decompose(H, hide_identity=True, pauli=True)\n    wire_order = [0, 1]\n    mat_normal = _reconstruct_from_pauli_sentence_s2(ps_normal, wire_order)\n    mat_hidden = _reconstruct_from_pauli_sentence_s2(ps_hidden, wire_order)\n    np.testing.assert_allclose(mat_normal, H, atol=1e-10)\n    np.testing.assert_allclose(mat_hidden, H, atol=1e-10)\n    assert len(ps_hidden) <= len(ps_normal)\n\ndef test_pauli_decompose_wire_order_custom_s2_2():\n    \"\"\"Test pauli_decompose with custom wire_order to cover lines 563-564.\"\"\"\n    Zmat = np.array([[1, 0], [0, -1]], dtype=complex)\n    wire_order = ['a', 'b']\n    H = np.kron(Zmat, Zmat)\n    ps = pauli_decompose(H, wire_order=wire_order, pauli=True)\n    for word in ps.keys():\n        assert set(word.keys()) == {'a', 'b'}\n    mat_reconstructed = _reconstruct_from_pauli_sentence_s2(ps, wire_order)\n    np.testing.assert_allclose(mat_reconstructed, H, atol=1e-10)\n\ndef test_pauli_decompose_pauli_true_returns_pauli_sentence_s2_3():\n    \"\"\"Test that pauli=True returns a PauliSentence instance.\"\"\"\n    Xmat = np.array([[0, 1], [1, 0]], dtype=complex)\n    result = pauli_decompose(Xmat, pauli=True)\n    assert isinstance(result, PauliSentence)\n    wire_order = [0]\n    mat_reconstructed = _reconstruct_from_pauli_sentence_s2(result, wire_order)\n    np.testing.assert_allclose(mat_reconstructed, Xmat, atol=1e-10)\n\ndef test_pauli_decompose_sparse_matrix_s2_4():\n    \"\"\"Test pauli_decompose with a sparse matrix input.\"\"\"\n    Zmat = np.array([[1, 0], [0, -1]], dtype=complex)\n    H_dense = np.kron(Zmat, Zmat)\n    H_sparse = sps.csr_matrix(H_dense)\n    result = pauli_decompose(H_sparse, pauli=True)\n    assert isinstance(result, PauliSentence)\n    wire_order = [0, 1]\n    mat_reconstructed = _reconstruct_from_pauli_sentence_s2(result, wire_order)\n    np.testing.assert_allclose(mat_reconstructed, H_dense, atol=1e-10)\n\ndef test_pauli_decompose_non_hermitian_raises_s2_5():\n    \"\"\"Test that non-Hermitian matrix raises ValueError.\"\"\"\n    H = np.array([[1, 2], [0, -1]], dtype=complex)\n    with pytest.raises(ValueError, match='not Hermitian'):\n        pauli_decompose(H)\n\ndef test_pauli_decompose_check_hermitian_false_s2_6():\n    \"\"\"Test pauli_decompose with check_hermitian=False on non-Hermitian matrix.\"\"\"\n    H = np.array([[1, 2], [0, -1]], dtype=complex)\n    result = pauli_decompose(H, check_hermitian=False, pauli=True)\n    assert isinstance(result, PauliSentence)\n\ndef test_generalized_pauli_decompose_sparse_padding_s2_7():\n    \"\"\"Test _generalized_pauli_decompose_sparse with padding=True for non-power-of-2 matrix.\"\"\"\n    H = np.array([[2, 1, 0], [1, 3, 1], [0, 1, 2]], dtype=complex)\n    H_sparse = sps.csr_matrix(H)\n    coeffs, terms = _generalized_pauli_decompose_sparse(H_sparse, padding=True, pauli=True)\n    assert len(coeffs) > 0\n    assert len(terms) == len(coeffs)\n\ndef test_generalized_pauli_decompose_sparse_hide_identity_s2_8():\n    \"\"\"Test _generalized_pauli_decompose_sparse with hide_identity=True.\"\"\"\n    Xmat = np.array([[0, 1], [1, 0]], dtype=complex)\n    H_sparse = sps.csr_matrix(Xmat)\n    coeffs_normal, terms_normal = _generalized_pauli_decompose_sparse(H_sparse, hide_identity=False, pauli=True)\n    coeffs_hidden, terms_hidden = _generalized_pauli_decompose_sparse(H_sparse, hide_identity=True, pauli=True)\n    assert len(coeffs_normal) == len(coeffs_hidden)\n\ndef test_generalized_pauli_decompose_sparse_wire_order_s2_9():\n    \"\"\"Test _generalized_pauli_decompose_sparse with custom wire_order.\"\"\"\n    Zmat = np.array([[1, 0], [0, -1]], dtype=complex)\n    H = np.kron(Zmat, Zmat)\n    H_sparse = sps.csr_matrix(H)\n    wire_order = ['q0', 'q1']\n    coeffs, terms = _generalized_pauli_decompose_sparse(H_sparse, wire_order=wire_order, pauli=True)\n    for term_list in terms:\n        for char, wire in term_list:\n            assert wire in wire_order\n\ndef test_generalized_pauli_decompose_sparse_pauli_false_s2_10():\n    \"\"\"Test _generalized_pauli_decompose_sparse with pauli=False returns operator tensors.\"\"\"\n    Xmat = np.array([[0, 1], [1, 0]], dtype=complex)\n    H_sparse = sps.csr_matrix(Xmat)\n    coeffs, terms = _generalized_pauli_decompose_sparse(H_sparse, pauli=False)\n    assert len(coeffs) == len(terms)\n    for term in terms:\n        assert not (isinstance(term, list) and len(term) > 0 and isinstance(term[0], tuple))\n\ndef test_generalized_pauli_decompose_sparse_empty_matrix_raises_s2_11():\n    \"\"\"Test that empty sparse matrix raises ValueError.\"\"\"\n    empty = sps.csr_matrix((0, 0))\n    with pytest.raises(ValueError, match='empty'):\n        _generalized_pauli_decompose_sparse(empty)\n\ndef test_generalized_pauli_decompose_sparse_non_square_raises_s2_12():\n    \"\"\"Test that non-square sparse matrix raises ValueError without padding.\"\"\"\n    H = sps.csr_matrix(np.array([[1, 2, 3], [4, 5, 6]], dtype=complex))\n    with pytest.raises(ValueError):\n        _generalized_pauli_decompose_sparse(H, padding=False)\n\ndef test_generalized_pauli_decompose_padding_s2_13():\n    \"\"\"Test _generalized_pauli_decompose with padding=True for non-power-of-2 matrix.\"\"\"\n    H = np.array([[2, 1, 0], [1, 3, 1], [0, 1, 2]], dtype=complex)\n    coeffs, terms = _generalized_pauli_decompose(H, padding=True, pauli=True)\n    assert len(coeffs) > 0\n    assert len(terms) == len(coeffs)\n\ndef test_generalized_pauli_decompose_hide_identity_s2_14():\n    \"\"\"Test _generalized_pauli_decompose with hide_identity=True.\"\"\"\n    Zmat = np.array([[1, 0], [0, -1]], dtype=complex)\n    H = np.kron(Zmat, Zmat)\n    coeffs_normal, terms_normal = _generalized_pauli_decompose(H, hide_identity=False, pauli=True)\n    coeffs_hidden, terms_hidden = _generalized_pauli_decompose(H, hide_identity=True, pauli=True)\n    np.testing.assert_allclose(coeffs_normal, coeffs_hidden, atol=1e-10)\n\ndef test_generalized_pauli_decompose_wire_order_s2_15():\n    \"\"\"Test _generalized_pauli_decompose with custom wire_order.\"\"\"\n    Xmat = np.array([[0, 1], [1, 0]], dtype=complex)\n    Ymat = np.array([[0, -1j], [1j, 0]], dtype=complex)\n    H = np.kron(Xmat, Ymat)\n    wire_order = ['a', 'b']\n    coeffs, terms = _generalized_pauli_decompose(H, wire_order=wire_order, pauli=True)\n    for term_list in terms:\n        for char, wire in term_list:\n            assert wire in wire_order\n\ndef test_generalized_pauli_decompose_pauli_false_s2_16():\n    \"\"\"Test _generalized_pauli_decompose with pauli=False returns operator tensors.\"\"\"\n    Zmat = np.array([[1, 0], [0, -1]], dtype=complex)\n    coeffs, terms = _generalized_pauli_decompose(Zmat, pauli=False)\n    assert len(coeffs) == len(terms)\n    for term in terms:\n        assert not (isinstance(term, list) and len(term) > 0 and isinstance(term[0], tuple))\n\ndef test_generalized_pauli_decompose_rectangular_no_padding_raises_s2_17():\n    \"\"\"Test that rectangular matrix without padding raises ValueError.\"\"\"\n    H = np.array([[1, 2, 3], [4, 5, 6]], dtype=complex)\n    with pytest.raises(ValueError):\n        _generalized_pauli_decompose(H, padding=False)\n\ndef test_generalized_pauli_decompose_1qubit_s2_18():\n    \"\"\"Test decomposition of a single-qubit matrix.\"\"\"\n    Ymat = np.array([[0, -1j], [1j, 0]], dtype=complex)\n    coeffs, terms = _generalized_pauli_decompose(Ymat, pauli=True)\n    assert len(coeffs) == 1\n    assert np.isclose(coeffs[0], 1.0, atol=1e-10)\n    assert terms[0] == [(Y, 0)]\n\ndef test_generalized_pauli_decompose_identity_s2_19():\n    \"\"\"Test decomposition of identity matrix.\"\"\"\n    I_mat = np.eye(2, dtype=complex)\n    coeffs, terms = _generalized_pauli_decompose(I_mat, pauli=True)\n    assert len(coeffs) == 1\n    assert np.isclose(coeffs[0], 1.0, atol=1e-10)\n    assert terms[0] == [(I, 0)]\n\ndef test_validate_and_normalize_decomposition_inputs_non_square_s2_20():\n    \"\"\"Test that non-square matrix raises ValueError.\"\"\"\n    with pytest.raises(ValueError, match='square'):\n        _validate_and_normalize_decomposition_inputs((2, 4))\n\ndef test_validate_sparse_matrix_shape_empty_s2_21():\n    \"\"\"Test that empty matrix raises ValueError.\"\"\"\n    with pytest.raises(ValueError, match='empty'):\n        _validate_sparse_matrix_shape((0, 0))\n\ndef test_check_hermitian_sparse_non_hermitian_s2_22():\n    \"\"\"Test that non-Hermitian sparse matrix raises ValueError.\"\"\"\n    data = np.array([1 + 0j, 2 + 0j, 0 + 0j, -1 + 0j])\n    rows = np.array([0, 0, 1, 0])\n    cols = np.array([0, 1, 1, 1])\n    H = sps.csr_matrix((data, (rows, cols)), shape=(2, 2))\n    with pytest.raises(ValueError, match='not Hermitian'):\n        _check_hermitian_sparse(H)\n\ndef test_check_hermitian_sparse_hermitian_s2_23():\n    \"\"\"Test that Hermitian sparse matrix passes validation.\"\"\"\n    Zmat = np.array([[1, 0], [0, -1]], dtype=complex)\n    H = sps.csr_matrix(Zmat)\n    _check_hermitian_sparse(H)\n\ndef test_pauli_sentence_from_pauli_x_s2_24():\n    \"\"\"Test pauli_sentence conversion from PauliX.\"\"\"\n    ps = pauli_sentence(PauliX(0))\n    assert isinstance(ps, PauliSentence)\n    assert len(ps) == 1\n    word = list(ps.keys())[0]\n    coeff = list(ps.values())[0]\n    assert coeff == 1.0\n    assert word[0] == X\n\ndef test_pauli_sentence_from_sprod_s2_25():\n    \"\"\"Test pauli_sentence conversion from SProd.\"\"\"\n    op = SProd(2.5, PauliY(0))\n    ps = pauli_sentence(op)\n    assert isinstance(ps, PauliSentence)\n    assert len(ps) == 1\n    word = list(ps.keys())[0]\n    coeff = list(ps.values())[0]\n    assert np.isclose(coeff, 2.5)\n    assert word[0] == Y\n\ndef test_pauli_sentence_invalid_op_raises_s2_26():\n    \"\"\"Test that invalid operation raises ValueError.\"\"\"\n    rx = qp.ops.RX(0.5, wires=0)\n    with pytest.raises(ValueError, match='linear combination of Pauli'):\n        pauli_sentence(rx)\n\ndef test_is_pauli_sentence_true_s2_27():\n    \"\"\"Test is_pauli_sentence returns True for PauliSentence.\"\"\"\n    ps = PauliSentence({PauliWord({0: X}): 1.0})\n    assert is_pauli_sentence(ps) is True\n\ndef test_pauli_decompose_roundtrip_2qubit_s2_28():\n    \"\"\"Test roundtrip: create PauliSentence, decompose matrix, verify match.\"\"\"\n    Zmat = np.array([[1, 0], [0, -1]], dtype=complex)\n    Xmat = np.array([[0, 1], [1, 0]], dtype=complex)\n    Ymat = np.array([[0, -1j], [1j, 0]], dtype=complex)\n    I2 = np.eye(2, dtype=complex)\n    H = 2.0 * np.kron(Zmat, Zmat) - 0.5 * np.kron(Xmat, Zmat) + 1.0 * np.kron(Ymat, I2)\n    ps = pauli_decompose(H, pauli=True)\n    wire_order = [0, 1]\n    H_reconstructed = _reconstruct_from_pauli_sentence_s2(ps, wire_order)\n    np.testing.assert_allclose(H_reconstructed, H, atol=1e-10)\n\ndef test_pauli_decompose_sparse_vs_dense_s2_29():\n    \"\"\"Test that sparse and dense decompositions give same results.\"\"\"\n    rng = np.random.default_rng(42)\n    A = rng.standard_normal((4, 4)) + 1j * rng.standard_normal((4, 4))\n    H = A + A.conj().T\n    H_sparse = sps.csr_matrix(H)\n    ps_dense = pauli_decompose(H, pauli=True)\n    ps_sparse = pauli_decompose(H_sparse, pauli=True)\n    wire_order = [0, 1]\n    H_dense_recon = _reconstruct_from_pauli_sentence_s2(ps_dense, wire_order)\n    H_sparse_recon = _reconstruct_from_pauli_sentence_s2(ps_sparse, wire_order)\n    np.testing.assert_allclose(H_dense_recon, H, atol=1e-10)\n    np.testing.assert_allclose(H_sparse_recon, H, atol=1e-10)\n    np.testing.assert_allclose(H_dense_recon, H_sparse_recon, atol=1e-10)\n\ndef test_pauli_decompose_3qubit_s2_30():\n    \"\"\"Test decomposition of a 3-qubit matrix.\"\"\"\n    rng = np.random.default_rng(123)\n    A = rng.standard_normal((8, 8)) + 1j * rng.standard_normal((8, 8))\n    H = A + A.conj().T\n    ps = pauli_decompose(H, pauli=True)\n    wire_order = [0, 1, 2]\n    H_reconstructed = _reconstruct_from_pauli_sentence_s2(ps, wire_order)\n    np.testing.assert_allclose(H_reconstructed, H, atol=1e-10)\n",
+  "base_test_names": [
+    "test_check_hermitian_sparse_hermitian_s1_21",
+    "test_check_hermitian_sparse_hermitian_s2_23",
+    "test_check_hermitian_sparse_non_hermitian_s1_20",
+    "test_check_hermitian_sparse_non_hermitian_s2_22",
+    "test_generalized_pauli_decompose_1qubit_s1_16",
+    "test_generalized_pauli_decompose_1qubit_s2_18",
+    "test_generalized_pauli_decompose_hide_identity_s1_13",
+    "test_generalized_pauli_decompose_hide_identity_s2_14",
+    "test_generalized_pauli_decompose_identity_s1_17",
+    "test_generalized_pauli_decompose_identity_s2_19",
+    "test_generalized_pauli_decompose_padding_s1_12",
+    "test_generalized_pauli_decompose_padding_s2_13",
+    "test_generalized_pauli_decompose_pauli_false_s2_16",
+    "test_generalized_pauli_decompose_rectangular_no_padding_raises_s1_15",
+    "test_generalized_pauli_decompose_rectangular_no_padding_raises_s2_17",
+    "test_generalized_pauli_decompose_sparse_empty_matrix_raises_s1_10",
+    "test_generalized_pauli_decompose_sparse_empty_matrix_raises_s2_11",
+    "test_generalized_pauli_decompose_sparse_hide_identity_s1_8",
+    "test_generalized_pauli_decompose_sparse_hide_identity_s2_8",
+    "test_generalized_pauli_decompose_sparse_non_square_raises_s1_11",
+    "test_generalized_pauli_decompose_sparse_non_square_raises_s2_12",
+    "test_generalized_pauli_decompose_sparse_padding_s1_7",
+    "test_generalized_pauli_decompose_sparse_padding_s2_7",
+    "test_generalized_pauli_decompose_sparse_pauli_false_s2_10",
+    "test_generalized_pauli_decompose_sparse_wire_order_s1_9",
+    "test_generalized_pauli_decompose_sparse_wire_order_s2_9",
+    "test_generalized_pauli_decompose_wire_order_s1_14",
+    "test_generalized_pauli_decompose_wire_order_s2_15",
+    "test_is_pauli_sentence_true_s1_25",
+    "test_is_pauli_sentence_true_s2_27",
+    "test_pauli_decompose_3qubit_s1_28",
+    "test_pauli_decompose_3qubit_s2_30",
+    "test_pauli_decompose_check_hermitian_false_s1_6",
+    "test_pauli_decompose_check_hermitian_false_s2_6",
+    "test_pauli_decompose_hide_identity_s1_1",
+    "test_pauli_decompose_hide_identity_s2_1",
+    "test_pauli_decompose_non_hermitian_raises_s1_5",
+    "test_pauli_decompose_non_hermitian_raises_s2_5",
+    "test_pauli_decompose_pauli_true_returns_pauli_sentence_s1_3",
+    "test_pauli_decompose_pauli_true_returns_pauli_sentence_s2_3",
+    "test_pauli_decompose_roundtrip_2qubit_s1_26",
+    "test_pauli_decompose_roundtrip_2qubit_s2_28",
+    "test_pauli_decompose_sparse_matrix_s1_4",
+    "test_pauli_decompose_sparse_matrix_s2_4",
+    "test_pauli_decompose_sparse_vs_dense_s1_27",
+    "test_pauli_decompose_sparse_vs_dense_s2_29",
+    "test_pauli_decompose_wire_order_custom_s1_2",
+    "test_pauli_decompose_wire_order_custom_s2_2",
+    "test_pauli_sentence_from_pauli_x_s1_22",
+    "test_pauli_sentence_from_pauli_x_s2_24",
+    "test_pauli_sentence_from_sprod_s1_23",
+    "test_pauli_sentence_from_sprod_s2_25",
+    "test_pauli_sentence_invalid_op_raises_s1_24",
+    "test_pauli_sentence_invalid_op_raises_s2_26",
+    "test_validate_and_normalize_decomposition_inputs_non_square_s1_18",
+    "test_validate_and_normalize_decomposition_inputs_non_square_s2_20",
+    "test_validate_sparse_matrix_shape_empty_s1_19",
+    "test_validate_sparse_matrix_shape_empty_s2_21"
+  ],
+  "accepted_snippets": [
+    "import numpy as np\n\nimport scipy.sparse as sps\n\nimport pytest\n\nimport pennylane as qp\n\nfrom pennylane.pauli.conversion import (\n    pauli_decompose,\n    pauli_sentence,\n    is_pauli_sentence,\n    _validate_and_normalize_decomposition_inputs,\n    _validate_sparse_matrix_shape,\n    _check_hermitian_sparse,\n    _generalized_pauli_decompose,\n    _generalized_pauli_decompose_sparse,\n)\n\nfrom pennylane.pauli.pauli_arithmetic import (\n    I,\n    X,\n    Y,\n    Z,\n    PauliWord,\n    PauliSentence,\n)\n\nfrom pennylane.ops import PauliX, PauliY, PauliZ, Identity, Prod, SProd, Sum\n\ndef _reconstruct_from_pauli_sentence(ps, wire_order):\n    \"\"\"Reconstruct the matrix from a PauliSentence using tensor products.\"\"\"\n    n = len(wire_order)\n    dim = 2 ** n\n    pauli_mats = {\n        I: np.eye(2, dtype=complex),\n        X: np.array([[0, 1], [1, 0]], dtype=complex),\n        Y: np.array([[0, -1j], [1j, 0]], dtype=complex),\n        Z: np.array([[1, 0], [0, -1]], dtype=complex),\n    }\n    result = np.zeros((dim, dim), dtype=complex)\n    for word, coeff in ps.items():\n        mats = []\n        for w in wire_order:\n            op = word[w]\n            mats.append(pauli_mats[op])\n        full = mats[0]\n        for m in mats[1:]:\n            full = np.kron(full, m)\n        result += complex(coeff) * full\n    return result\n\nclass TestValidateAndNormalizeDecompositionInputs:\n    def test_valid_1qubit(self):\n        num_qubits, wire_order = _validate_and_normalize_decomposition_inputs((2, 2))\n        assert num_qubits == 1\n        assert list(wire_order) == [0]\n\n    def test_valid_2qubit(self):\n        num_qubits, wire_order = _validate_and_normalize_decomposition_inputs((4, 4))\n        assert num_qubits == 2\n        assert list(wire_order) == [0, 1]\n\n    def test_valid_3qubit(self):\n        num_qubits, wire_order = _validate_and_normalize_decomposition_inputs((8, 8))\n        assert num_qubits == 3\n        assert list(wire_order) == [0, 1, 2]\n\n    def test_custom_wire_order(self):\n        num_qubits, wire_order = _validate_and_normalize_decomposition_inputs(\n            (4, 4), wire_order=[5, 3]\n        )\n        assert num_qubits == 2\n        assert list(wire_order) == [5, 3]\n\n    def test_non_square_raises(self):\n        with pytest.raises(ValueError, match=\"square\"):\n            _validate_and_normalize_decomposition_inputs((2, 4))\n\n    def test_non_power_of_two_raises(self):\n        with pytest.raises(ValueError, match=\"power of 2\"):\n            _validate_and_normalize_decomposition_inputs((3, 3))\n\n    def test_empty_sparse_raises(self):\n        with pytest.raises(ValueError, match=\"empty\"):\n            _validate_and_normalize_decomposition_inputs((0, 0), is_sparse=True)\n\n    def test_wire_order_mismatch_raises(self):\n        with pytest.raises(ValueError, match=\"not compatible\"):\n            _validate_and_normalize_decomposition_inputs((4, 4), wire_order=[0, 1, 2])\n\n    def test_1x1_matrix(self):\n        num_qubits, wire_order = _validate_and_normalize_decomposition_inputs((1, 1))\n        assert num_qubits == 0\n        assert list(wire_order) == []\n\nclass TestValidateSparseMatrixShape:\n    def test_valid_shape(self):\n        _validate_sparse_matrix_shape((4, 4))  # should not raise\n\n    def test_empty_raises(self):\n        with pytest.raises(ValueError, match=\"empty\"):\n            _validate_sparse_matrix_shape((0, 0))\n\n    def test_non_square_raises(self):\n        with pytest.raises(ValueError, match=\"square\"):\n            _validate_sparse_matrix_shape((2, 4))\n\n    def test_non_power_of_two_raises(self):\n        with pytest.raises(ValueError, match=\"power of 2\"):\n            _validate_sparse_matrix_shape((6, 6))\n\nclass TestCheckHermitianSparse:\n    def test_hermitian_passes(self):\n        H = sps.csr_matrix(np.array([[2, 1 + 1j], [1 - 1j, 3]], dtype=complex))\n        _check_hermitian_sparse(H)  # should not raise\n\n    def test_non_hermitian_raises(self):\n        H = sps.csr_matrix(np.array([[1, 2], [0, 1]], dtype=complex))\n        with pytest.raises(ValueError, match=\"not Hermitian\"):\n            _check_hermitian_sparse(H)\n\n    def test_identity_hermitian(self):\n        H = sps.eye(4, format=\"csr\")\n        _check_hermitian_sparse(H)  # should not raise\n\nclass TestPauliDecomposeDense:\n    def test_single_qubit_Z(self):\n        H = np.array([[1, 0], [0, -1]], dtype=complex)\n        ps = pauli_decompose(H, pauli=True)\n        assert isinstance(ps, PauliSentence)\n        reconstructed = _reconstruct_from_pauli_sentence(ps, [0])\n        np.testing.assert_allclose(reconstructed, H, atol=1e-10)\n\n    def test_single_qubit_X(self):\n        H = np.array([[0, 1], [1, 0]], dtype=complex)\n        ps = pauli_decompose(H, pauli=True)\n        reconstructed = _reconstruct_from_pauli_sentence(ps, [0])\n        np.testing.assert_allclose(reconstructed, H, atol=1e-10)\n\n    def test_single_qubit_Y(self):\n        H = np.array([[0, -1j], [1j, 0]], dtype=complex)\n        ps = pauli_decompose(H, pauli=True)\n        reconstructed = _reconstruct_from_pauli_sentence(ps, [0])\n        np.testing.assert_allclose(reconstructed, H, atol=1e-10)\n\n    def test_single_qubit_identity(self):\n        H = np.eye(2, dtype=complex)\n        ps = pauli_decompose(H, pauli=True)\n        reconstructed = _reconstruct_from_pauli_sentence(ps, [0])\n        np.testing.assert_allclose(reconstructed, H, atol=1e-10)\n\n    def test_two_qubit_ZZ(self):\n        H = np.diag([1, -1, -1, 1]).astype(complex)\n        ps = pauli_decompose(H, pauli=True)\n        reconstructed = _reconstruct_from_pauli_sentence(ps, [0, 1])\n        np.testing.assert_allclose(reconstructed, H, atol=1e-10)\n\n    def test_two_qubit_hermitian_random(self):\n        rng = np.random.default_rng(42)\n        A = rng.standard_normal((4, 4)) + 1j * rng.standard_normal((4, 4))\n        H = A + A.conj().T  # Hermitian\n        ps = pauli_decompose(H, pauli=True)\n        reconstructed = _reconstruct_from_pauli_sentence(ps, [0, 1])\n        np.testing.assert_allclose(reconstructed, H, atol=1e-10)\n\n    def test_three_qubit_hermitian(self):\n        rng = np.random.default_rng(42)\n        A = rng.standard_normal((8, 8)) + 1j * rng.standard_normal((8, 8))\n        H = A + A.conj().T\n        ps = pauli_decompose(H, pauli=True)\n        reconstructed = _reconstruct_from_pauli_sentence(ps, [0, 1, 2])\n        np.testing.assert_allclose(reconstructed, H, atol=1e-10)\n\n    def test_hide_identity(self):\n        H = np.diag([1, -1]).astype(complex)\n        ps = pauli_decompose(H, pauli=True, hide_identity=True)\n        # Should not contain identity-only word\n        for word in ps.keys():\n            assert not all(op == I for op in word.values())\n\n    def test_non_hermitian_raises(self):\n        H = np.array([[1, 2], [0, -1]], dtype=complex)\n        with pytest.raises(ValueError, match=\"not Hermitian\"):\n            pauli_decompose(H, check_hermitian=True)\n\n    def test_check_hermitian_false_allows_non_hermitian(self):\n        H = np.array([[1, 2], [0, -1]], dtype=complex)\n        # Should not raise\n        result = pauli_decompose(H, check_hermitian=False, pauli=True)\n        assert isinstance(result, PauliSentence)\n\n    def test_wire_order(self):\n        H = np.diag([1, -1]).astype(complex)\n        ps = pauli_decompose(H, pauli=True, wire_order=[5])\n        # The PauliWord should use wire 5\n        words = list(ps.keys())\n        assert len(words) >= 1\n        # Check that wire 5 is used\n        found_wire5 = any(5 in word.wires for word in words)\n        assert found_wire5\n\n    def test_pauli_coefficients_real_for_hermitian(self):\n        rng = np.random.default_rng(42)\n        A = rng.standard_normal((4, 4)) + 1j * rng.standard_normal((4, 4))\n        H = A + A.conj().T\n        ps = pauli_decompose(H, pauli=True, check_hermitian=True)\n        for coeff in ps.values():\n            assert abs(np.imag(coeff)) < 1e-10\n\n    def test_decompose_pauliX_matrix(self):\n        \"\"\"Decompose the matrix representation of PauliX.\"\"\"\n        H = qp.matrix(PauliX(0))\n        ps = pauli_decompose(H, pauli=True)\n        reconstructed = _reconstruct_from_pauli_sentence(ps, [0])\n        np.testing.assert_allclose(reconstructed, H, atol=1e-10)\n\n    def test_decompose_pauliY_matrix(self):\n        H = qp.matrix(PauliY(0))\n        ps = pauli_decompose(H, pauli=True)\n        reconstructed = _reconstruct_from_pauli_sentence(ps, [0])\n        np.testing.assert_allclose(reconstructed, H, atol=1e-10)\n\n    def test_decompose_pauliZ_matrix(self):\n        H = qp.matrix(PauliZ(0))\n        ps = pauli_decompose(H, pauli=True)\n        reconstructed = _reconstruct_from_pauli_sentence(ps, [0])\n        np.testing.assert_allclose(reconstructed, H, atol=1e-10)\n\n    def test_two_qubit_XY(self):\n        H = qp.matrix(qp.ops.Prod(PauliX(0), PauliY(1)))\n        ps = pauli_decompose(H, pauli=True)\n        reconstructed = _reconstruct_from_pauli_sentence(ps, [0, 1])\n        np.testing.assert_allclose(reconstructed, H, atol=1e-10)\n\nclass TestPauliDecomposeSparse:\n    def test_sparse_Z(self):\n        H = sps.csr_matrix(np.array([[1, 0], [0, -1]], dtype=complex))\n        ps = pauli_decompose(H, pauli=True)\n        reconstructed = _reconstruct_from_pauli_sentence(ps, [0])\n        np.testing.assert_allclose(reconstructed, H.toarray(), atol=1e-10)\n\n    def test_sparse_hermitian_2qubit(self):\n        rng = np.random.default_rng(42)\n        A = rng.standard_normal((4, 4)) + 1j * rng.standard_normal((4, 4))\n        H_dense = A + A.conj().T\n        H = sps.csr_matrix(H_dense)\n        ps = pauli_decompose(H, pauli=True)\n        reconstructed = _reconstruct_from_pauli_sentence(ps, [0, 1])\n        np.testing.assert_allclose(reconstructed, H_dense, atol=1e-10)\n\n    def test_sparse_non_hermitian_raises(self):\n        H = sps.csr_matrix(np.array([[1, 2], [0, -1]], dtype=complex))\n        with pytest.raises(ValueError, match=\"not Hermitian\"):\n            pauli_decompose(H, check_hermitian=True)\n\n    def test_sparse_3qubit(self):\n        rng = np.random.default_rng(42)\n        A = rng.standard_normal((8, 8)) + 1j * rng.standard_normal((8, 8))\n        H_dense = A + A.conj().T\n        H = sps.csr_matrix(H_dense)\n        ps = pauli_decompose(H, pauli=True)\n        reconstructed = _reconstruct_from_pauli_sentence(ps, [0, 1, 2])\n        np.testing.assert_allclose(reconstructed, H_dense, atol=1e-10)\n\n    def test_sparse_hide_identity(self):\n        H = sps.csr_matrix(np.diag([1, -1]).astype(complex))\n        ps = pauli_decompose(H, pauli=True, hide_identity=True)\n        for word in ps.keys():\n            assert not all(op == I for op in word.values())\n\nclass TestGeneralizedPauliDecompose:\n    def test_identity_decomposition(self):\n        H = np.eye(2, dtype=complex)\n        coeffs, obs = _generalized_pauli_decompose(H, pauli=True)\n        # Should have exactly one term: identity with coeff 1\n        assert len(coeffs) == 1\n        assert np.allclose(coeffs[0], 1.0)\n\n    def test_pauli_x_decomposition(self):\n        H = np.array([[0, 1], [1, 0]], dtype=complex)\n        coeffs, obs = _generalized_pauli_decompose(H, pauli=True)\n        # Should have exactly one term: X with coeff 1\n        assert len(coeffs) == 1\n        assert np.allclose(coeffs[0], 1.0)\n\n    def test_reconstruction_from_coeffs_obs(self):\n        rng = np.random.default_rng(42)\n        A = rng.standard_normal((4, 4)) + 1j * rng.standard_normal((4, 4))\n        H = A + A.conj().T\n        coeffs, obs = _generalized_pauli_decompose(H, pauli=True)\n        # Reconstruct\n        pauli_mats = {\n            I: np.eye(2, dtype=complex),\n            X: np.array([[0, 1], [1, 0]], dtype=complex),\n            Y: np.array([[0, -1j], [1j, 0]], dtype=complex),\n            Z: np.array([[1, 0], [0, -1]], dtype=complex),\n        }\n        reconstructed = np.zeros((4, 4), dtype=complex)\n        for coeff, obs_term in zip(coeffs, obs):\n            mats = [pauli_mats[op] for op, w in obs_term]\n            full = mats[0]\n            for m in mats[1:]:\n                full = np.kron(full, m)\n            reconstructed += complex(coeff) * full\n        np.testing.assert_allclose(reconstructed, H, atol=1e-10)\n\nclass TestGeneralizedPauliDecomposeSparse:\n    def test_sparse_identity(self):\n        H = sps.csr_matrix(np.eye(2, dtype=complex))\n        coeffs, obs = _generalized_pauli_decompose_sparse(H, pauli=True)\n        assert len(coeffs) == 1\n        assert np.allclose(coeffs[0], 1.0)\n\n    def test_sparse_reconstruction(self):\n        rng = np.random.default_rng(42)\n        A = rng.standard_normal((4, 4)) + 1j * rng.standard_normal((4, 4))\n        H_dense = A + A.conj().T\n        H = sps.csr_matrix(H_dense)\n        coeffs, obs = _generalized_pauli_decompose_sparse(H, pauli=True)\n        pauli_mats = {\n            I: np.eye(2, dtype=complex),\n            X: np.array([[0, 1], [1, 0]], dtype=complex),\n            Y: np.array([[0, -1j], [1j, 0]], dtype=complex),\n            Z: np.array([[1, 0], [0, -1]], dtype=complex),\n        }\n        reconstructed = np.zeros((4, 4), dtype=complex)\n        for coeff, obs_term in zip(coeffs, obs):\n            mats = [pauli_mats[op] for op, w in obs_term]\n            full = mats[0]\n            for m in mats[1:]:\n                full = np.kron(full, m)\n            reconstructed += complex(coeff) * full\n        np.testing.assert_allclose(reconstructed, H_dense, atol=1e-10)\n\nclass TestPauliSentence:\n    def test_from_pauliX(self):\n        op = PauliX(0)\n        ps = pauli_sentence(op)\n        assert isinstance(ps, PauliSentence)\n        assert len(ps) == 1\n        word = list(ps.keys())[0]\n        assert word[0] == X\n        assert np.isclose(ps[word], 1.0)\n\n    def test_from_pauliY(self):\n        op = PauliY(2)\n        ps = pauli_sentence(op)\n        assert isinstance(ps, PauliSentence)\n        word = list(ps.keys())[0]\n        assert word[2] == Y\n        assert np.isclose(ps[word], 1.0)\n\n    def test_from_pauliZ(self):\n        op = PauliZ(1)\n        ps = pauli_sentence(op)\n        assert isinstance(ps, PauliSentence)\n        word = list(ps.keys())[0]\n        assert word[1] == Z\n        assert np.isclose(ps[word], 1.0)\n\n    def test_from_identity(self):\n        op = Identity(wires=0)\n        ps = pauli_sentence(op)\n        assert isinstance(ps, PauliSentence)\n        assert len(ps) == 1\n        assert np.isclose(list(ps.values())[0], 1.0)\n\n    def test_from_sprod(self):\n        op = SProd(2.5, PauliZ(0))\n        ps = pauli_sentence(op)\n        assert isinstance(ps, PauliSentence)\n        word = list(ps.keys())[0]\n        coeff = ps[word]\n        assert np.isclose(coeff, 2.5)\n        assert word[0] == Z\n\n    def test_from_prod(self):\n        op = Prod(PauliX(0), PauliY(1))\n        ps = pauli_sentence(op)\n        assert isinstance(ps, PauliSentence)\n        word = list(ps.keys())[0]\n        assert word[0] == X\n        assert word[1] == Y\n        assert np.isclose(ps[word], 1.0)\n\n    def test_from_sum(self):\n        op = Sum(PauliX(0), PauliZ(0))\n        ps = pauli_sentence(op)\n        assert isinstance(ps, PauliSentence)\n        # Should have two terms\n        assert len(ps) == 2\n        coeffs = sorted([abs(c) for c in ps.values()])\n        assert np.allclose(coeffs, [1.0, 1.0])\n\n    def test_from_pauli_word(self):\n        pw = PauliWord({0: X, 1: Z})\n        ps = pauli_sentence(pw)\n        assert isinstance(ps, PauliSentence)\n        assert len(ps) == 1\n        assert np.isclose(list(ps.values())[0], 1.0)\n\n    def test_from_pauli_sentence_passthrough(self):\n        pw = PauliWord({0: X})\n        original = PauliSentence({pw: 3.0})\n        result = pauli_sentence(original)\n        assert result is original\n\n    def test_from_hamiltonian(self):\n        ham = qp.Hamiltonian([2.0, 3.0], [PauliX(0), PauliZ(0)])\n        ps = pauli_sentence(ham)\n        assert isinstance(ps, PauliSentence)\n        assert len(ps) == 2\n        # Check coefficients\n        coeff_vals = sorted(ps.values())\n        assert np.isclose(coeff_vals[0], 2.0) or np.isclose(coeff_vals[0], 3.0)\n        assert np.isclose(coeff_vals[1], 3.0) or np.isclose(coeff_vals[1], 2.0)\n\n    def test_unsupported_op_raises(self):\n        # A non-Pauli operator should raise\n        op = qp.RX(0.5, wires=0)\n        with pytest.raises(ValueError, match=\"linear combination of Pauli\"):\n            pauli_sentence(op)\n\n    def test_sprod_negative_scalar(self):\n        op = SProd(-1.5, PauliY(0))\n        ps = pauli_sentence(op)\n        word = list(ps.keys())[0]\n        assert np.isclose(ps[word], -1.5)\n        assert word[0] == Y\n\n    def test_prod_three_factors(self):\n        op = Prod(PauliX(0), PauliY(1), PauliZ(2))\n        ps = pauli_sentence(op)\n        assert isinstance(ps, PauliSentence)\n        word = list(ps.keys())[0]\n        assert word[0] == X\n        assert word[1] == Y\n        assert word[2] == Z\n\nclass TestIsPauliSentence:\n    def test_pauliX_is_pauli_sentence(self):\n        assert is_pauli_sentence(PauliX(0)) is True\n\n    def test_pauliY_is_pauli_sentence(self):\n        assert is_pauli_sentence(PauliY(0)) is True\n\n    def test_pauliZ_is_pauli_sentence(self):\n        assert is_pauli_sentence(PauliZ(0)) is True\n\n    def test_identity_is_pauli_sentence(self):\n        assert is_pauli_sentence(Identity(wires=0)) is True\n\n    def test_sprod_is_pauli_sentence(self):\n        assert is_pauli_sentence(SProd(2.0, PauliX(0))) is True\n\n    def test_prod_is_pauli_sentence(self):\n        assert is_pauli_sentence(Prod(PauliX(0), PauliZ(1))) is True\n\n    def test_sum_is_pauli_sentence(self):\n        assert is_pauli_sentence(Sum(PauliX(0), PauliZ(0))) is True\n\n    def test_hamiltonian_is_pauli_sentence(self):\n        ham = qp.Hamiltonian([1.0], [PauliX(0)])\n        assert is_pauli_sentence(ham) is True\n\n    def test_rx_is_not_pauli_sentence(self):\n        assert is_pauli_sentence(qp.RX(0.5, wires=0)) is False\n\n    def test_cnot_is_not_pauli_sentence(self):\n        assert is_pauli_sentence(qp.CNOT(wires=[0, 1])) is False\n\nclass TestAlgebraicInvariants:\n    def test_trace_equals_identity_coefficient(self):\n        \"\"\"For a Hermitian H, Tr(H) = 2^n * coefficient of identity term.\"\"\"\n        rng = np.random.default_rng(42)\n        A = rng.standard_normal((4, 4)) + 1j * rng.standard_normal((4, 4))\n        H = A + A.conj().T\n        ps = pauli_decompose(H, pauli=True)\n        trace = np.trace(H).real\n        # Find identity coefficient\n        identity_coeff = 0.0\n        for word, coeff in ps.items():\n            if all(op == I for op in word.values()):\n                identity_coeff = coeff.real\n        assert np.isclose(trace, 4 * identity_coeff, atol=1e-10)\n\n    def test_hermitian_conjugate_symmetry(self):\n        \"\"\"Pauli decomposition of H^dagger should give conjugated coefficients.\"\"\"\n        rng = np.random.default_rng(42)\n        A = rng.standard_normal((4, 4)) + 1j * rng.standard_normal((4, 4))\n        H = A + A.conj().T  # Hermitian, so H^dagger = H\n        ps = pauli_decompose(H, pauli=True)\n        # For Hermitian H, all coefficients should be real\n        for coeff in ps.values():\n            assert abs(np.imag(coeff)) < 1e-10\n\n    def test_pauli_decompose_sum_of_two(self):\n        \"\"\"Decompose X + Z and verify reconstruction.\"\"\"\n        X_mat = np.array([[0, 1], [1, 0]], dtype=complex)\n        Z_mat = np.array([[1, 0], [0, -1]], dtype=complex)\n        H = X_mat + Z_mat\n        ps = pauli_decompose(H, pauli=True)\n        reconstructed = _reconstruct_from_pauli_sentence(ps, [0])\n        np.testing.assert_allclose(reconstructed, H, atol=1e-10)\n\n    def test_scaled_pauli(self):\n        \"\"\"Decompose 3*X and verify coefficient.\"\"\"\n        H = 3.0 * np.array([[0, 1], [1, 0]], dtype=complex)\n        ps = pauli_decompose(H, pauli=True)\n        reconstructed = _reconstruct_from_pauli_sentence(ps, [0])\n        np.testing.assert_allclose(reconstructed, H, atol=1e-10)\n        # Check that the X coefficient is 3\n        found_x = False\n        for word, coeff in ps.items():\n            if len(word) == 1 and word[0] == X:\n                assert np.isclose(coeff, 3.0, atol=1e-10)\n                found_x = True\n        assert found_x\n\n    def test_sparse_dense_consistency(self):\n        \"\"\"Sparse and dense decompositions should give the same result.\"\"\"\n        rng = np.random.default_rng(42)\n        A = rng.standard_normal((4, 4)) + 1j * rng.standard_normal((4, 4))\n        H_dense = A + A.conj().T\n        H_sparse = sps.csr_matrix(H_dense)\n\n        ps_dense = pauli_decompose(H_dense, pauli=True)\n        ps_sparse = pauli_decompose(H_sparse, pauli=True)\n\n        mat_dense = _reconstruct_from_pauli_sentence(ps_dense, [0, 1])\n        mat_sparse = _reconstruct_from_pauli_sentence(ps_sparse, [0, 1])\n\n        np.testing.assert_allclose(mat_dense, mat_sparse, atol=1e-10)\n        np.testing.assert_allclose(mat_dense, H_dense, atol=1e-10)\n\n    def test_pauli_sentence_matrix_reconstruction(self):\n        \"\"\"pauli_sentence -> reconstruct matrix should match original.\"\"\"\n        op = SProd(2.0, Prod(PauliX(0), PauliZ(1)))\n        ps = pauli_sentence(op)\n        mat = _reconstruct_from_pauli_sentence(ps, [0, 1])\n        expected = 2.0 * qp.matrix(Prod(PauliX(0), PauliZ(1)))\n        np.testing.assert_allclose(mat, expected, atol=1e-10)\n\n    def test_sum_pauli_sentence_reconstruction(self):\n        \"\"\"Sum of Pauli ops -> pauli_sentence -> reconstruct.\"\"\"\n        op = Sum(SProd(2.0, PauliX(0)), SProd(-1.0, PauliZ(0)))\n        ps = pauli_sentence(op)\n        mat = _reconstruct_from_pauli_sentence(ps, [0])\n        expected = 2.0 * qp.matrix(PauliX(0)) - 1.0 * qp.matrix(PauliZ(0))\n        np.testing.assert_allclose(mat, expected, atol=1e-10)\n\n    def test_two_qubit_identity(self):\n        H = np.eye(4, dtype=complex)\n        ps = pauli_decompose(H, pauli=True)\n        reconstructed = _reconstruct_from_pauli_sentence(ps, [0, 1])\n        np.testing.assert_allclose(reconstructed, H, atol=1e-10)\n        # Only identity term should be present\n        assert len(ps) == 1\n        word = list(ps.keys())[0]\n        assert all(op == I for op in word.values())\n        assert np.isclose(list(ps.values())[0], 1.0)\n\n    def test_pauli_word_wire_mapping(self):\n        \"\"\"Verify wire mapping in PauliSentence from decompose.\"\"\"\n        H = np.diag([1, -1]).astype(complex)\n        ps = pauli_decompose(H, pauli=True, wire_order=[7])\n        # The word should use wire 7\n        for word in ps.keys():\n            if len(word) > 0:\n                assert 7 in word.wires or all(op == I for op in word.values())",
+    "import numpy as np\n\nimport scipy.sparse as sps\n\nimport pytest\n\nimport pennylane as qp\n\nfrom pennylane.pauli.conversion import (\n    pauli_decompose,\n    pauli_sentence,\n    is_pauli_sentence,\n    _validate_and_normalize_decomposition_inputs,\n    _validate_sparse_matrix_shape,\n    _check_hermitian_sparse,\n    _generalized_pauli_decompose,\n    _generalized_pauli_decompose_sparse,\n)\n\nfrom pennylane.pauli.pauli_arithmetic import (\n    I,\n    X,\n    Y,\n    Z,\n    PauliWord,\n    PauliSentence,\n)\n\nfrom pennylane.ops import PauliX, PauliY, PauliZ, Identity, Prod, SProd, Sum\n\ndef _reconstruct_from_pauli_sentence(ps, wire_order):\n    \"\"\"Reconstruct the matrix from a PauliSentence using tensor products.\"\"\"\n    n = len(wire_order)\n    dim = 2 ** n\n    pauli_mats = {\n        I: np.eye(2, dtype=complex),\n        X: np.array([[0, 1], [1, 0]], dtype=complex),\n        Y: np.array([[0, -1j], [1j, 0]], dtype=complex),\n        Z: np.array([[1, 0], [0, -1]], dtype=complex),\n    }\n    result = np.zeros((dim, dim), dtype=complex)\n    for word, coeff in ps.items():\n        mats = []\n        for w in wire_order:\n            op = word[w]\n            mats.append(pauli_mats[op])\n        full = mats[0]\n        for m in mats[1:]:\n            full = np.kron(full, m)\n        result += coeff * full\n    return result\n\ndef test_pauli_decompose_hide_identity():\n    \"\"\"Test pauli_decompose with hide_identity=True to cover line 536.\"\"\"\n    # A simple 2-qubit matrix: Z ⊗ Z\n    Zmat = np.array([[1, 0], [0, -1]], dtype=complex)\n    H = np.kron(Zmat, Zmat)\n\n    # Normal decomposition includes identity terms\n    ps_normal = pauli_decompose(H, pauli=True)\n    # With hide_identity=True, identity factors should be hidden\n    ps_hidden = pauli_decompose(H, hide_identity=True, pauli=True)\n\n    # Both should reconstruct to the same matrix\n    wire_order = [0, 1]\n    mat_normal = _reconstruct_from_pauli_sentence(ps_normal, wire_order)\n    mat_hidden = _reconstruct_from_pauli_sentence(ps_hidden, wire_order)\n\n    np.testing.assert_allclose(mat_normal, H, atol=1e-10)\n    np.testing.assert_allclose(mat_hidden, H, atol=1e-10)\n\n    # The hidden version should have fewer or equal terms (identity factors removed)\n    assert len(ps_hidden) <= len(ps_normal)\n\ndef test_pauli_decompose_wire_order_custom():\n    \"\"\"Test pauli_decompose with custom wire_order to cover lines 563-564.\"\"\"\n    # Create a 1-qubit PauliZ matrix\n    Zmat = np.array([[1, 0], [0, -1]], dtype=complex)\n\n    # Decompose with custom wire labels\n    wire_order = [\"a\", \"b\"]\n    # Need a 2-qubit matrix for 2 wires\n    H = np.kron(Zmat, Zmat)\n\n    ps = pauli_decompose(H, wire_order=wire_order, pauli=True)\n\n    # Verify the PauliSentence uses the custom wire labels\n    for word in ps.keys():\n        assert set(word.keys()) == {\"a\", \"b\"}\n\n    # Reconstruct and verify\n    mat_reconstructed = _reconstruct_from_pauli_sentence(ps, wire_order)\n    np.testing.assert_allclose(mat_reconstructed, H, atol=1e-10)\n\ndef test_pauli_decompose_pauli_true_returns_pauli_sentence():\n    \"\"\"Test that pauli=True returns a PauliSentence instance.\"\"\"\n    Xmat = np.array([[0, 1], [1, 0]], dtype=complex)\n\n    result = pauli_decompose(Xmat, pauli=True)\n    assert isinstance(result, PauliSentence)\n\n    # Verify the decomposition is correct\n    wire_order = [0]\n    mat_reconstructed = _reconstruct_from_pauli_sentence(result, wire_order)\n    np.testing.assert_allclose(mat_reconstructed, Xmat, atol=1e-10)\n\ndef test_pauli_decompose_sparse_matrix():\n    \"\"\"Test pauli_decompose with a sparse matrix input.\"\"\"\n    # Create a sparse Hermitian matrix\n    Zmat = np.array([[1, 0], [0, -1]], dtype=complex)\n    H_dense = np.kron(Zmat, Zmat)\n    H_sparse = sps.csr_matrix(H_dense)\n\n    result = pauli_decompose(H_sparse, pauli=True)\n    assert isinstance(result, PauliSentence)\n\n    wire_order = [0, 1]\n    mat_reconstructed = _reconstruct_from_pauli_sentence(result, wire_order)\n    np.testing.assert_allclose(mat_reconstructed, H_dense, atol=1e-10)\n\ndef test_pauli_decompose_non_hermitian_raises():\n    \"\"\"Test that non-Hermitian matrix raises ValueError.\"\"\"\n    # Non-Hermitian matrix\n    H = np.array([[1, 2], [0, -1]], dtype=complex)\n\n    with pytest.raises(ValueError, match=\"not Hermitian\"):\n        pauli_decompose(H)\n\ndef test_pauli_decompose_check_hermitian_false():\n    \"\"\"Test pauli_decompose with check_hermitian=False on non-Hermitian matrix.\"\"\"\n    # Non-Hermitian matrix - should work when check is disabled\n    H = np.array([[1, 2], [0, -1]], dtype=complex)\n\n    # This should not raise\n    result = pauli_decompose(H, check_hermitian=False, pauli=True)\n    assert isinstance(result, PauliSentence)\n\ndef test_generalized_pauli_decompose_sparse_padding():\n    \"\"\"Test _generalized_pauli_decompose_sparse with padding=True for non-power-of-2 matrix.\"\"\"\n    # Create a 3x3 matrix (not power of 2)\n    H = np.array([[2, 1, 0], [1, 3, 1], [0, 1, 2]], dtype=complex)\n    H_sparse = sps.csr_matrix(H)\n\n    # With padding=True, should work\n    coeffs, terms = _generalized_pauli_decompose_sparse(\n        H_sparse, padding=True, pauli=True\n    )\n\n    # Should have coefficients\n    assert len(coeffs) > 0\n    assert len(terms) == len(coeffs)\n\ndef test_generalized_pauli_decompose_sparse_hide_identity():\n    \"\"\"Test _generalized_pauli_decompose_sparse with hide_identity=True.\"\"\"\n    # Create a sparse matrix\n    Xmat = np.array([[0, 1], [1, 0]], dtype=complex)\n    H_sparse = sps.csr_matrix(Xmat)\n\n    coeffs_normal, terms_normal = _generalized_pauli_decompose_sparse(\n        H_sparse, hide_identity=False, pauli=True\n    )\n    coeffs_hidden, terms_hidden = _generalized_pauli_decompose_sparse(\n        H_sparse, hide_identity=True, pauli=True\n    )\n\n    # Both should have same number of coefficients\n    assert len(coeffs_normal) == len(coeffs_hidden)\n\ndef test_generalized_pauli_decompose_sparse_wire_order():\n    \"\"\"Test _generalized_pauli_decompose_sparse with custom wire_order.\"\"\"\n    Zmat = np.array([[1, 0], [0, -1]], dtype=complex)\n    H = np.kron(Zmat, Zmat)\n    H_sparse = sps.csr_matrix(H)\n\n    wire_order = [\"q0\", \"q1\"]\n    coeffs, terms = _generalized_pauli_decompose_sparse(\n        H_sparse, wire_order=wire_order, pauli=True\n    )\n\n    # Verify terms use the custom wire labels\n    for term_list in terms:\n        for char, wire in term_list:\n            assert wire in wire_order\n\ndef test_generalized_pauli_decompose_sparse_empty_matrix_raises():\n    \"\"\"Test that empty sparse matrix raises ValueError.\"\"\"\n    empty = sps.csr_matrix((0, 0))\n\n    with pytest.raises(ValueError, match=\"empty\"):\n        _generalized_pauli_decompose_sparse(empty)\n\ndef test_generalized_pauli_decompose_sparse_non_square_raises():\n    \"\"\"Test that non-square sparse matrix raises ValueError without padding.\"\"\"\n    H = sps.csr_matrix(np.array([[1, 2, 3], [4, 5, 6]], dtype=complex))\n\n    with pytest.raises(ValueError):\n        _generalized_pauli_decompose_sparse(H, padding=False)\n\ndef test_generalized_pauli_decompose_padding():\n    \"\"\"Test _generalized_pauli_decompose with padding=True for non-power-of-2 matrix.\"\"\"\n    # 3x3 matrix (not power of 2)\n    H = np.array([[2, 1, 0], [1, 3, 1], [0, 1, 2]], dtype=complex)\n\n    coeffs, terms = _generalized_pauli_decompose(H, padding=True, pauli=True)\n\n    assert len(coeffs) > 0\n    assert len(terms) == len(coeffs)\n\ndef test_generalized_pauli_decompose_hide_identity():\n    \"\"\"Test _generalized_pauli_decompose with hide_identity=True.\"\"\"\n    # 2-qubit matrix\n    Zmat = np.array([[1, 0], [0, -1]], dtype=complex)\n    H = np.kron(Zmat, Zmat)\n\n    coeffs_normal, terms_normal = _generalized_pauli_decompose(\n        H, hide_identity=False, pauli=True\n    )\n    coeffs_hidden, terms_hidden = _generalized_pauli_decompose(\n        H, hide_identity=True, pauli=True\n    )\n\n    # Both should reconstruct to same matrix\n    # Verify coefficients match (identity hiding doesn't change coefficients)\n    np.testing.assert_allclose(coeffs_normal, coeffs_hidden, atol=1e-10)\n\ndef test_generalized_pauli_decompose_wire_order():\n    \"\"\"Test _generalized_pauli_decompose with custom wire_order.\"\"\"\n    Xmat = np.array([[0, 1], [1, 0]], dtype=complex)\n    Ymat = np.array([[0, -1j], [1j, 0]], dtype=complex)\n    H = np.kron(Xmat, Ymat)\n\n    wire_order = [\"a\", \"b\"]\n    coeffs, terms = _generalized_pauli_decompose(\n        H, wire_order=wire_order, pauli=True\n    )\n\n    # Verify wire labels in terms\n    for term_list in terms:\n        for char, wire in term_list:\n            assert wire in wire_order\n\ndef test_generalized_pauli_decompose_rectangular_no_padding_raises():\n    \"\"\"Test that rectangular matrix without padding raises ValueError.\"\"\"\n    H = np.array([[1, 2, 3], [4, 5, 6]], dtype=complex)\n\n    with pytest.raises(ValueError):\n        _generalized_pauli_decompose(H, padding=False)\n\ndef test_generalized_pauli_decompose_1qubit():\n    \"\"\"Test decomposition of a single-qubit matrix.\"\"\"\n    # PauliY matrix\n    Ymat = np.array([[0, -1j], [1j, 0]], dtype=complex)\n\n    coeffs, terms = _generalized_pauli_decompose(Ymat, pauli=True)\n\n    # Should have exactly one term with coefficient 1.0 for Y\n    assert len(coeffs) == 1\n    assert np.isclose(coeffs[0], 1.0, atol=1e-10)\n    # The term should be [(Y, 0)]\n    assert terms[0] == [(Y, 0)]\n\ndef test_generalized_pauli_decompose_identity():\n    \"\"\"Test decomposition of identity matrix.\"\"\"\n    I_mat = np.eye(2, dtype=complex)\n\n    coeffs, terms = _generalized_pauli_decompose(I_mat, pauli=True)\n\n    # Should have exactly one term: identity with coefficient 1\n    assert len(coeffs) == 1\n    assert np.isclose(coeffs[0], 1.0, atol=1e-10)\n    assert terms[0] == [(I, 0)]\n\ndef test_validate_and_normalize_decomposition_inputs_non_square():\n    \"\"\"Test that non-square matrix raises ValueError.\"\"\"\n    with pytest.raises(ValueError, match=\"square\"):\n        _validate_and_normalize_decomposition_inputs((2, 4))\n\ndef test_validate_sparse_matrix_shape_empty():\n    \"\"\"Test that empty matrix raises ValueError.\"\"\"\n    with pytest.raises(ValueError, match=\"empty\"):\n        _validate_sparse_matrix_shape((0, 0))\n\ndef test_check_hermitian_sparse_non_hermitian():\n    \"\"\"Test that non-Hermitian sparse matrix raises ValueError.\"\"\"\n    # Create a non-Hermitian sparse matrix\n    data = np.array([1 + 0j, 2 + 0j, 0 + 0j, -1 + 0j])\n    rows = np.array([0, 0, 1, 1])\n    cols = np.array([0, 1, 0, 1])\n    H = sps.csr_matrix((data, (rows, cols)), shape=(2, 2))\n\n    with pytest.raises(ValueError, match=\"not Hermitian\"):\n        _check_hermitian_sparse(H)\n\ndef test_check_hermitian_sparse_hermitian():\n    \"\"\"Test that Hermitian sparse matrix passes validation.\"\"\"\n    # Create a Hermitian sparse matrix\n    Zmat = np.array([[1, 0], [0, -1]], dtype=complex)\n    H = sps.csr_matrix(Zmat)\n\n    # Should not raise\n    _check_hermitian_sparse(H)\n\ndef test_pauli_sentence_from_pauli_x():\n    \"\"\"Test pauli_sentence conversion from PauliX.\"\"\"\n    ps = pauli_sentence(PauliX(0))\n\n    assert isinstance(ps, PauliSentence)\n    # Should have one term: X on wire 0 with coefficient 1\n    assert len(ps) == 1\n    word = list(ps.keys())[0]\n    coeff = list(ps.values())[0]\n    assert coeff == 1.0\n    assert word[0] == X\n\ndef test_pauli_sentence_from_sprod():\n    \"\"\"Test pauli_sentence conversion from SProd.\"\"\"\n    op = SProd(2.5, PauliY(0))\n    ps = pauli_sentence(op)\n\n    assert isinstance(ps, PauliSentence)\n    assert len(ps) == 1\n    word = list(ps.keys())[0]\n    coeff = list(ps.values())[0]\n    assert np.isclose(coeff, 2.5)\n    assert word[0] == Y\n\ndef test_pauli_sentence_invalid_op_raises():\n    \"\"\"Test that invalid operation raises ValueError.\"\"\"\n    # RX is not a Pauli operator in the strict sense\n    rx = qp.ops.RX(0.5, wires=0)\n\n    with pytest.raises(ValueError, match=\"linear combination of Pauli\"):\n        pauli_sentence(rx)\n\ndef test_is_pauli_sentence_true():\n    \"\"\"Test is_pauli_sentence returns True for PauliSentence.\"\"\"\n    ps = PauliSentence({PauliWord({0: X}): 1.0})\n    assert is_pauli_sentence(ps) is True\n\ndef test_pauli_decompose_roundtrip_2qubit():\n    \"\"\"Test roundtrip: create PauliSentence, decompose matrix, verify match.\"\"\"\n    # Create a known 2-qubit Hamiltonian\n    Zmat = np.array([[1, 0], [0, -1]], dtype=complex)\n    Xmat = np.array([[0, 1], [1, 0]], dtype=complex)\n    Ymat = np.array([[0, -1j], [1j, 0]], dtype=complex)\n    I2 = np.eye(2, dtype=complex)\n\n    # H = 2*ZZ - 0.5*XZ + 1*YI\n    H = 2.0 * np.kron(Zmat, Zmat) - 0.5 * np.kron(Xmat, Zmat) + 1.0 * np.kron(Ymat, I2)\n\n    ps = pauli_decompose(H, pauli=True)\n    wire_order = [0, 1]\n    H_reconstructed = _reconstruct_from_pauli_sentence(ps, wire_order)\n\n    np.testing.assert_allclose(H_reconstructed, H, atol=1e-10)\n\ndef test_pauli_decompose_sparse_vs_dense():\n    \"\"\"Test that sparse and dense decompositions give same results.\"\"\"\n    rng = np.random.default_rng(42)\n\n    # Create a random Hermitian matrix\n    A = rng.standard_normal((4, 4)) + 1j * rng.standard_normal((4, 4))\n    H = A + A.conj().T  # Hermitian\n\n    H_sparse = sps.csr_matrix(H)\n\n    ps_dense = pauli_decompose(H, pauli=True)\n    ps_sparse = pauli_decompose(H_sparse, pauli=True)\n\n    wire_order = [0, 1]\n    H_dense_recon = _reconstruct_from_pauli_sentence(ps_dense, wire_order)\n    H_sparse_recon = _reconstruct_from_pauli_sentence(ps_sparse, wire_order)\n\n    np.testing.assert_allclose(H_dense_recon, H, atol=1e-10)\n    np.testing.assert_allclose(H_sparse_recon, H, atol=1e-10)\n    np.testing.assert_allclose(H_dense_recon, H_sparse_recon, atol=1e-10)\n\ndef test_pauli_decompose_3qubit():\n    \"\"\"Test decomposition of a 3-qubit matrix.\"\"\"\n    rng = np.random.default_rng(123)\n\n    # Create a random 8x8 Hermitian matrix\n    A = rng.standard_normal((8, 8)) + 1j * rng.standard_normal((8, 8))\n    H = A + A.conj().T\n\n    ps = pauli_decompose(H, pauli=True)\n    wire_order = [0, 1, 2]\n    H_reconstructed = _reconstruct_from_pauli_sentence(ps, wire_order)\n\n    np.testing.assert_allclose(H_reconstructed, H, atol=1e-10)",
+    "import numpy as np\n\nimport scipy.sparse as sps\n\nimport pytest\n\nimport pennylane as qp\n\nfrom pennylane.pauli.conversion import (\n    pauli_decompose,\n    pauli_sentence,\n    is_pauli_sentence,\n    _validate_and_normalize_decomposition_inputs,\n    _validate_sparse_matrix_shape,\n    _check_hermitian_sparse,\n    _generalized_pauli_decompose,\n    _generalized_pauli_decompose_sparse,\n)\n\nfrom pennylane.pauli.pauli_arithmetic import (\n    I,\n    X,\n    Y,\n    Z,\n    PauliWord,\n    PauliSentence,\n)\n\nfrom pennylane.ops import PauliX, PauliY, PauliZ, Identity, Prod, SProd, Sum\n\ndef _reconstruct_from_pauli_sentence(ps, wire_order):\n    \"\"\"Reconstruct the matrix from a PauliSentence using tensor products.\"\"\"\n    n = len(wire_order)\n    dim = 2 ** n\n    pauli_mats = {\n        I: np.eye(2, dtype=complex),\n        X: np.array([[0, 1], [1, 0]], dtype=complex),\n        Y: np.array([[0, -1j], [1j, 0]], dtype=complex),\n        Z: np.array([[1, 0], [0, -1]], dtype=complex),\n    }\n    result = np.zeros((dim, dim), dtype=complex)\n    for word, coeff in ps.items():\n        mats = []\n        for w in wire_order:\n            op = word[w]\n            mats.append(pauli_mats[op])\n        full = mats[0]\n        for m in mats[1:]:\n            full = np.kron(full, m)\n        result += coeff * full\n    return result\n\ndef test_pauli_decompose_hide_identity():\n    \"\"\"Test pauli_decompose with hide_identity=True to cover line 536.\"\"\"\n    # A simple 2-qubit matrix: Z ⊗ Z\n    Zmat = np.array([[1, 0], [0, -1]], dtype=complex)\n    H = np.kron(Zmat, Zmat)\n\n    # Normal decomposition includes identity terms\n    ps_normal = pauli_decompose(H, pauli=True)\n    # With hide_identity=True, identity factors should be hidden\n    ps_hidden = pauli_decompose(H, hide_identity=True, pauli=True)\n\n    # Both should reconstruct to the same matrix\n    wire_order = [0, 1]\n    mat_normal = _reconstruct_from_pauli_sentence(ps_normal, wire_order)\n    mat_hidden = _reconstruct_from_pauli_sentence(ps_hidden, wire_order)\n\n    np.testing.assert_allclose(mat_normal, H, atol=1e-10)\n    np.testing.assert_allclose(mat_hidden, H, atol=1e-10)\n\n    # The hidden version should have fewer or equal terms (identity factors removed)\n    assert len(ps_hidden) <= len(ps_normal)\n\ndef test_pauli_decompose_wire_order_custom():\n    \"\"\"Test pauli_decompose with custom wire_order to cover lines 563-564.\"\"\"\n    # Create a 1-qubit PauliZ matrix\n    Zmat = np.array([[1, 0], [0, -1]], dtype=complex)\n\n    # Decompose with custom wire labels\n    wire_order = [\"a\", \"b\"]\n    # Need a 2-qubit matrix for 2 wires\n    H = np.kron(Zmat, Zmat)\n\n    ps = pauli_decompose(H, wire_order=wire_order, pauli=True)\n\n    # Verify the PauliSentence uses the custom wire labels\n    for word in ps.keys():\n        assert set(word.keys()) == {\"a\", \"b\"}\n\n    # Reconstruct and verify\n    mat_reconstructed = _reconstruct_from_pauli_sentence(ps, wire_order)\n    np.testing.assert_allclose(mat_reconstructed, H, atol=1e-10)\n\ndef test_pauli_decompose_pauli_true_returns_pauli_sentence():\n    \"\"\"Test that pauli=True returns a PauliSentence instance.\"\"\"\n    Xmat = np.array([[0, 1], [1, 0]], dtype=complex)\n\n    result = pauli_decompose(Xmat, pauli=True)\n    assert isinstance(result, PauliSentence)\n\n    # Verify the decomposition is correct\n    wire_order = [0]\n    mat_reconstructed = _reconstruct_from_pauli_sentence(result, wire_order)\n    np.testing.assert_allclose(mat_reconstructed, Xmat, atol=1e-10)\n\ndef test_pauli_decompose_sparse_matrix():\n    \"\"\"Test pauli_decompose with a sparse matrix input.\"\"\"\n    # Create a sparse Hermitian matrix\n    Zmat = np.array([[1, 0], [0, -1]], dtype=complex)\n    H_dense = np.kron(Zmat, Zmat)\n    H_sparse = sps.csr_matrix(H_dense)\n\n    result = pauli_decompose(H_sparse, pauli=True)\n    assert isinstance(result, PauliSentence)\n\n    wire_order = [0, 1]\n    mat_reconstructed = _reconstruct_from_pauli_sentence(result, wire_order)\n    np.testing.assert_allclose(mat_reconstructed, H_dense, atol=1e-10)\n\ndef test_pauli_decompose_non_hermitian_raises():\n    \"\"\"Test that non-Hermitian matrix raises ValueError.\"\"\"\n    # Non-Hermitian matrix\n    H = np.array([[1, 2], [0, -1]], dtype=complex)\n\n    with pytest.raises(ValueError, match=\"not Hermitian\"):\n        pauli_decompose(H)\n\ndef test_pauli_decompose_check_hermitian_false():\n    \"\"\"Test pauli_decompose with check_hermitian=False on non-Hermitian matrix.\"\"\"\n    # Non-Hermitian matrix - should work when check is disabled\n    H = np.array([[1, 2], [0, -1]], dtype=complex)\n\n    # This should not raise\n    result = pauli_decompose(H, check_hermitian=False, pauli=True)\n    assert isinstance(result, PauliSentence)\n\ndef test_generalized_pauli_decompose_sparse_padding():\n    \"\"\"Test _generalized_pauli_decompose_sparse with padding=True for non-power-of-2 matrix.\"\"\"\n    # Create a 3x3 matrix (not power of 2)\n    H = np.array([[2, 1, 0], [1, 3, 1], [0, 1, 2]], dtype=complex)\n    H_sparse = sps.csr_matrix(H)\n\n    # With padding=True, should work\n    coeffs, terms = _generalized_pauli_decompose_sparse(\n        H_sparse, padding=True, pauli=True\n    )\n\n    # Should have coefficients\n    assert len(coeffs) > 0\n    assert len(terms) == len(coeffs)\n\ndef test_generalized_pauli_decompose_sparse_hide_identity():\n    \"\"\"Test _generalized_pauli_decompose_sparse with hide_identity=True.\"\"\"\n    # Create a sparse matrix\n    Xmat = np.array([[0, 1], [1, 0]], dtype=complex)\n    H_sparse = sps.csr_matrix(Xmat)\n\n    coeffs_normal, terms_normal = _generalized_pauli_decompose_sparse(\n        H_sparse, hide_identity=False, pauli=True\n    )\n    coeffs_hidden, terms_hidden = _generalized_pauli_decompose_sparse(\n        H_sparse, hide_identity=True, pauli=True\n    )\n\n    # Both should have same number of coefficients\n    assert len(coeffs_normal) == len(coeffs_hidden)\n\ndef test_generalized_pauli_decompose_sparse_wire_order():\n    \"\"\"Test _generalized_pauli_decompose_sparse with custom wire_order.\"\"\"\n    Zmat = np.array([[1, 0], [0, -1]], dtype=complex)\n    H = np.kron(Zmat, Zmat)\n    H_sparse = sps.csr_matrix(H)\n\n    wire_order = [\"q0\", \"q1\"]\n    coeffs, terms = _generalized_pauli_decompose_sparse(\n        H_sparse, wire_order=wire_order, pauli=True\n    )\n\n    # Verify terms use the custom wire labels\n    for term_list in terms:\n        for char, wire in term_list:\n            assert wire in wire_order\n\ndef test_generalized_pauli_decompose_sparse_pauli_false():\n    \"\"\"Test _generalized_pauli_decompose_sparse with pauli=False returns operator tensors.\"\"\"\n    Xmat = np.array([[0, 1], [1, 0]], dtype=complex)\n    H_sparse = sps.csr_matrix(Xmat)\n\n    coeffs, terms = _generalized_pauli_decompose_sparse(\n        H_sparse, pauli=False\n    )\n\n    # When pauli=False, terms should be operator tensors (PauliWord or similar)\n    assert len(coeffs) == len(terms)\n    # Each term should be a PauliWord or operator, not a list of (char, wire) pairs\n    for term in terms:\n        # Should not be a list of tuples like [(X, 0)]\n        assert not (isinstance(term, list) and len(term) > 0 and isinstance(term[0], tuple))\n\ndef test_generalized_pauli_decompose_sparse_empty_matrix_raises():\n    \"\"\"Test that empty sparse matrix raises ValueError.\"\"\"\n    empty = sps.csr_matrix((0, 0))\n\n    with pytest.raises(ValueError, match=\"empty\"):\n        _generalized_pauli_decompose_sparse(empty)\n\ndef test_generalized_pauli_decompose_sparse_non_square_raises():\n    \"\"\"Test that non-square sparse matrix raises ValueError without padding.\"\"\"\n    H = sps.csr_matrix(np.array([[1, 2, 3], [4, 5, 6]], dtype=complex))\n\n    with pytest.raises(ValueError):\n        _generalized_pauli_decompose_sparse(H, padding=False)\n\ndef test_generalized_pauli_decompose_padding():\n    \"\"\"Test _generalized_pauli_decompose with padding=True for non-power-of-2 matrix.\"\"\"\n    # 3x3 matrix (not power of 2)\n    H = np.array([[2, 1, 0], [1, 3, 1], [0, 1, 2]], dtype=complex)\n\n    coeffs, terms = _generalized_pauli_decompose(H, padding=True, pauli=True)\n\n    assert len(coeffs) > 0\n    assert len(terms) == len(coeffs)\n\ndef test_generalized_pauli_decompose_hide_identity():\n    \"\"\"Test _generalized_pauli_decompose with hide_identity=True.\"\"\"\n    # 2-qubit matrix\n    Zmat = np.array([[1, 0], [0, -1]], dtype=complex)\n    H = np.kron(Zmat, Zmat)\n\n    coeffs_normal, terms_normal = _generalized_pauli_decompose(\n        H, hide_identity=False, pauli=True\n    )\n    coeffs_hidden, terms_hidden = _generalized_pauli_decompose(\n        H, hide_identity=True, pauli=True\n    )\n\n    # Both should reconstruct to same matrix\n    # Verify coefficients match (identity hiding doesn't change coefficients)\n    np.testing.assert_allclose(coeffs_normal, coeffs_hidden, atol=1e-10)\n\ndef test_generalized_pauli_decompose_wire_order():\n    \"\"\"Test _generalized_pauli_decompose with custom wire_order.\"\"\"\n    Xmat = np.array([[0, 1], [1, 0]], dtype=complex)\n    Ymat = np.array([[0, -1j], [1j, 0]], dtype=complex)\n    H = np.kron(Xmat, Ymat)\n\n    wire_order = [\"a\", \"b\"]\n    coeffs, terms = _generalized_pauli_decompose(\n        H, wire_order=wire_order, pauli=True\n    )\n\n    # Verify wire labels in terms\n    for term_list in terms:\n        for char, wire in term_list:\n            assert wire in wire_order\n\ndef test_generalized_pauli_decompose_pauli_false():\n    \"\"\"Test _generalized_pauli_decompose with pauli=False returns operator tensors.\"\"\"\n    Zmat = np.array([[1, 0], [0, -1]], dtype=complex)\n\n    coeffs, terms = _generalized_pauli_decompose(Zmat, pauli=False)\n\n    assert len(coeffs) == len(terms)\n    # Terms should be operator tensors (PauliWord or similar), not lists of (char, wire)\n    for term in terms:\n        # Should not be a list of tuples like [(Z, 0)]\n        assert not (isinstance(term, list) and len(term) > 0 and isinstance(term[0], tuple))\n\ndef test_generalized_pauli_decompose_rectangular_no_padding_raises():\n    \"\"\"Test that rectangular matrix without padding raises ValueError.\"\"\"\n    H = np.array([[1, 2, 3], [4, 5, 6]], dtype=complex)\n\n    with pytest.raises(ValueError):\n        _generalized_pauli_decompose(H, padding=False)\n\ndef test_generalized_pauli_decompose_1qubit():\n    \"\"\"Test decomposition of a single-qubit matrix.\"\"\"\n    # PauliY matrix\n    Ymat = np.array([[0, -1j], [1j, 0]], dtype=complex)\n\n    coeffs, terms = _generalized_pauli_decompose(Ymat, pauli=True)\n\n    # Should have exactly one term with coefficient 1.0 for Y\n    assert len(coeffs) == 1\n    assert np.isclose(coeffs[0], 1.0, atol=1e-10)\n    # The term should be [(Y, 0)]\n    assert terms[0] == [(Y, 0)]\n\ndef test_generalized_pauli_decompose_identity():\n    \"\"\"Test decomposition of identity matrix.\"\"\"\n    I_mat = np.eye(2, dtype=complex)\n\n    coeffs, terms = _generalized_pauli_decompose(I_mat, pauli=True)\n\n    # Should have exactly one term: identity with coefficient 1\n    assert len(coeffs) == 1\n    assert np.isclose(coeffs[0], 1.0, atol=1e-10)\n    assert terms[0] == [(I, 0)]\n\ndef test_validate_and_normalize_decomposition_inputs_non_square():\n    \"\"\"Test that non-square matrix raises ValueError.\"\"\"\n    with pytest.raises(ValueError, match=\"square\"):\n        _validate_and_normalize_decomposition_inputs((2, 4))\n\ndef test_validate_sparse_matrix_shape_empty():\n    \"\"\"Test that empty matrix raises ValueError.\"\"\"\n    with pytest.raises(ValueError, match=\"empty\"):\n        _validate_sparse_matrix_shape((0, 0))\n\ndef test_check_hermitian_sparse_non_hermitian():\n    \"\"\"Test that non-Hermitian sparse matrix raises ValueError.\"\"\"\n    # Create a non-Hermitian sparse matrix\n    data = np.array([1 + 0j, 2 + 0j, 0 + 0j, -1 + 0j])\n    rows = np.array([0, 0, 1, 0])\n    cols = np.array([0, 1, 1, 1])\n    H = sps.csr_matrix((data, (rows, cols)), shape=(2, 2))\n\n    with pytest.raises(ValueError, match=\"not Hermitian\"):\n        _check_hermitian_sparse(H)\n\ndef test_check_hermitian_sparse_hermitian():\n    \"\"\"Test that Hermitian sparse matrix passes validation.\"\"\"\n    # Create a Hermitian sparse matrix\n    Zmat = np.array([[1, 0], [0, -1]], dtype=complex)\n    H = sps.csr_matrix(Zmat)\n\n    # Should not raise\n    _check_hermitian_sparse(H)\n\ndef test_pauli_sentence_from_pauli_x():\n    \"\"\"Test pauli_sentence conversion from PauliX.\"\"\"\n    ps = pauli_sentence(PauliX(0))\n\n    assert isinstance(ps, PauliSentence)\n    # Should have one term: X on wire 0 with coefficient 1\n    assert len(ps) == 1\n    word = list(ps.keys())[0]\n    coeff = list(ps.values())[0]\n    assert coeff == 1.0\n    assert word[0] == X\n\ndef test_pauli_sentence_from_sprod():\n    \"\"\"Test pauli_sentence conversion from SProd.\"\"\"\n    op = SProd(2.5, PauliY(0))\n    ps = pauli_sentence(op)\n\n    assert isinstance(ps, PauliSentence)\n    assert len(ps) == 1\n    word = list(ps.keys())[0]\n    coeff = list(ps.values())[0]\n    assert np.isclose(coeff, 2.5)\n    assert word[0] == Y\n\ndef test_pauli_sentence_invalid_op_raises():\n    \"\"\"Test that invalid operation raises ValueError.\"\"\"\n    # RX is not a Pauli operator in the strict sense\n    rx = qp.ops.RX(0.5, wires=0)\n\n    with pytest.raises(ValueError, match=\"linear combination of Pauli\"):\n        pauli_sentence(rx)\n\ndef test_is_pauli_sentence_true():\n    \"\"\"Test is_pauli_sentence returns True for PauliSentence.\"\"\"\n    ps = PauliSentence({PauliWord({0: X}): 1.0})\n    assert is_pauli_sentence(ps) is True\n\ndef test_pauli_decompose_roundtrip_2qubit():\n    \"\"\"Test roundtrip: create PauliSentence, decompose matrix, verify match.\"\"\"\n    # Create a known 2-qubit Hamiltonian\n    Zmat = np.array([[1, 0], [0, -1]], dtype=complex)\n    Xmat = np.array([[0, 1], [1, 0]], dtype=complex)\n    Ymat = np.array([[0, -1j], [1j, 0]], dtype=complex)\n    I2 = np.eye(2, dtype=complex)\n\n    # H = 2*ZZ - 0.5*XZ + 1*YI\n    H = 2.0 * np.kron(Zmat, Zmat) - 0.5 * np.kron(Xmat, Zmat) + 1.0 * np.kron(Ymat, I2)\n\n    ps = pauli_decompose(H, pauli=True)\n    wire_order = [0, 1]\n    H_reconstructed = _reconstruct_from_pauli_sentence(ps, wire_order)\n\n    np.testing.assert_allclose(H_reconstructed, H, atol=1e-10)\n\ndef test_pauli_decompose_sparse_vs_dense():\n    \"\"\"Test that sparse and dense decompositions give same results.\"\"\"\n    rng = np.random.default_rng(42)\n\n    # Create a random Hermitian matrix\n    A = rng.standard_normal((4, 4)) + 1j * rng.standard_normal((4, 4))\n    H = A + A.conj().T  # Hermitian\n\n    H_sparse = sps.csr_matrix(H)\n\n    ps_dense = pauli_decompose(H, pauli=True)\n    ps_sparse = pauli_decompose(H_sparse, pauli=True)\n\n    wire_order = [0, 1]\n    H_dense_recon = _reconstruct_from_pauli_sentence(ps_dense, wire_order)\n    H_sparse_recon = _reconstruct_from_pauli_sentence(ps_sparse, wire_order)\n\n    np.testing.assert_allclose(H_dense_recon, H, atol=1e-10)\n    np.testing.assert_allclose(H_sparse_recon, H, atol=1e-10)\n    np.testing.assert_allclose(H_dense_recon, H_sparse_recon, atol=1e-10)\n\ndef test_pauli_decompose_3qubit():\n    \"\"\"Test decomposition of a 3-qubit matrix.\"\"\"\n    rng = np.random.default_rng(123)\n\n    # Create a random 8x8 Hermitian matrix\n    A = rng.standard_normal((8, 8)) + 1j * rng.standard_normal((8, 8))\n    H = A + A.conj().T\n\n    ps = pauli_decompose(H, pauli=True)\n    wire_order = [0, 1, 2]\n    H_reconstructed = _reconstruct_from_pauli_sentence(ps, wire_order)\n\n    np.testing.assert_allclose(H_reconstructed, H, atol=1e-10)"
+  ],
+  "covered_lines": [
+    18,
+    19,
+    20,
+    21,
+    23,
+    24,
+    26,
+    27,
+    28,
+    29,
+    30,
+    32,
+    33,
+    36,
+    50,
+    51,
+    55,
+    56,
+    61,
+    65,
+    67,
+    68,
+    72,
+    73,
+    75,
+    78,
+    176,
+    179,
+    180,
+    181,
+    182,
+    183,
+    184,
+    189,
+    191,
+    192,
+    197,
+    198,
+    199,
+    200,
+    206,
+    209,
+    210,
+    211,
+    212,
+    213,
+    214,
+    218,
+    221,
+    222,
+    223,
+    224,
+    226,
+    227,
+    229,
+    234,
+    235,
+    236,
+    238,
+    240,
+    241,
+    242,
+    244,
+    247,
+    300,
+    303,
+    304,
+    305,
+    307,
+    308,
+    309,
+    312,
+    313,
+    314,
+    318,
+    320,
+    324,
+    325,
+    328,
+    329,
+    332,
+    333,
+    334,
+    335,
+    338,
+    339,
+    340,
+    342,
+    343,
+    345,
+    348,
+    349,
+    350,
+    351,
+    352,
+    354,
+    355,
+    358,
+    359,
+    360,
+    361,
+    362,
+    363,
+    364,
+    366,
+    367,
+    368,
+    370,
+    373,
+    375,
+    376,
+    377,
+    379,
+    382,
+    391,
+    392,
+    393,
+    394,
+    400,
+    405,
+    414,
+    415,
+    416,
+    417,
+    418,
+    420,
+    421,
+    422,
+    423,
+    426,
+    525,
+    526,
+    528,
+    529,
+    531,
+    532,
+    534,
+    535,
+    538,
+    539,
+    540,
+    542,
+    543,
+    545,
+    548,
+    552,
+    553,
+    555,
+    556,
+    567,
+    580,
+    581,
+    583,
+    584,
+    586,
+    587,
+    589,
+    592,
+    594,
+    595,
+    596,
+    600,
+    602,
+    606,
+    611,
+    616,
+    621,
+    626,
+    632,
+    640,
+    648
+  ],
+  "fp_cache": {
+    "_validate_and_normalize_decomposition_inputs": [
+      {
+        "args": [
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [2, 2])"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [1, range(range(0, 1))])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [4, 4])"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [2, range(range(0, 2))])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [8, 8])"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [3, range(range(0, 3))])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [4, 4])"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [2, list(len=2, [5, 3])])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [2, 2])"
+          },
+          {
+            "type": "NoneType",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "None"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [1, range(range(0, 1))])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [2, 2])"
+          },
+          {
+            "type": "NoneType",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "None"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [1, range(range(0, 1))])"
+        }
+      }
+    ],
+    "_validate_sparse_matrix_shape": [
+      {
+        "args": [
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [4, 4])"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [2, 2])"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [4, 4])"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [2, 2])"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [2, 2])"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [2, 2])"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      }
+    ],
+    "_check_hermitian_sparse": [
+      {
+        "args": [
+          {
+            "type": "csr_matrix",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "csr_matrix(<Compressed Sparse Row sparse matrix of dtype 'complex128'\n\twith 4 sto)"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "csr_matrix",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "csr_matrix(<Compressed Sparse Row sparse matrix of dtype 'float64'\n\twith 4 stored)"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "csr_matrix",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "csr_matrix(<Compressed Sparse Row sparse matrix of dtype 'complex128'\n\twith 2 sto)"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "csr_matrix",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "csr_matrix(<Compressed Sparse Row sparse matrix of dtype 'complex128'\n\twith 16 st)"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "csr_matrix",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "csr_matrix(<Compressed Sparse Row sparse matrix of dtype 'complex128'\n\twith 2 sto)"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "csr_matrix",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "csr_matrix(<Compressed Sparse Row sparse matrix of dtype 'complex128'\n\twith 2 sto)"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      }
+    ],
+    "_generalized_pauli_decompose": [
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "ndarray(shape=(2, 2), norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [ndarray(shape=(1,), norm=1, imag_ratio=0), list(len=1, [list(len=1, [tuple(len=2, ['Z', 0])])])])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(2, 2), norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [ndarray(shape=(1,), norm=1, imag_ratio=0), list(len=1, [list(len=1, [tuple(len=2, ['X', 0])])])])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 1.0,
+            "is_hermitian": true,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(2, 2), norm=1.414, imag_ratio=1, herm=True, sym=False, unit=True, tr=0+0j)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [ndarray(shape=(1,), norm=1, imag_ratio=0), list(len=1, [list(len=1, [tuple(len=2, ['Y', 0])])])])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "ndarray(shape=(2, 2), norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=2+0j)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [ndarray(shape=(1,), norm=1, imag_ratio=0), list(len=1, [list(len=1, [tuple(len=2, ['I', 0])])])])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "ndarray(shape=(2, 2), norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [ndarray(shape=(1,), norm=1, imag_ratio=0), list(len=1, [PauliZ(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, "
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "ndarray(shape=(2, 2), norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=2+0j)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [ndarray(shape=(1,), norm=1, imag_ratio=0), list(len=1, [list(len=1, [tuple(len=2, ['I', 0])])])])"
+        }
+      }
+    ],
+    "pauli_decompose": [
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "ndarray(shape=(2, 2), norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)"
+          }
+        ],
+        "return": {
+          "type": "PauliSentence",
+          "is_matrix_like": true,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "is_hermitian": true,
+          "is_symmetric": true,
+          "is_unitary": true,
+          "is_diagonal": true,
+          "purity": null,
+          "summary": "PauliSentence(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(2, 2), norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)"
+          }
+        ],
+        "return": {
+          "type": "PauliSentence",
+          "is_matrix_like": true,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "is_hermitian": true,
+          "is_symmetric": true,
+          "is_unitary": true,
+          "is_diagonal": false,
+          "purity": null,
+          "summary": "PauliSentence(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 1.0,
+            "is_hermitian": true,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(2, 2), norm=1.414, imag_ratio=1, herm=True, sym=False, unit=True, tr=0+0j)"
+          }
+        ],
+        "return": {
+          "type": "PauliSentence",
+          "is_matrix_like": true,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 1.0,
+          "is_hermitian": true,
+          "is_symmetric": false,
+          "is_unitary": true,
+          "is_diagonal": false,
+          "purity": null,
+          "summary": "PauliSentence(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=1, herm=True, sym=False, unit=True, tr=0+0j)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "ndarray(shape=(2, 2), norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=2+0j)"
+          }
+        ],
+        "return": {
+          "type": "dict",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "summary": "dict(len=1, keys=[I])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "ndarray(shape=(2, 2), norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)"
+          }
+        ],
+        "return": {
+          "type": "LinearCombination",
+          "is_matrix_like": true,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "is_hermitian": true,
+          "is_symmetric": true,
+          "is_unitary": true,
+          "is_diagonal": true,
+          "purity": null,
+          "summary": "LinearCombination(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "csr_matrix",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "csr_matrix(<Compressed Sparse Row sparse matrix of dtype 'complex128'\n\twith 2 sto)"
+          }
+        ],
+        "return": {
+          "type": "LinearCombination",
+          "is_matrix_like": true,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "is_hermitian": true,
+          "is_symmetric": true,
+          "is_unitary": true,
+          "is_diagonal": true,
+          "purity": null,
+          "summary": "LinearCombination(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)"
+        }
+      }
+    ],
+    "_generalized_pauli_decompose_sparse": [
+      {
+        "args": [
+          {
+            "type": "csr_matrix",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "csr_matrix(<Compressed Sparse Row sparse matrix of dtype 'complex128'\n\twith 2 sto)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [ndarray(shape=(1,), norm=1, imag_ratio=0), list(len=1, [list(len=1, [tuple(len=2, ['Z', 0])])])])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "csr_matrix",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "csr_matrix(<Compressed Sparse Row sparse matrix of dtype 'complex128'\n\twith 16 st)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [ndarray(shape=(16,), norm=3.764, imag_ratio=7.37e-18), list(len=16, [list(len=2, [tuple(len=2, ['I', 0]), tuple(len=2, ['I', 1])]), list(len=2, [t"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "csr_matrix",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "csr_matrix(<Compressed Sparse Row sparse matrix of dtype 'complex128'\n\twith 2 sto)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [ndarray(shape=(1,), norm=1, imag_ratio=0), list(len=1, [PauliZ(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, "
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "csr_matrix",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "csr_matrix(<Compressed Sparse Row sparse matrix of dtype 'complex128'\n\twith 64 st)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [ndarray(shape=(64,), norm=4.411, imag_ratio=3.47e-17), list(len=64, [list(len=3, [tuple(len=2, ['I', 0]), tuple(len=2, ['I', 1]), tuple(len=2, ['I"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "csr_matrix",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "csr_matrix(<Compressed Sparse Row sparse matrix of dtype 'complex128'\n\twith 2 sto)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [ndarray(shape=(1,), norm=1, imag_ratio=0), list(len=1, [PauliZ(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, "
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "csr_matrix",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "csr_matrix(<Compressed Sparse Row sparse matrix of dtype 'complex128'\n\twith 2 sto)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=2, [ndarray(shape=(1,), norm=1, imag_ratio=0), list(len=1, [PauliZ(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, "
+        }
+      }
+    ],
+    "pauli_sentence": [
+      {
+        "args": [
+          {
+            "type": "PauliX",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "PauliX(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)"
+          }
+        ],
+        "return": {
+          "type": "PauliSentence",
+          "is_matrix_like": true,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "is_hermitian": true,
+          "is_symmetric": true,
+          "is_unitary": true,
+          "is_diagonal": false,
+          "purity": null,
+          "summary": "PauliSentence(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PauliY",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 1.0,
+            "is_hermitian": true,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "PauliY(shape=(2, 2), wires=[2], norm=1.414, imag_ratio=1, herm=True, sym=False, unit=True, tr=0+0j)"
+          }
+        ],
+        "return": {
+          "type": "PauliSentence",
+          "is_matrix_like": true,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 1.0,
+          "is_hermitian": true,
+          "is_symmetric": false,
+          "is_unitary": true,
+          "is_diagonal": false,
+          "purity": null,
+          "summary": "PauliSentence(shape=(2, 2), wires=[2], norm=1.414, imag_ratio=1, herm=True, sym=False, unit=True, tr=0+0j)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PauliZ",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "PauliZ(shape=(2, 2), wires=[1], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)"
+          }
+        ],
+        "return": {
+          "type": "PauliSentence",
+          "is_matrix_like": true,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "is_hermitian": true,
+          "is_symmetric": true,
+          "is_unitary": true,
+          "is_diagonal": true,
+          "purity": null,
+          "summary": "PauliSentence(shape=(2, 2), wires=[1], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Identity",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "Identity(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=2+0j)"
+          }
+        ],
+        "return": {
+          "type": "dict",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "summary": "dict(len=1, keys=[I])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PauliX",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "PauliX(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)"
+          }
+        ],
+        "return": {
+          "type": "PauliSentence",
+          "is_matrix_like": true,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "is_hermitian": true,
+          "is_symmetric": true,
+          "is_unitary": true,
+          "is_diagonal": false,
+          "purity": null,
+          "summary": "PauliSentence(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "SProd",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 1.0,
+            "is_hermitian": true,
+            "is_symmetric": false,
+            "is_unitary": false,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "SProd(shape=(2, 2), wires=[0], norm=3.536, imag_ratio=1, herm=True, sym=False, unit=False, tr=0+0j)"
+          }
+        ],
+        "return": {
+          "type": "PauliSentence",
+          "is_matrix_like": true,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 1.0,
+          "is_hermitian": true,
+          "is_symmetric": false,
+          "is_unitary": false,
+          "is_diagonal": false,
+          "purity": null,
+          "summary": "PauliSentence(shape=(2, 2), wires=[0], norm=3.536, imag_ratio=1, herm=True, sym=False, unit=False, tr=0+0j)"
+        }
+      }
+    ],
+    "is_pauli_sentence": [
+      {
+        "args": [
+          {
+            "type": "PauliX",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "PauliX(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "True"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PauliY",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 1.0,
+            "is_hermitian": true,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "PauliY(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=1, herm=True, sym=False, unit=True, tr=0+0j)"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "True"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PauliZ",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "PauliZ(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "True"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Identity",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "Identity(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=2+0j)"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "True"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PauliSentence",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "PauliSentence(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "True"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PauliX",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "PauliX(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "True"
+        }
+      }
+    ]
+  },
+  "exc_cache": {
+    "_validate_and_normalize_decomposition_inputs": [
+      {
+        "exc_type": "ValueError",
+        "msg": "The matrix should be square, got (2, 4). Use 'padding=True' for rectangular matrices.",
+        "args": [
+          "tuple(len=2, [2, 4])"
+        ]
+      },
+      {
+        "exc_type": "ValueError",
+        "msg": "Dimension of the matrix should be a power of 2, got (3, 3). Use 'padding=True' for these matrices.",
+        "args": [
+          "tuple(len=2, [3, 3])"
+        ]
+      },
+      {
+        "exc_type": "ValueError",
+        "msg": "Cannot decompose an empty matrix.",
+        "args": [
+          "tuple(len=2, [0, 0])",
+          "None"
+        ]
+      },
+      {
+        "exc_type": "ValueError",
+        "msg": "The matrix should be square, got (2, 3). Use 'padding=True' for rectangular matrices.",
+        "args": [
+          "tuple(len=2, [2, 3])",
+          "None"
+        ]
+      }
+    ],
+    "_validate_sparse_matrix_shape": [
+      {
+        "exc_type": "ValueError",
+        "msg": "Cannot decompose an empty matrix.",
+        "args": [
+          "tuple(len=2, [0, 0])"
+        ]
+      },
+      {
+        "exc_type": "ValueError",
+        "msg": "The matrix should be square, got (2, 4). Use 'padding=True' for rectangular matrices.",
+        "args": [
+          "tuple(len=2, [2, 4])"
+        ]
+      },
+      {
+        "exc_type": "ValueError",
+        "msg": "Cannot decompose an empty matrix.",
+        "args": [
+          "tuple(len=2, [0, 0])"
+        ]
+      },
+      {
+        "exc_type": "ValueError",
+        "msg": "Cannot decompose an empty matrix.",
+        "args": [
+          "tuple(len=2, [0, 0])"
+        ]
+      }
+    ],
+    "_check_hermitian_sparse": [
+      {
+        "exc_type": "ValueError",
+        "msg": "The matrix is not Hermitian. (max diff: 2.0)",
+        "args": [
+          "csr_matrix(<Compressed Sparse Row sparse matrix of dtype 'complex128'\n\twith 3 sto)"
+        ]
+      },
+      {
+        "exc_type": "ValueError",
+        "msg": "The matrix is not Hermitian. (max diff: 2.0)",
+        "args": [
+          "csr_matrix(<Compressed Sparse Row sparse matrix of dtype 'complex128'\n\twith 3 sto)"
+        ]
+      },
+      {
+        "exc_type": "ValueError",
+        "msg": "The matrix is not Hermitian. (max diff: 2.0)",
+        "args": [
+          "csr_matrix(<Compressed Sparse Row sparse matrix of dtype 'complex128'\n\twith 4 sto)"
+        ]
+      },
+      {
+        "exc_type": "ValueError",
+        "msg": "The matrix is not Hermitian. (max diff: 1.0)",
+        "args": [
+          "csr_matrix(<Compressed Sparse Row sparse matrix of dtype 'complex128'\n\twith 3 sto)"
+        ]
+      }
+    ],
+    "pauli_decompose": [
+      {
+        "exc_type": "ValueError",
+        "msg": "The matrix is not Hermitian",
+        "args": [
+          "ndarray(shape=(2, 2), norm=2.449, imag_ratio=0, herm=False, sym=False, unit=False, tr=0+0j)"
+        ]
+      },
+      {
+        "exc_type": "ValueError",
+        "msg": "The matrix is not Hermitian. (max diff: 2.0)",
+        "args": [
+          "csr_matrix(<Compressed Sparse Row sparse matrix of dtype 'complex128'\n\twith 3 sto)"
+        ]
+      },
+      {
+        "exc_type": "ValueError",
+        "msg": "need at least one array to stack",
+        "args": [
+          "ndarray(shape=(2, 2), norm=0, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+        ]
+      },
+      {
+        "exc_type": "ValueError",
+        "msg": "need at least one array to stack",
+        "args": [
+          "ndarray(shape=(2, 2), norm=0, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+        ]
+      }
+    ],
+    "_pauli_sentence": [
+      {
+        "exc_type": "ValueError",
+        "msg": "Op must be a linear combination of Pauli operators only, got: RX(0.5, wires=[0])",
+        "args": [
+          "RX(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0.247, herm=False, sym=True, unit=True, tr=1.938+0j)"
+        ]
+      },
+      {
+        "exc_type": "ValueError",
+        "msg": "Op must be a linear combination of Pauli operators only, got: RX(0.5, wires=[0])",
+        "args": [
+          "RX(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0.247, herm=False, sym=True, unit=True, tr=1.938+0j)"
+        ]
+      },
+      {
+        "exc_type": "ValueError",
+        "msg": "Op must be a linear combination of Pauli operators only, got: RX(0.5, wires=[0])",
+        "args": [
+          "RX(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0.247, herm=False, sym=True, unit=True, tr=1.938+0j)"
+        ]
+      }
+    ],
+    "pauli_sentence": [
+      {
+        "exc_type": "ValueError",
+        "msg": "Op must be a linear combination of Pauli operators only, got: RX(0.5, wires=[0])",
+        "args": [
+          "RX(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0.247, herm=False, sym=True, unit=True, tr=1.938+0j)"
+        ]
+      },
+      {
+        "exc_type": "ValueError",
+        "msg": "Op must be a linear combination of Pauli operators only, got: RX(0.5, wires=[0])",
+        "args": [
+          "RX(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0.247, herm=False, sym=True, unit=True, tr=1.938+0j)"
+        ]
+      },
+      {
+        "exc_type": "ValueError",
+        "msg": "Op must be a linear combination of Pauli operators only, got: RX(0.5, wires=[0])",
+        "args": [
+          "RX(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0.247, herm=False, sym=True, unit=True, tr=1.938+0j)"
+        ]
+      }
+    ],
+    "_generalized_pauli_decompose": [
+      {
+        "exc_type": "ValueError",
+        "msg": "need at least one array to stack",
+        "args": [
+          "ndarray(shape=(2, 2), norm=0, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+        ]
+      },
+      {
+        "exc_type": "ValueError",
+        "msg": "need at least one array to stack",
+        "args": [
+          "ndarray(shape=(2, 2), norm=0, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+        ]
+      },
+      {
+        "exc_type": "ValueError",
+        "msg": "need at least one array to stack",
+        "args": [
+          "ndarray(shape=(2, 2), norm=0, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+        ]
+      },
+      {
+        "exc_type": "ValueError",
+        "msg": "The matrix should be square, got (2, 3). Use 'padding=True' for rectangular matrices.",
+        "args": [
+          "ndarray(shape=(2, 3), norm=9.539, imag_ratio=0)"
+        ]
+      }
+    ],
+    "_generalized_pauli_decompose_sparse": [
+      {
+        "exc_type": "ValueError",
+        "msg": "Cannot decompose an empty matrix.",
+        "args": [
+          "csr_matrix(<Compressed Sparse Row sparse matrix of dtype 'float64'\n\twith 0 stored)"
+        ]
+      },
+      {
+        "exc_type": "ValueError",
+        "msg": "The matrix should be square, got (2, 3). Use 'padding=True' for rectangular matrices.",
+        "args": [
+          "csr_matrix(<Compressed Sparse Row sparse matrix of dtype 'complex128'\n\twith 6 sto)"
+        ]
+      },
+      {
+        "exc_type": "ValueError",
+        "msg": "Cannot decompose an empty matrix.",
+        "args": [
+          "csr_matrix(<Compressed Sparse Row sparse matrix of dtype 'float64'\n\twith 0 stored)"
+        ]
+      },
+      {
+        "exc_type": "ValueError",
+        "msg": "The matrix should be square, got (2, 3). Use 'padding=True' for rectangular matrices.",
+        "args": [
+          "csr_matrix(<Compressed Sparse Row sparse matrix of dtype 'complex128'\n\twith 6 sto)"
+        ]
+      }
+    ]
+  },
+  "base_meta": {
+    "api_calls": 8,
+    "max_calls": 8,
+    "input_tokens": 37422,
+    "output_tokens": 28318,
+    "total_tokens": 65740,
+    "base_tokens": 65740,
+    "p3_tokens": 0,
+    "llm_error_count": 0,
+    "gen_wall_sec": 457.03,
+    "base_wall_sec": 457.03,
+    "p3_wall_sec": 0.0,
+    "diag_probe_wall_sec": 0.0,
+    "returned_models": [
+      "Qwen"
+    ],
+    "token_usage_complete": true,
+    "infra_retry_count": 0
+  },
+  "base_cov_pct": 87.24,
+  "generation_sha256": "ce18e296c25e62c22158dcc37a1fe9982632b370aaaf6041dad2c0ab5cfd9ac1"
+}
