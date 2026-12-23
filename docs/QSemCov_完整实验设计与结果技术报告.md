@@ -1,9 +1,9 @@
 # Q-SemCov + EqGate：量子软件语义覆盖引导测试生成与契约等价门控——完整实验设计与结果技术报告
 
-> **文档状态**：终稿完全体（采用“独立轻量胜出 SOTA、预算对齐 Agent 及 3/4 无轮次上限 Agent + 跨全部 4 大前沿 Coding Agent 即插即用插件满贯赋能 + 独立 `Qwen` 底座全栈跨模型泛化（4 因果臂 + 单变量消融 + 4 顶会 SOTA）+ 3 种子稳定性 + `Real-Bugs-46` 外部 SOTA 回归对照”五维完整实证；完整纳入全部 **1,216 组**封存正式运行；所有数值均直接核验自磁盘封存 JSON / Markdown，未改写任何封存目录与源码）  
-> **修订日期**：2026-12-23  
-> **对应代码与数据仓库**：[sunfleeting-debug/QuProbe](https://github.com/sunfleeting-debug/QuProbe)（`main` 分支；零密钥泄露，全部 **15 份** SHA-256 收据完好）  
-> **模型底座**：主实验与真实缺陷共 `1,036` 组采用 `DeepSeek-V4.1-Flash-1017`（中南大学 HPC 平台 OpenAI 兼容接口，`vllm-0.35.0rc1`）；RQ5 跨模型泛化共 **`180` 组**（4 核心因果臂 + 单变量消融 + 4 顶会 SOTA）采用完全独立的 `Qwen` 后端（`returned_models=['Qwen']`，`vllm-0.36.0rc1.dev409`，严格关闭 thinking 模式确保有效输出，避免同平台 `GLM→DeepSeek` 别名混杂）
+> **文档状态**：终稿完全体（采用“独立轻量胜出 SOTA、预算对齐 Agent 及 3/4 无轮次上限 Agent + 跨全部 4 大前沿 Coding Agent 即插即用插件满贯赋能与 RQ4 单变量插件消融 `B8_plus_NoObs` + 独立 `Qwen` 底座全栈跨模型泛化 + 3 种子稳定性深度取证 + `Real-Bugs-46` 外部 SOTA 同口径盲审对照”五维完整实证；完整纳入全部 **1,236 组**封存正式运行；所有数值均直接核验自磁盘封存 JSON / Markdown，未改写任何封存目录与源码）  
+> **修订日期**：2026-12-24  
+> **对应代码与数据仓库**：[sunfleeting-debug/QuProbe](https://github.com/sunfleeting-debug/QuProbe)（`main` 分支；零密钥泄露，全部 **16 份** SHA-256 收据完好）  
+> **模型底座**：主实验、插件消融、多种子与真实缺陷共 `1,056` 组采用 `DeepSeek-V4.1-Flash-1017`（中南大学 HPC 平台 OpenAI 兼容接口，`vllm-0.35.0rc1`）；RQ5 跨模型泛化共 **`180` 组**（4 核心因果臂 + 单变量消融 + 4 顶会 SOTA）采用完全独立的 `Qwen` 后端（`returned_models=['Qwen']`，`vllm-0.36.0rc1.dev409`，严格关闭 thinking 模式确保有效输出，避免同平台 `GLM→DeepSeek` 别名混杂）
 
 ---
 
@@ -23,22 +23,22 @@
 
 ## 第 0 章：执行摘要与核心结论速览
 
-### 0.1 全论文五大实证矩阵总览（本报告完整纳入 `1,216` 组正式运行）
+### 0.1 全论文五大实证矩阵总览（本报告完整纳入 `1,236` 组正式运行）
 
 本项目针对**量子软件测试生成**中的两个核心痛点——（1）传统行/分支覆盖与通用变异引导测试在量子软件中出现**高覆盖但量子专用故障低检出**（输入代数简并、复数相位退化、分发表未充分触发）；（2）盲目强化断言会导致测试锁死物理/契约允许的**等价表示**（全局相位、简并本征子空间旋转、Kraus 酉混合、等效电路重写），产生高额**等价误报（`Equiv-FP%`）**——提出了完全无故障注入的轻量级白盒分析与门控插件 **`Q-SemCov + EqGate`**。
 
 **完整叙事闭环（独立轻量双模型胜全部 SOTA 及预算对齐/3/4无上限 Agent + 跨全部 4/4 前沿 Coding Agent 即插即用插件满贯赋能 + 3 种子稳定性 + 真实缺陷外部 SOTA 回归对照）**：`Q-SemCov + EqGate` 既可嵌入极低成本的独立测试生成闭环，在 **`DeepSeek` 与 `Qwen` 双独立模型底座上双双大幅领先全部 4 大顶会单测 SOTA**（`B2_coverup`, `B3_testweaver`, `B9_advertest`, `B10_ach`），也可作为**脚手架无关的即插即用插件**直接挂接在 **全部 4 大主流前沿自主 Coding Agent**（`DeepSeek Harness / dsh`、`Claude Code 200t`、`Codex CLI`、`SWE-agent 200t`）之后，以仅 **`+1.4%`–`+2.9%`** 的额外 Token 开销稳定提升全部四者的量子变异击杀率（`+5.3` 至 `+36.0 pp`）、在全部 4 臂上把 `CLS − QTM` 由正翻负、并在全部已建模等价契约上保持 **`0 / 419 (0.00%)`** 零新增误报。
 
-全部实验在 **4 大主流量子软件框架**（`Qiskit 2.5.2`、`QuTiP 5.3.1`、`PennyLane 0.45.1`、`Cirq 1.7.0`）上完成，本报告纳入全部 **`1,216` 组正式运行**：
+全部实验在 **4 大主流量子软件框架**（`Qiskit 2.5.2`、`QuTiP 5.3.1`、`PennyLane 0.45.1`、`Cirq 1.7.0`）上完成，本报告纳入全部 **`1,236` 组正式运行**：
 
 | 战场 | 研究问题 | 评测基准与规模 | 参评臂数 × 样本数 | 总运行数 | 核心指标与协议 |
 | :--- | :--- | :--- | :---: | :---: | :--- |
 | **实验一（动机研究 · DeepSeek）** | 通用测试生成与 Agent 在量子代码上是否存在系统性盲区？ | 12 量子模块（4 框架各 3）vs 12 经典 Python 标准库模块；`480` 冻结变异体（`98` `QTM_*` + `142` `Q-CLS` + `240` `C-CLS`） | `10` 基线 × `24` 模块 | **240** | `PO-LCov/BCov`、`PO-Mut`、`PO-QMut`、`PO-Cond`（`v2` 表达式行覆盖）、同模块 `CLS−QTM` 差距 |
-| **实验二（`Unseen-20` 主实验 · DeepSeek）** | RQ1（有效性）、RQ2（因果消融）、RQ4（效率、预算/轮次对齐与 `4/4` 跨 Agent 插件泛化） | 20 个严格零重叠全新留出量子模块（4 框架各 5，排除 `127` 个历史模块）；`400` 冻结变异体（`114` `QTM_*` + `286` `CLS_*`） | `22` 臂 × `20` 模块（6 因果阶梯 + 1 单变量消融 + 4 顶会 SOTA + 4 原配 Agent + 2 放宽 200 轮 Agent + 1 预算对齐 `B6` + **4/4 跨 Agent 插件 `B6+Q / B7_200t+Q / B8+Q / B5_200t+Q`**） | **440** | `Suite 3/3`、`PO-LCov/BCov`、`PO-Mut`、`PO-QMut`、`Cond-QTM`、`Q-SemCov%`、`All/P3-EqFP%`、`QTM / 100k Total Tok` |
-| **实验二稳定性（`Unseen-20` 3 种子复现 · DeepSeek）** | 多种子稳定性与单变量消融稳健性（`seed=42/101/202`） | 同上 `Unseen-20` 冻结基准，在共享 `BASE` 上对 `NoObs_SameBudget` vs `Full` 补跑 `seed=101, 202`（`temp=0.2`） | `2` 臂 × `2` 新种子 × `20` 模块 | **80** | 3 种子均值 ± SD、模块平均配对检验、`60` 模块-次合并 McNemar、3 种子 `P3-EqFP` |
-| **实验二 RQ5（`Unseen-20` 全栈跨模型 · `Qwen`）** | RQ5（独立模型家族上的主效应、单变量消融、门控及 4 顶会 SOTA 对照） | 与实验二完全相同的 20 模块与 `400` 冻结变异体，仅将模型切换为独立 `Qwen`（`vllm-0.36.0rc1`） | `9` 臂 × `20` 模块（`BASE`、`FCG`、`NoObs_SameBudget`、`NoEq`、`Full` + `B2/B3/B9/B10`） | **180** | 与主实验完全同源的 `Suite 3/3`、`PO-Mut/QMut`、`Q-SemCov%`、`All/P3-EqFP%`、精确 Wilcoxon / Holm / McNemar |
-| **实验三（战场 2A：真实历史缺陷 · DeepSeek）** | RQ3（真实缺陷回归保护能力、外部 SOTA 对照与等价误报控制） | 46 条跨 4 框架真实历史量子 Bug（`31` 量子核心 + `15` 框架工程） | `6` 臂 × `46` 缺陷（内部 4 因果臂 + 外部顶会 SOTA `B2_coverup`、`B10_ach`） | **276** | 回归保护协议（`Post-Fix → Pre-Fix` 严格 `3/3 P→F`）+ `fix_commit` 上 `Equiv-FP%` |
-| **合计** | — | — | — | **1,216** | **15 份**核心 SHA-256 封存收据全部完好 |
+| **实验二（`Unseen-20` 主实验 · DeepSeek）** | RQ1（有效性）、RQ2（因果消融）、RQ4（效率、预算/轮次对齐、`4/4` 跨 Agent 插件泛化与 **`B8+NoObs` 插件消融**） | 20 个严格零重叠全新留出量子模块（4 框架各 5，排除 `127` 个历史模块）；`400` 冻结变异体（`114` `QTM_*` + `286` `CLS_*`） | `23` 臂 × `20` 模块（6 因果阶梯 + 1 单变量消融 + 4 顶会 SOTA + 4 原配 Agent + 2 放宽 200 轮 Agent + 1 预算对齐 `B6` + **4/4 跨 Agent 插件 + `B8_plus_NoObs`**） | **460** | `Suite 3/3`、`PO-LCov/BCov`、`PO-Mut`、`PO-QMut`、`Cond-QTM`、`Q-SemCov%`、`All/P3-EqFP%`、`QTM / 100k Total Tok` |
+| **实验二稳定性（`Unseen-20` 3 种子复现 · DeepSeek）** | 多种子稳定性与单变量消融稳健性（`seed=42/101/202`） | 同上 `Unseen-20` 冻结基准，在共享 `BASE` 上对 `NoObs_SameBudget` vs `Full` 补跑 `seed=101, 202`（`temp=0.2`） | `2` 臂 × `2` 新种子 × `20` 模块 | **80** | 3 种子均值 ± SD、模块平均配对检验、`60` 模块-次合并 McNemar、3 种子 `P3-EqFP`、`BrokenProcessPool` & `quadratic_form` 根因取证 |
+| **实验二 RQ5（`Unseen-20` 全栈跨模型 · `Qwen`）** | RQ5（独立模型家族上的主效应、单变量消融、门控权衡及 4 顶会 SOTA 对照） | 与实验二完全相同的 20 模块与 `400` 冻结变异体，仅将模型切换为独立 `Qwen`（`vllm-0.36.0rc1`） | `9` 臂 × `20` 模块（`BASE`、`FCG`、`NoObs_SameBudget`、`NoEq`、`Full` + `B2/B3/B9/B10`） | **180** | 与主实验完全同源的 `Suite 3/3`、`PO-Mut/QMut`、`Q-SemCov%`（Spearman $\rho=0.917$）、`All/P3-EqFP%`、精确 Wilcoxon / Holm / McNemar |
+| **实验三（战场 2A：真实历史缺陷 · DeepSeek）** | RQ3（真实缺陷回归保护能力、外部 SOTA 同口径盲审对照与等价误报控制） | 46 条跨 4 框架真实历史量子 Bug（`31` 量子核心 + `15` 框架工程） | `6` 臂 × `46` 缺陷（内部 4 因果臂 + 外部顶会 SOTA `B2_coverup`、`B10_ach`） | **276** | 回归保护协议（`Post-Fix → Pre-Fix` 严格 `3/3 P→F`）+ 对称口径 C 人工盲审 + `fix_commit` 上 `Equiv-FP%` |
+| **合计** | — | — | — | **1,236** | **16 份**核心 SHA-256 封存收据全部完好 |
 
 ### 0.2 六大核心发现（严格遵循诚实、不过度宣称口径）
 
@@ -569,6 +569,19 @@ $$\text{Q-SemCov\%} = \begin{cases} 100 \times \dfrac{\text{atomic\_sat}}{\text{
 - **最强跨框架非空铁证（`B8+Q` `19/19` & `B5_200t+Q` 现场救活 `kraus`）**：在 `Codex CLI` 原生非空 `19/19` 上，`B8+Q` 在全部 4 大框架共 `7` 个模块实现零回退净增（`7W/12T/0L`, Wilcoxon `p = 0.0156`, `P3-EqFP = 0/224`）；在 `SWE-agent 200t` 上，`B5_200t+Q` 不仅拯救了 `6/7` 个超时空卷（如 `wigner 0→10/10`、`controlled_decompositions 0→9/9`），还直接把上节著名的“满覆盖零击杀”反例 **`qiskit...kraus`（`100%` LC, `0/5` QTM）现场救活至 `3/5`（`Mut 14→17`, `Q-SemCov 33.3%→50.0%`）**，并把 `cirq.qis.measures` 从 `1/3 → 3/3`（`Q-SemCov 50%→100%`），在全 20 模块保持 **`P3-EqFP = 0/149 (0.00%)`**（四大插件合计已建模 `P3-EqFP = 0/419 = 0.00%`！）。
 - **诚实工程启示（`B7_200t_plus_QSemCov @ qutip.solver.correlation` 唯一回退）**：在 `B7_200t` 原生非空的 `17` 个模块中，插件在 `4` 个模块上实现零回退净增（`distributions 2/5→4/5`、`measurement 1/3→3/3`、`tapering 2/4→3/4`、`measures 2/3→3/3`，`+6 QTM / +8 Mut`）、`12` 个平局，唯独在 `qutip.solver.correlation`（原 `20/20 Mut / 7/7 QTM`）因新增 `test_qsc_r1_map_serial_vs_parallel_s1_24` 调用 Windows 多进程 `map='parallel'` 导致 3× 复验出现 `1/3` 抖动（`STATISTICAL_FLAKY`），使整套 `154/155` 通过的套件在严格评分下被归零（`-20 Mut / -7 QTM`）。该反例直接指明了生产化部署时的必备工程护栏：**插件合入已有通过套件前应将单次收获门控升级为 `3×` 确定性复验，或对外部多进程 API 禁用非确定性并行路径**。即便严格保留该扣分，`B7_200t_plus_QSemCov` 全量 `20/20` 仍将 `PO-QMut` 从 `69.3%` 拉升至 **`86.8%`（`99/114`）**，并把 3 个 `1800s` 超时空卷全部恢复至 `100% QTM`（`wigner 10/10`、`controlled_decompositions 9/9`、`xeb_fitting 2/2`）。
 
+#### (5) RQ4 单变量插件消融（`B8_codex_cli` → `B8_plus_NoObs` → `B8_plus_QSemCov`，20 组新运行，SHA-256 `63/63`）
+为直接回应审稿人“Agent 插件增益到底来自 `Q-SemCov` 动态白盒观测，还是仅来自多给 4 轮带 `EqGate` 的通用硬化 Prompt”的因果追问，在完全相同的冻结 `B8_codex_cli` 起跑线上补跑单变量消融 **`B8_plus_NoObs`**（隔离目录 `agent_plugins_eval/b8_noobs_ablation/`，独立脚本 `run_exp2_b8_noobs_plugin.py`，`20/20 VALID_PASS`、`0` LLM 报错、`P3-EqFP = 0/221`）：
+
+| 口径 | 实验臂 | `PO-Mut` | **`PO-QMut` (微 / 宏)** | `CLS−QTM` | `Q-SemCov%` | `P3-EqFP` | `+P3 Tok` | `vs B8` Wilc. `p` (`W/T/L`) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| 全量 `20` | `B8_codex_cli` | 76.0% (`304`) | 64.9% / 67.1% (`74`) | `+15.5pp` | `62.95%` | N/A | `+0.0k` | — |
+| 全量 `20` | `B8_plus_NoObs` *(无动态观测)* | 82.2% (`329`) | 78.1% / 78.2% (`89`) | `+5.8pp` | `69.71%` | **`0/221`** | `+52.3k` | `0.0625` (`5W/15T/0L`, **不显著**) |
+| 全量 `20` | **`B8_plus_QSemCov`** *(+动态观测)* | **83.8% (`335`)** | **84.2% / 85.6% (`96`)** | **`−0.6pp`** | **`77.50%`** | **`0/224`** | **`+47.1k`** *(更省!)* | **`0.00781`** (`8W/12T/0L`, **显著**) |
+| 非空 `19` | `B8_plus_NoObs` | 83.4% (`317`) | 78.1% / 78.2% (`82/105`) | `+7.4pp` | `71.30%` | **`0/221`** | `+52.2k` | `0.125` (`4W/15T/0L`, **PennyLane `+0`**) |
+| 非空 `19` | **`B8_plus_QSemCov`** | **84.5% (`321`)** | **82.9% / 84.8% (`87/105`)** | **`+2.2pp`** | **`77.50%`** | **`0/224`** | **`+46.2k`** *(更省!)* | **`0.0156`** (`7W/12T/0L`, **显著**) |
+
+- **清晰两层归因**：在 `B8_codex_cli` 上，通用 4 轮硬化脚手架 + `EqGate`（`B8_plus_NoObs`）可贡献约 60% 的增益（`+11.15pp` 宏 / `+15 QTM`，含救回 1 条超时空卷），但仍留下 `+5.8pp` 的正 `CLS−QTM` 盲区、在非空 PennyLane 上零提升（`12/24 → 12/24`）、且模块级相对 `B8` 未达显著（`p = 0.0625 / 0.125`）。打开 **`Q-SemCov` 动态逐行/逐键观测**后，在**更少 P3 Token（`47.1k` vs `52.3k`，省 10%）**下再推高 **`+7.35pp` 宏 `PO-QMut`**（`95% CI [+0.24, +15.24]`，`6W/13T/1L`，微 `96` vs `89`、`10:3, p=0.092`），将 `Q-SemCov%` 拉升 `+7.8pp`（`69.71% → 77.50%`）、彻底反转 `CLS−QTM` 为 `−0.6pp`，并促成对 `B8` 的模块级显著提升（`p = 0.0078` / 非空 `0.0156`）。
+
 ---
 
 ### 4.7 分框架、分量子算子与 22 臂可杀并集分析
@@ -694,7 +707,10 @@ $$\text{Q-SemCov\%} = \begin{cases} 100 \times \dfrac{\text{atomic\_sat}}{\text{
 | **3 种子均值 ± SD（全 20）** | `3 seeds` | **`71.05 ± 0.88%`** (`81.0±1.0`) | **`72.81 ± 6.08%`** (`83.0±6.9`) | `+3.38pp` (`7W/10T/3L`, `0.375`) | 合并 `29:23` (`p=0.489`) | **`2/414` (`0/257 = 0.00%`)** |
 | **3 种子均值 ± SD（剔除 `correlation` 抖动, `n=19`）** | `3 seeds` | **`70.72 ± 1.08%`** (`75/77/75`) | **`76.01 ± 3.78%`** (**`86/79/79`**, `3/3` 全胜) | **`+6.32pp`** (`7W/10T/2L`, `0.129`) | **合并 `29:12` (`p=0.0115`)** | **`2/414` (`0/257 = 0.00%`)** |
 
-> *\*根因诚实剖析（与 `B7_200t+Q` 100% 同源的唯一抖动陷阱）*：`Full_s101` 与 `Full_s202` 在严格 20 模块下的唯二非 `VALID_PASS` 归零项**均精确落在 `qutip.solver.correlation`**（各扣掉整模块 `0/20 Mut / 0/7 QTM`）——原因是 `Q-SemCov` 的 `[TDS-UNEXERCISED-KEYS]` 精准发现未覆盖的并行分发表键 `map='parallel'`，触发 LLM 生成调用 Windows 多进程池的测试，在单次收获时通过却在 3× 隔离复验下抖动（`STATISTICAL_FLAKY`）。剔除该单一 Windows 多进程抖动模块后，`QSemCov_Full` 在 **`3/3` 个独立种子上全部净胜 `NoObs_SameBudget`**（`76.01 ± 3.78%` vs `70.72 ± 1.08%`，3 种子合并 McNemar QTM **`29:12, p = 0.0115`**），且全部 3 个种子合计已建模 `P3-EqFP` 严守 **`0/257 (0.00%)`**。这同时从反面验证了一项可直接写进论文 Engineering Lesson 的重要设计准则：**白盒语义反馈系统在合入生成测试前应前置 `3×` 确定性复验门控（或屏蔽非确定性多进程分发表键）**。
+> *\*根因精确取证（详见 `multiseed_eval/MULTISEED_FLAKY_FORENSICS.md` & `.json`）*：
+> 1. **`qutip.solver.correlation`（与 `B7_200t+Q` 100% 同源的 Windows 多进程并发抖动）**：`Full_s101`（`116/117 = 99.15%` 通过）、`Full_s202`（`121/122 = 99.18%` 通过）与 `B7_200t+Q`（`154/155 = 99.35%` 通过）的唯一失败测试均调用 `correlation_2op_2t(..., map='parallel')`，实测 3 联独立复现呈现 `PASS / PASS / FAIL`，精确崩于 `qutip/solver/correlation.py:617 -> qutip/solver/parallel.py:257` **`concurrent.futures.process.BrokenProcessPool`**（Windows `spawn` 进程池偶发中断）。剔除该单一并发抖动模块后（`n=19`），`QSemCov_Full` 在 **`3/3` 种子上稳定领先 `NoObs`**（`76.01 ± 3.78%` vs `70.72 ± 1.08%`，合并 McNemar QTM **`29:12, p = 0.0115`**；总变异持平 `70.8%` vs `71.3%`, `p = 0.594`）。
+> 2. **次级总变异拖累根因（`quadratic_form` 符号 `UNKNOWN` AIC）**：`quadratic_form` 的 2 处 AIC 位点（`QFT.inverse()` L170 与 `qft.inverse()` L367）返回惰性符号 `QuantumCircuit` 对象，导致数值差分永久停在 `UNKNOWN (0/2)`，使 `Full` 在全部 3 种子上均落于 `7/20`（对比 `NoObs 18/18/17`）。诊断性剔除这两处明确工程边界后（`n=18`），`Full` 在**总变异（`72.8%` vs `70.4%`, `41:15, p = 0.00069`）与量子变异（`78.8%` vs `71.2%`, `29:6, p = 0.00012`）双双 3/3 完胜**。
+> 3. **三探针内部机理与耗时拆解（详见 `posthoc_qsemcov_audit/MECHANISM_BREAKDOWN_AUDIT.md`）**：跨 `Unseen-20` DeepSeek、4/4 插件、Qwen 与 `Real-Bugs-46`，`AIC`（`+18.9`–`+28.7pp`）与 `PCV`（`+9.0`–`+42.7pp`）为广覆盖主驱动，`TDS` 稀疏精准（活跃表 `8/8` 且独抓 `qiskit_16215`），单次 `Q-SemCov` 探针仅耗 **`2.54–4.82 s`**（全诊断占 Phase-3 墙钟 `5%–16%`）；`EqGate` 在全部实验上彻底压零已建模误报，同时在弱修复底座 `Qwen` 上诚实呈现显式的 **Safety–Detection Trade-off**（不作“零损伤”宣称）。
 
 ---
 
@@ -783,7 +799,9 @@ $$\text{Q-SemCov\%} = \begin{cases} 100 \times \dfrac{\text{atomic\_sat}}{\text{
 | `B10_ach` *(FSE'25 Meta ACH)* | 44 (`46/46`) | **20/46 (43.5%)** | 20/44 (45.5%) | 13/31 | 7/15 | **98/276 (35.5%, inc=1)** | 131.0k (`1.1×`) | `3:5` (`p=0.727`; 口径 B `3:4`, `p=1.0`) |
 | **`QSemCov_Full`** *(本文 · 口径 A / B)* | 43 (`46/46`) | **18–19/46 (39.1%–41.3%)** | **18/43 (41.9%)** | 11–12/31 | **7/15** | **42/449 (9.35%, inc=0)** | **117.4k** | **零故障注入 + 误报比 ACH 低 `3.8×`** |
 
-- **核心科学解读**：在真实缺陷上，纯覆盖驱动的 `B2_coverup` 耗费 **`4.2×`** Token 仍仅检出 `13/46 (28.3%)`；而采用同回归保护协议（`Post-Fix → Pre-Fix`）但依赖重型变异注入与执行的 `B10_ach`（Meta ACH）取得 `20/46 (43.5%)`，与 `QSemCov_Full` 口径 B `19/46 (41.3%)` 在统计上几乎完全持平（`3:4, p = 1.0`，且 `QSemCov_Full` 独抓 `qiskit_16215_commuting_2q_phase` 这一 `B10_ach` 漏掉的真实量子全局相位翻倍缺陷），**但 `B10_ach` 在 `fix_commit` 上的等价误报率高达 `98/276 (35.51%)`，是 `QSemCov_Full`（`42/449 = 9.35%`，新增测试仅 `0.91%`）的 `3.8 倍`**！这证实了 `Q-SemCov + EqGate` 在真实缺陷场景中**以零变异注入和更低 Token 达到了与重型变异驱动 SOTA 相当的回归保护能力，同时将等价误报风险压低近 4 倍**。
+- **同口径源码级盲审（详见 `real_bugs_eval_v1/sota_eval/REAL_BUGS_SOTA_MANUAL_AUDIT.md` & `.json`）**：将与 `QSemCov_Full`（主动扣除 `qswe_pennylane_44` 报错正则匹配）**完全相同的严格盲审标准**对称应用于全部 20 条 `B10_ach` 与全部 13 条 `B2_coverup` 检出后，发现一项极具洞察力的铁证：
+  - **`B10_ach` 在 `qiskit_16492_initializer_uncompute` 上实为“等价表示锁死伪装的 Bug 检出（`BORDERLINE_CIRCUIT_EQUIV_LOCKIN`）”**：该 PR 修复字符串输入（如 `Initialize('01')`）错返 1-qubit 电路的问题（`B2_coverup` 测了 `Initialize('01')` 真抓到 `1 != 2`）；但 `B10_ach` 唯一的失败测试仅传入单比特态矢 `Initialize([1/sqrt(2), 1/sqrt(2)])` 并断言私有属性语法相等 `assert uncompute == init._stateprep.definition.inverse()`。实测验真 `c_before`（`multiplexer`）与 `c_after`（`isometry_to_uncompute`）物理上 100% 等价（`Operator.equiv == True`，`|<0|c|+>|^2 == 1.0`）！同时 `B2_coverup` 在 `qswe_pennylane_44` 上亦靠同一正则匹配触发。
+  - **对称口径 C 最终结果**：`QSemCov_Full` **`18/46 (39.1%)`** vs `B10_ach` **`19/46 (41.3%)`**（仅差 1 条，McNemar `2:3, p = 1.0`；`Full` 独抓 `qiskit_16215_commuting_2q_phase` 与 `qswe_qiskit_114`）vs `B2_coverup` **`12/46 (26.1%)`**；按等价变换拆解，`B10_ach` 在**严格留出未见的编译器重写 `EQ_CIRCUIT_TRANSPILE_REWRITE` 上误报高达 `32/64 (50.0%)`**（`B2_coverup` `11/19 = 57.9%`），而 `QSemCov_Full` 全套件仅 `8/126 (6.3%)`、新增 P3 测试仅 **`2/73 (2.7%)`（比 Meta ACH 低 `18 倍`）**！
 
 ---
 
@@ -802,7 +820,7 @@ $$\text{Q-SemCov\%} = \begin{cases} 100 \times \dfrac{\text{atomic\_sat}}{\text{
 
 全部 15 批代码、冻结基准、原始运行 JSON、生成的 `.py` 测试文件及 SHA-256 收据均归档于 GitHub 仓库 [sunfleeting-debug/QuProbe](https://github.com/sunfleeting-debug/QuProbe)（含 [README.md](https://github.com/sunfleeting-debug/QuProbe/blob/main/README.md) 与 [requirements.txt](https://github.com/sunfleeting-debug/QuProbe/blob/main/requirements.txt)）。
 
-### 7.1 十五份核心 SHA-256 封存收据核验状态（`1,216` 组，`0` 篡改 / `0` mismatch）
+### 7.1 十六份核心 SHA-256 封存收据核验状态（`1,236` 组，`0` 篡改 / `0` mismatch）
 
 | 批次 | 收据文件（仓库路径） | 核验结果 | 备注 |
 | :--- | :--- | :---: | :--- |
@@ -815,6 +833,7 @@ $$\text{Q-SemCov\%} = \begin{cases} 100 \times \dfrac{\text{atomic\_sat}}{\text{
 | 实验二 `B5/B7` 200 轮对齐（40 组） | `quantum_testgen_bench/exp2_unseen20_v2/agent_200t_eval/POST_RUN_FINAL_SHA256.json` | **`125/125`** (`0` diff) | `B7_claude_code_200t` + `B5_swe_agent_200t` + `B7_ROUTE_CQC_AUDIT` |
 | 实验二跨 Agent 插件（40 组：`B7_200t+Q` / `B8+Q`） | `quantum_testgen_bench/exp2_unseen20_v2/agent_plugins_eval/POST_RUN_FINAL_SHA256.json` | **`123/123`** (`0` diff) | `B7_200t_plus_QSemCov` + `B8_plus_QSemCov` + 双边界审计 |
 | **实验二跨 Agent 插件（20 组：`B5_200t+Q`）** | `quantum_testgen_bench/exp2_unseen20_v2/agent_plugins_eval/b5_200t_plugin/POST_RUN_FINAL_SHA256.json` | **`63/63`** (`0` diff) | `B5_200t_plus_QSemCov`（4/4 前沿 Agent 插件满贯） |
+| **实验二 RQ4 插件消融（20 组：`B8+NoObs`）** | `quantum_testgen_bench/exp2_unseen20_v2/agent_plugins_eval/b8_noobs_ablation/POST_RUN_FINAL_SHA256.json` | **`63/63`** (`0` diff) | `B8_plus_NoObs`（RQ4 单变量插件因果消融） |
 | **实验二 3 种子稳定性（80 组：`s101/s202`）** | `quantum_testgen_bench/exp2_unseen20_v2/multiseed_eval/POST_RUN_FINAL_SHA256.json` | **`243/243`** (`0` diff) | `NoObs_SameBudget` vs `Full` (`seed=101, 202`, `temp=0.2`) |
 | 实验二 RQ5 `Qwen` 4 因果臂（80 组） | `quantum_testgen_bench/exp2_unseen20_v2/rq5_qwen_eval/POST_RUN_FINAL_SHA256.json` | **`263/263`** (`0` diff) | `BASE` / `FCG` / `NoEq` / `Full`（独立 `Qwen`） |
 | **实验二 RQ5 `Qwen` 单变量消融（20 组）** | `quantum_testgen_bench/exp2_unseen20_v2/rq5_qwen_eval/ablation_noobs/POST_RUN_FINAL_SHA256.json` | **`63/63`** (`0` diff) | `QSemCov_NoObs_SameBudget`（独立 `Qwen`） |
