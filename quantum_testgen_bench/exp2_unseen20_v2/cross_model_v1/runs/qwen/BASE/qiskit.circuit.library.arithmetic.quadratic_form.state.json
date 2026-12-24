@@ -1,0 +1,679 @@
+{
+  "module_import": "qiskit.circuit.library.arithmetic.quadratic_form",
+  "base_code": "# === Segment 0 ===\nimport math\nimport warnings\nimport numpy as np\nimport pytest\nfrom qiskit.circuit import QuantumCircuit, Parameter, ParameterExpression\nfrom qiskit.quantum_info import Statevector\nfrom qiskit.circuit.library.arithmetic.quadratic_form import QuadraticForm, QuadraticFormGate\n\ndef _build_qf_circuit(x_bits, quadratic, linear, offset, num_result_qubits):\n    \"\"\"Return (circuit, num_input, num_result) for a given classical input.\"\"\"\n    num_input = max(1, len(linear) if linear else 0, len(quadratic) if quadratic else 0)\n    gate = QuadraticFormGate(num_result_qubits=num_result_qubits, quadratic=quadratic, linear=linear, offset=offset)\n    qc = QuantumCircuit(num_input + num_result_qubits)\n    for i, bit in enumerate(x_bits):\n        if bit:\n            qc.x(i)\n    qc.append(gate, range(num_input + num_result_qubits))\n    return (qc, num_input, num_result_qubits)\n\ndef _measure_result(qc, num_input, num_result):\n    \"\"\"Sample the result register and return the integer value.\"\"\"\n    sv = Statevector.from_instruction(qc)\n    dim = sv.data.shape[0]\n    probs = np.abs(sv.data) ** 2\n    result_vals = []\n    result_probs = []\n    for idx in range(dim):\n        if probs[idx] < 1e-10:\n            continue\n        val = 0\n        for i in range(num_result):\n            bit_pos = num_input + i\n            bit_val = idx >> num_input + num_result - 1 - bit_pos & 1\n            val += bit_val * (1 << num_result - 1 - i)\n        result_vals.append(val)\n        result_probs.append(probs[idx])\n    return (result_vals, result_probs)\n\ndef _compute_quadratic_form(x_bits, quadratic, linear, offset):\n    \"\"\"Compute Q(x) = x^T Q x + l^T x + offset for binary x.\"\"\"\n    n = len(x_bits)\n    result = offset if offset else 0.0\n    if linear:\n        for j in range(n):\n            if j < len(linear):\n                result += linear[j] * x_bits[j]\n    if quadratic:\n        for j in range(n):\n            for k in range(n):\n                if j < len(quadratic) and k < len(quadratic[j]):\n                    result += quadratic[j][k] * x_bits[j] * x_bits[k]\n    return result\n\ndef test_required_result_qubits_all_zeros_s0_1():\n    \"\"\"All-zero matrices should require at least 1 result qubit.\"\"\"\n    n = 2\n    q = [[0.0] * n for _ in range(n)]\n    l = [0.0] * n\n    result = QuadraticFormGate.required_result_qubits(q, l, 0.0)\n    assert result == 1\n\ndef test_required_result_qubits_positive_values_s0_2():\n    \"\"\"Positive coefficients should require enough qubits to represent the max.\"\"\"\n    q = [[1.0, 0.0], [0.0, 2.0]]\n    l = [0.0, 0.0]\n    offset = 0.0\n    result = QuadraticFormGate.required_result_qubits(q, l, offset)\n    assert result == 3\n\ndef test_required_result_qubits_negative_values_s0_3():\n    \"\"\"Negative coefficients should require enough qubits for the min.\"\"\"\n    q = [[-4.0, 0.0], [0.0, 0.0]]\n    l = [0.0, 0.0]\n    offset = 0.0\n    result = QuadraticFormGate.required_result_qubits(q, l, offset)\n    assert result == 3\n\ndef test_required_result_qubits_mixed_s0_4():\n    \"\"\"Both positive and negative contributions.\"\"\"\n    q = [[3.0, -1.0], [-1.0, 2.0]]\n    l = [1.0, -2.0]\n    offset = 0.0\n    result = QuadraticFormGate.required_result_qubits(q, l, offset)\n    assert result == 4\n\ndef test_required_result_qubits_with_offset_s0_5():\n    \"\"\"Offset contributes to the bounds.\"\"\"\n    q = [[0.0]]\n    l = [0.0]\n    offset = 5.0\n    result = QuadraticFormGate.required_result_qubits(q, l, offset)\n    assert result == 4\n\ndef test_required_result_qubits_single_qubit_s0_6():\n    \"\"\"Simple case: single coefficient of 1.\"\"\"\n    q = [[1.0]]\n    l = [0.0]\n    offset = 0.0\n    result = QuadraticFormGate.required_result_qubits(q, l, offset)\n    assert result == 2\n\ndef test_required_result_qubits_large_value_s0_7():\n    \"\"\"Large coefficient requires more qubits.\"\"\"\n    q = [[16.0]]\n    l = [0.0]\n    offset = 0.0\n    result = QuadraticFormGate.required_result_qubits(q, l, offset)\n    assert result == 6\n\ndef test_quadratic_form_gate_basic_construction_s0_8():\n    \"\"\"Basic construction with known parameters.\"\"\"\n    q = [[1.0, 0.0], [0.0, 1.0]]\n    l = [1.0, 0.0]\n    gate = QuadraticFormGate(num_result_qubits=3, quadratic=q, linear=l, offset=0.0)\n    assert gate.num_input_qubits == 2\n    assert gate.num_result_qubits == 3\n    assert gate.num_qubits == 5\n    assert gate.name == 'QuadraticForm'\n\ndef test_quadratic_form_gate_auto_result_qubits_s0_9():\n    \"\"\"Auto-determine result qubits when not specified.\"\"\"\n    q = [[1.0]]\n    l = [0.0]\n    gate = QuadraticFormGate(quadratic=q, linear=l, offset=0.0)\n    expected = QuadraticFormGate.required_result_qubits(q, l, 0.0)\n    assert gate.num_result_qubits == expected\n\ndef test_quadratic_form_gate_mismatched_sizes_s0_10():\n    \"\"\"Mismatching quadratic and linear sizes should raise ValueError.\"\"\"\n    q = [[1.0, 0.0], [0.0, 1.0]]\n    l = [1.0]\n    with pytest.raises(ValueError, match='Mismatching sizes'):\n        QuadraticFormGate(quadratic=q, linear=l)\n\ndef test_quadratic_form_gate_none_parameters_s0_11():\n    \"\"\"All None parameters should work with defaults.\"\"\"\n    gate = QuadraticFormGate(num_result_qubits=2)\n    assert gate.num_input_qubits == 1\n    assert gate.num_result_qubits == 2\n    assert gate.quadratic == []\n    assert gate.linear == []\n    assert gate.offset == 0\n\ndef test_quadratic_form_gate_offset_only_s0_12():\n    \"\"\"Only offset specified.\"\"\"\n    gate = QuadraticFormGate(num_result_qubits=3, offset=2.0)\n    assert gate.offset == 2.0\n    assert gate.num_input_qubits == 1\n\ndef test_quadratic_form_gate_linear_only_s0_13():\n    \"\"\"Only linear terms.\"\"\"\n    l = [1.0, 2.0, 3.0]\n    gate = QuadraticFormGate(num_result_qubits=4, linear=l)\n    assert gate.num_input_qubits == 3\n    assert gate.linear == l\n\ndef test_quadratic_form_gate_label_s0_14():\n    \"\"\"Custom label should be stored.\"\"\"\n    gate = QuadraticFormGate(num_result_qubits=2, label='my_gate')\n    assert gate.label == 'my_gate'\n\ndef test_quadratic_form_gate_definition_structure_s0_15():\n    \"\"\"The definition should be a valid QuantumCircuit with correct qubit count.\"\"\"\n    q = [[1.0, 0.0], [0.0, 1.0]]\n    l = [1.0, 0.0]\n    gate = QuadraticFormGate(num_result_qubits=3, quadratic=q, linear=l, offset=0.0)\n    defn = gate.definition\n    assert isinstance(defn, QuantumCircuit)\n    assert defn.num_qubits == gate.num_qubits\n\ndef test_quadratic_form_gate_definition_has_gates_s0_16():\n    \"\"\"The definition should contain actual gates (not empty).\"\"\"\n    q = [[1.0]]\n    l = [1.0]\n    gate = QuadraticFormGate(num_result_qubits=2, quadratic=q, linear=l, offset=0.0)\n    defn = gate.definition\n    assert len(defn.data) > 0\n\ndef test_validate_parameter_int_s0_17():\n    gate = QuadraticFormGate(num_result_qubits=2)\n    result = gate.validate_parameter(5)\n    assert result == 5\n\ndef test_validate_parameter_float_s0_18():\n    gate = QuadraticFormGate(num_result_qubits=2)\n    result = gate.validate_parameter(3.14)\n    assert abs(result - 3.14) < 1e-10\n\ndef test_validate_parameter_numpy_s0_19():\n    gate = QuadraticFormGate(num_result_qubits=2)\n    val = np.float64(2.5)\n    result = gate.validate_parameter(val)\n    assert result == val\n\ndef test_validate_parameter_parameter_expression_s0_20():\n    gate = QuadraticFormGate(num_result_qubits=2)\n    p = Parameter('theta')\n    result = gate.validate_parameter(p)\n    assert result is p\n\ndef test_validate_parameter_list_of_valid_s0_21():\n    gate = QuadraticFormGate(num_result_qubits=2)\n    val = [1.0, 2.0, 3.0]\n    result = gate.validate_parameter(val)\n    assert result == val\n\ndef test_validate_parameter_nested_list_of_valid_s0_22():\n    gate = QuadraticFormGate(num_result_qubits=2)\n    val = [[1.0, 2.0], [3.0, 4.0]]\n    result = gate.validate_parameter(val)\n    assert result == val\n\ndef test_validate_parameter_nested_list_invalid_s0_23():\n    \"\"\"Nested list with non-numeric elements should raise CircuitError.\"\"\"\n    from qiskit.circuit import CircuitError\n    gate = QuadraticFormGate(num_result_qubits=2)\n    val = [['a', 'b'], ['c', 'd']]\n    with pytest.raises(CircuitError):\n        gate.validate_parameter(val)\n\ndef test_quadratic_form_gate_linear_only_x0_s0_24():\n    \"\"\"Q(x) = x_0 with linear=[1,0], check result register.\"\"\"\n    q = [[0.0, 0.0], [0.0, 0.0]]\n    l = [1.0, 0.0]\n    num_result = 2\n    qc, ni, nr = _build_qf_circuit([1, 0], q, l, 0.0, num_result)\n    vals, probs = _measure_result(qc, ni, nr)\n    assert len(vals) == 1\n    assert vals[0] == 1\n    assert abs(probs[0] - 1.0) < 1e-06\n\ndef test_quadratic_form_gate_superposition_s0_25():\n    \"\"\"Test with input in superposition - result should be entangled.\"\"\"\n    q = [[1.0]]\n    l = [0.0]\n    offset = 0.0\n    num_result = 2\n    gate = QuadraticFormGate(num_result_qubits=num_result, quadratic=q, linear=l, offset=offset)\n    qc = QuantumCircuit(3)\n    qc.h(0)\n    qc.append(gate, [0, 1, 2])\n    sv = Statevector.from_instruction(qc)\n    probs = np.abs(sv.data) ** 2\n    nonzero = np.sum(probs > 1e-06)\n    assert nonzero >= 2, 'Expected superposition/entanglement'\n\ndef test_quadratic_form_deprecated_s0_26():\n    \"\"\"QuadraticForm should emit a deprecation warning.\"\"\"\n    with pytest.warns(DeprecationWarning):\n        qf = QuadraticForm(num_result_qubits=2, quadratic=[[1.0]], linear=[0.0], offset=0.0)\n    assert isinstance(qf, QuantumCircuit)\n\ndef test_quadratic_form_circuit_structure_s0_27():\n    \"\"\"QuadraticForm should produce a valid QuantumCircuit.\"\"\"\n    with pytest.warns(DeprecationWarning):\n        qf = QuadraticForm(num_result_qubits=3, quadratic=[[1.0, 0.0], [0.0, 1.0]], linear=[1.0, 0.0], offset=0.0)\n    assert qf.num_qubits == 5\n    assert len(qf.data) > 0\n\ndef test_quadratic_form_mismatched_sizes_s0_28():\n    \"\"\"Mismatching sizes should raise ValueError.\"\"\"\n    with pytest.warns(DeprecationWarning):\n        with pytest.raises(ValueError, match='Mismatching sizes'):\n            QuadraticForm(num_result_qubits=2, quadratic=[[1.0, 0.0], [0.0, 1.0]], linear=[1.0])\n\ndef test_quadratic_form_auto_result_qubits_s0_29():\n    \"\"\"Auto-determine result qubits.\"\"\"\n    with pytest.warns(DeprecationWarning):\n        qf = QuadraticForm(quadratic=[[1.0]], linear=[0.0], offset=0.0)\n    expected_result = QuadraticFormGate.required_result_qubits([[1.0]], [0.0], 0.0)\n    assert qf.num_qubits == 1 + expected_result\n\ndef test_quadratic_form_parameterized_raises_s0_30():\n    \"\"\"Parameterized coefficients without num_result_qubits should raise.\"\"\"\n    p = Parameter('theta')\n    with pytest.warns(DeprecationWarning):\n        with pytest.raises(ValueError, match='may not be parameterized'):\n            QuadraticForm(quadratic=[[p]], linear=[0.0], offset=0.0)\n\ndef test_quadratic_form_parameterized_linear_raises_s0_31():\n    \"\"\"Parameterized linear without num_result_qubits should raise.\"\"\"\n    p = Parameter('theta')\n    with pytest.warns(DeprecationWarning):\n        with pytest.raises(ValueError, match='may not be parameterized'):\n            QuadraticForm(quadratic=[[1.0]], linear=[p], offset=0.0)\n\ndef test_quadratic_form_parameterized_offset_raises_s0_32():\n    \"\"\"Parameterized offset without num_result_qubits should raise.\"\"\"\n    p = Parameter('theta')\n    with pytest.warns(DeprecationWarning):\n        with pytest.raises(ValueError, match='may not be parameterized'):\n            QuadraticForm(quadratic=[[1.0]], linear=[0.0], offset=p)\n\ndef test_quadratic_form_parameterized_with_result_qubits_s0_33():\n    \"\"\"Parameterized coefficients with explicit num_result_qubits should work.\"\"\"\n    p = Parameter('theta')\n    with pytest.warns(DeprecationWarning):\n        qf = QuadraticForm(num_result_qubits=3, quadratic=[[p]], linear=[0.0], offset=0.0)\n    assert isinstance(qf, QuantumCircuit)\n\ndef test_quadratic_form_required_result_qubits_static_s0_34():\n    \"\"\"QuadraticForm.required_result_qubits should delegate to QuadraticFormGate.\"\"\"\n    q = [[1.0, 0.0], [0.0, 1.0]]\n    l = [0.0, 0.0]\n    result = QuadraticForm.required_result_qubits(q, l, 0.0)\n    expected = QuadraticFormGate.required_result_qubits(q, l, 0.0)\n    assert result == expected\n\ndef test_quadratic_form_empty_inputs_s0_35():\n    \"\"\"Empty quadratic and linear should work.\"\"\"\n    with pytest.warns(DeprecationWarning):\n        qf = QuadraticForm(num_result_qubits=2, offset=1.0)\n    assert qf.num_qubits == 3\n\ndef test_quadratic_form_little_endian_s0_36():\n    \"\"\"Test little_endian parameter.\"\"\"\n    with pytest.warns(DeprecationWarning):\n        qf_le = QuadraticForm(num_result_qubits=2, quadratic=[[1.0]], linear=[0.0], offset=0.0, little_endian=True)\n        qf_be = QuadraticForm(num_result_qubits=2, quadratic=[[1.0]], linear=[0.0], offset=0.0, little_endian=False)\n    assert qf_le.num_qubits == qf_be.num_qubits\n\ndef test_quadratic_form_gate_numpy_inputs_s0_37():\n    \"\"\"Test with numpy array inputs.\"\"\"\n    q = np.array([[1.0, 0.0], [0.0, 1.0]])\n    l = np.array([1.0, 0.0])\n    gate = QuadraticFormGate(num_result_qubits=3, quadratic=q, linear=l, offset=0.0)\n    assert gate.num_input_qubits == 2\n    assert gate.num_result_qubits == 3\n\ndef test_quadratic_form_gate_numpy_offset_s0_38():\n    \"\"\"Test with numpy offset.\"\"\"\n    gate = QuadraticFormGate(num_result_qubits=2, offset=np.float64(3.0))\n    assert gate.offset == 3.0\n\ndef test_quadratic_form_gate_definition_is_unitary_s0_39():\n    \"\"\"The definition of the gate should be a valid unitary circuit.\"\"\"\n    q = [[1.0, 0.0], [0.0, 1.0]]\n    l = [1.0, 0.0]\n    gate = QuadraticFormGate(num_result_qubits=3, quadratic=q, linear=l, offset=0.0)\n    defn = gate.definition\n    assert defn.num_qubits == 5\n    assert len(defn.data) > 0\n\ndef test_quadratic_form_gate_append_to_circuit_s0_40():\n    \"\"\"Test appending the gate to a larger circuit.\"\"\"\n    gate = QuadraticFormGate(num_result_qubits=2, quadratic=[[1.0]], linear=[0.0])\n    qc = QuantumCircuit(3)\n    qc.x(0)\n    qc.append(gate, [0, 1, 2])\n    assert qc.num_qubits == 3\n    assert len(qc.data) == 2\n\ndef test_quadratic_form_gate_required_result_qubits_empty_s0_41():\n    \"\"\"Empty quadratic and linear with zero offset.\"\"\"\n    result = QuadraticFormGate.required_result_qubits([], [], 0.0)\n    assert result == 1\n\ndef test_quadratic_form_gate_required_result_qubits_only_offset_s0_42():\n    \"\"\"Only offset, no quadratic or linear.\"\"\"\n    result = QuadraticFormGate.required_result_qubits([], [], 1.0)\n    assert result == 2\n\ndef test_quadratic_form_gate_required_result_qubits_negative_offset_s0_43():\n    \"\"\"Only negative offset.\"\"\"\n    result = QuadraticFormGate.required_result_qubits([], [], -1.0)\n    assert result == 1\n\ndef test_quadratic_form_gate_required_result_qubits_power_of_two_s0_44():\n    \"\"\"Exact power of two boundary.\"\"\"\n    q = [[4.0]]\n    l = [0.0]\n    offset = 0.0\n    result = QuadraticFormGate.required_result_qubits(q, l, offset)\n    assert result == 4\n\ndef test_quadratic_form_gate_required_result_qubits_exact_power_s0_45():\n    \"\"\"Value that is exactly a power of 2 minus 1.\"\"\"\n    q = [[3.0]]\n    l = [0.0]\n    offset = 0.0\n    result = QuadraticFormGate.required_result_qubits(q, l, offset)\n    assert result == 3\n\ndef test_quadratic_form_gate_probability_conservation_s0_46():\n    \"\"\"Total probability should always be 1.\"\"\"\n    q = [[1.0, 0.0], [0.0, 1.0]]\n    l = [1.0, 0.0]\n    offset = 0.0\n    num_result = 3\n    qc, ni, nr = _build_qf_circuit([1, 0], q, l, offset, num_result)\n    sv = Statevector.from_instruction(qc)\n    probs = np.abs(sv.data) ** 2\n    assert abs(np.sum(probs) - 1.0) < 1e-10\n\ndef test_quadratic_form_gate_normalization_superposition_s0_47():\n    \"\"\"Test normalization when input is in superposition.\"\"\"\n    q = [[1.0, 0.0], [0.0, 1.0]]\n    l = [0.0, 0.0]\n    offset = 0.0\n    num_result = 3\n    gate = QuadraticFormGate(num_result_qubits=num_result, quadratic=q, linear=l, offset=offset)\n    qc = QuantumCircuit(5)\n    qc.h(0)\n    qc.h(1)\n    qc.append(gate, range(5))\n    sv = Statevector.from_instruction(qc)\n    probs = np.abs(sv.data) ** 2\n    assert abs(np.sum(probs) - 1.0) < 1e-10\n\ndef test_quadratic_form_gate_parameter_expression_s0_48():\n    \"\"\"QuadraticFormGate should accept ParameterExpression values.\"\"\"\n    p = Parameter('theta')\n    q = [[p]]\n    l = [0.0]\n    gate = QuadraticFormGate(num_result_qubits=3, quadratic=q, linear=l, offset=0.0)\n    assert gate.num_input_qubits == 1\n    assert gate.num_result_qubits == 3\n\ndef test_quadratic_form_gate_parameter_offset_s0_49():\n    \"\"\"ParameterExpression as offset.\"\"\"\n    p = Parameter('alpha')\n    gate = QuadraticFormGate(num_result_qubits=3, offset=p)\n    assert gate.offset is p\n\ndef test_quadratic_form_gate_stores_parameters_s0_50():\n    \"\"\"Verify that the gate stores the input parameters.\"\"\"\n    q = [[1.0, 2.0], [3.0, 4.0]]\n    l = [5.0, 6.0]\n    offset = 7.0\n    gate = QuadraticFormGate(num_result_qubits=4, quadratic=q, linear=l, offset=offset)\n    assert gate.quadratic == q\n    assert gate.linear == l\n    assert gate.offset == offset\n    assert gate.num_input_qubits == 2\n    assert gate.num_result_qubits == 4\n\ndef test_quadratic_form_gate_default_label_s0_51():\n    \"\"\"Default label should be 'Q(x)'.\"\"\"\n    gate = QuadraticFormGate(num_result_qubits=2)\n    assert gate.label == 'Q(x)'\n\ndef test_quadratic_form_gate_define_circuit_qubits_s0_52():\n    \"\"\"The definition circuit should have the correct number of qubits.\"\"\"\n    for ni, nr in [(1, 2), (2, 3), (3, 4)]:\n        q = [[1.0] * ni for _ in range(ni)]\n        l = [0.0] * ni\n        gate = QuadraticFormGate(num_result_qubits=nr, quadratic=q, linear=l, offset=0.0)\n        defn = gate.definition\n        assert defn.num_qubits == ni + nr\n\ndef test_quadratic_form_gate_define_with_offset_s0_53():\n    \"\"\"Definition with non-zero offset should have phase gates.\"\"\"\n    gate = QuadraticFormGate(num_result_qubits=3, offset=2.0)\n    defn = gate.definition\n    op_names = [inst.operation.name for inst in defn.data]\n    assert 'p' in op_names or 'phase' in op_names.lower()\n\ndef test_quadratic_form_gate_define_with_linear_s0_54():\n    \"\"\"Definition with linear terms should have controlled-phase gates.\"\"\"\n    gate = QuadraticFormGate(num_result_qubits=3, linear=[1.0])\n    defn = gate.definition\n    op_names = [inst.operation.name for inst in defn.data]\n    assert 'cp' in op_names\n\ndef test_quadratic_form_gate_decompose_s0_55():\n    \"\"\"Test that the gate can be decomposed.\"\"\"\n    gate = QuadraticFormGate(num_result_qubits=2, quadratic=[[1.0]], linear=[0.0])\n    qc = QuantumCircuit(3)\n    qc.append(gate, [0, 1, 2])\n    decomposed = qc.decompose()\n    assert decomposed.num_qubits == 3\n    assert len(decomposed.data) > 1\n\n# === Segment 1 ===\nimport math\nimport warnings\nimport numpy as np\nimport pytest\nfrom qiskit.circuit import QuantumCircuit, Parameter, ParameterExpression, CircuitError\nfrom qiskit.quantum_info import Statevector\nfrom qiskit.circuit.library.arithmetic.quadratic_form import QuadraticForm, QuadraticFormGate\n\ndef _build_qf_circuit_s1(x_bits, quadratic, linear, offset, num_result_qubits):\n    \"\"\"Return (circuit, num_input, num_result) for a given classical input.\"\"\"\n    num_input = max(1, len(linear) if linear else 0, len(quadratic) if quadratic else 0)\n    gate = QuadraticFormGate(num_result_qubits=num_result_qubits, quadratic=quadratic, linear=linear, offset=offset)\n    qc = QuantumCircuit(num_input + num_result_qubits)\n    for i, bit in enumerate(x_bits):\n        if bit:\n            qc.x(i)\n    qc.append(gate, range(num_input + num_result_qubits))\n    return (qc, num_input, num_result_qubits)\n\ndef _measure_result_s1(qc, num_input, num_result):\n    \"\"\"Sample the result register and return the integer value.\"\"\"\n    sv = Statevector.from_instruction(qc)\n    dim = sv.data.shape[0]\n    probs = np.abs(sv.data) ** 2\n    idx = int(np.argmax(probs))\n    result = 0\n    for j in range(num_result):\n        bit = idx >> num_input + j & 1\n        result |= bit << j\n    return result\n\ndef test_quadratic_form_offset_none_defaults_to_zero_s1_1():\n    \"\"\"When offset is None, it should default to 0 and the circuit should work.\"\"\"\n    qf = QuadraticForm(num_result_qubits=2, quadratic=[[1]], linear=None, offset=None)\n    qc = QuantumCircuit(3)\n    qc.x(0)\n    qc.append(qf.to_gate(), range(3))\n    result = _measure_result_s1(qc, 1, 2)\n    assert result == 1\n    qc2 = QuantumCircuit(3)\n    qc2.append(qf.to_gate(), range(3))\n    result2 = _measure_result_s1(qc2, 1, 2)\n    assert result2 == 0\n\ndef test_quadratic_form_parameterized_quadratic_no_result_qubits_raises_s1_2():\n    \"\"\"If quadratic has ParameterExpression and num_result_qubits is None, raise ValueError.\"\"\"\n    theta = Parameter('theta')\n    with pytest.raises(ValueError, match='may not be parameterized'):\n        QuadraticForm(num_result_qubits=None, quadratic=[[theta]], linear=[1.0], offset=0)\n\ndef test_quadratic_form_parameterized_linear_no_result_qubits_raises_s1_3():\n    \"\"\"If linear has ParameterExpression and num_result_qubits is None, raise ValueError.\"\"\"\n    theta = Parameter('theta')\n    with pytest.raises(ValueError, match='may not be parameterized'):\n        QuadraticForm(num_result_qubits=None, quadratic=[[1.0]], linear=[theta], offset=0)\n\ndef test_quadratic_form_parameterized_offset_no_result_qubits_raises_s1_4():\n    \"\"\"If offset is ParameterExpression and num_result_qubits is None, raise ValueError.\"\"\"\n    theta = Parameter('theta')\n    with pytest.raises(ValueError, match='may not be parameterized'):\n        QuadraticForm(num_result_qubits=None, quadratic=[[1.0]], linear=[1.0], offset=theta)\n\ndef test_quadratic_form_parameterized_with_explicit_result_qubits_s1_5():\n    \"\"\"Parameterized quadratic form with explicit num_result_qubits should work.\"\"\"\n    theta = Parameter('theta')\n    qf = QuadraticForm(num_result_qubits=3, quadratic=[[theta]], linear=[1.0], offset=0)\n    assert qf.num_qubits == 1 + 3\n    gate = qf.to_gate()\n    assert len(gate.params) > 0\n\ndef test_quadratic_form_gate_validate_parameter_invalid_type_s1_6():\n    \"\"\"validate_parameter should raise CircuitError for invalid types like strings.\"\"\"\n    gate = QuadraticFormGate(num_result_qubits=2, quadratic=[[1.0]], linear=[1.0], offset=0)\n    with pytest.raises(CircuitError):\n        gate.validate_parameter('not_a_number')\n\ndef test_quadratic_form_gate_validate_parameter_none_s1_7():\n    \"\"\"validate_parameter should raise for None type.\"\"\"\n    gate = QuadraticFormGate(num_result_qubits=2, quadratic=[[1.0]], linear=[1.0], offset=0)\n    with pytest.raises(CircuitError):\n        gate.validate_parameter(None)\n\ndef test_quadratic_form_gate_validate_parameter_dict_s1_8():\n    \"\"\"validate_parameter should raise for dict type.\"\"\"\n    gate = QuadraticFormGate(num_result_qubits=2, quadratic=[[1.0]], linear=[1.0], offset=0)\n    with pytest.raises(CircuitError):\n        gate.validate_parameter({'key': 'value'})\n\ndef test_quadratic_form_gate_validate_parameter_valid_float_s1_9():\n    \"\"\"validate_parameter should accept a plain float.\"\"\"\n    gate = QuadraticFormGate(num_result_qubits=2, quadratic=[[1.0]], linear=[1.0], offset=0)\n    result = gate.validate_parameter(3.14)\n    assert result == 3.14\n\ndef test_quadratic_form_gate_validate_parameter_valid_int_s1_10():\n    \"\"\"validate_parameter should accept a plain int.\"\"\"\n    gate = QuadraticFormGate(num_result_qubits=2, quadratic=[[1.0]], linear=[1.0], offset=0)\n    result = gate.validate_parameter(5)\n    assert result == 5\n\ndef test_quadratic_form_gate_validate_parameter_valid_list_of_floats_s1_11():\n    \"\"\"validate_parameter should accept a list of floats.\"\"\"\n    gate = QuadraticFormGate(num_result_qubits=2, quadratic=[[1.0]], linear=[1.0], offset=0)\n    result = gate.validate_parameter([1.0, 2.0, 3.0])\n    assert result == [1.0, 2.0, 3.0]\n\ndef test_quadratic_form_gate_validate_parameter_valid_nested_list_s1_12():\n    \"\"\"validate_parameter should accept a nested list of floats.\"\"\"\n    gate = QuadraticFormGate(num_result_qubits=2, quadratic=[[1.0]], linear=[1.0], offset=0)\n    result = gate.validate_parameter([[1.0, 2.0], [3.0, 4.0]])\n    assert result == [[1.0, 2.0], [3.0, 4.0]]\n\ndef test_quadratic_form_gate_validate_parameter_nested_list_with_strings_s1_13():\n    \"\"\"validate_parameter should raise CircuitError for nested list containing strings.\"\"\"\n    gate = QuadraticFormGate(num_result_qubits=2, quadratic=[[1.0]], linear=[1.0], offset=0)\n    with pytest.raises(CircuitError, match='Invalid parameter type'):\n        gate.validate_parameter([['a', 'b'], ['c', 'd']])\n\ndef test_quadratic_form_all_none_s1_14():\n    \"\"\"QuadraticForm with all None should create a trivial circuit.\"\"\"\n    qf = QuadraticForm(num_result_qubits=1, quadratic=None, linear=None, offset=None)\n    assert qf.num_qubits == 2\n    qc = QuantumCircuit(2)\n    qc.append(qf.to_gate(), range(2))\n    result = _measure_result_s1(qc, 1, 1)\n    assert result == 0\n\ndef test_quadratic_form_mismatching_sizes_s1_15():\n    \"\"\"Mismatching quadratic and linear sizes should raise ValueError.\"\"\"\n    with pytest.raises(ValueError, match='Mismatching sizes'):\n        QuadraticForm(num_result_qubits=2, quadratic=[[1.0, 2.0], [3.0, 4.0]], linear=[1.0], offset=0)\n\ndef test_quadratic_form_gate_mismatching_sizes_s1_16():\n    \"\"\"Mismatching quadratic and linear sizes should raise ValueError.\"\"\"\n    with pytest.raises(ValueError, match='Mismatching sizes'):\n        QuadraticFormGate(num_result_qubits=2, quadratic=[[1.0, 2.0], [3.0, 4.0]], linear=[1.0], offset=0)\n\ndef test_quadratic_form_offset_none_with_parameters_s1_17():\n    \"\"\"offset=None with parameterized quadratic should still raise if num_result_qubits is None.\"\"\"\n    theta = Parameter('theta')\n    with pytest.raises(ValueError, match='may not be parameterized'):\n        QuadraticForm(num_result_qubits=None, quadratic=[[theta]], linear=None, offset=None)\n\ndef test_quadratic_form_gate_offset_none_s1_18():\n    \"\"\"QuadraticFormGate with offset=None should default to 0.\"\"\"\n    gate = QuadraticFormGate(num_result_qubits=2, quadratic=[[1.0]], linear=[1.0], offset=None)\n    assert gate.offset == 0\n    qc = QuantumCircuit(3)\n    qc.x(0)\n    qc.append(gate, range(3))\n    result = _measure_result_s1(qc, 1, 2)\n    assert result == 2\n\ndef test_quadratic_form_parameterized_offset_explicit_result_s1_19():\n    \"\"\"Parameterized offset with explicit num_result_qubits should work.\"\"\"\n    theta = Parameter('theta')\n    qf = QuadraticForm(num_result_qubits=3, quadratic=[[1.0]], linear=[1.0], offset=theta)\n    assert qf.num_qubits == 1 + 3\n    gate = qf.to_gate()\n    assert len(gate.params) > 0\n\ndef test_quadratic_form_gate_validate_parameter_numpy_array_s1_20():\n    \"\"\"validate_parameter should accept numpy arrays.\"\"\"\n    gate = QuadraticFormGate(num_result_qubits=2, quadratic=[[1.0]], linear=[1.0], offset=0)\n    arr = np.array([1.0, 2.0, 3.0])\n    result = gate.validate_parameter(arr)\n    np.testing.assert_array_equal(result, arr)\n\ndef test_quadratic_form_gate_validate_parameter_nested_numpy_s1_21():\n    \"\"\"validate_parameter should accept nested numpy arrays of floats.\"\"\"\n    gate = QuadraticFormGate(num_result_qubits=2, quadratic=[[1.0]], linear=[1.0], offset=0)\n    arr = np.array([[1.0, 2.0], [3.0, 4.0]])\n    result = gate.validate_parameter(arr)\n    np.testing.assert_array_equal(result, arr)\n\ndef test_quadratic_form_empty_with_offset_s1_22():\n    \"\"\"QuadraticForm with empty quadratic/linear but non-zero offset.\"\"\"\n    qf = QuadraticForm(num_result_qubits=2, quadratic=[], linear=[], offset=3.0)\n    qc = QuantumCircuit(3)\n    qc.x(0)\n    qc.append(qf.to_gate(), range(3))\n    result = _measure_result_s1(qc, 1, 2)\n    assert result == 3\n\ndef test_quadratic_form_only_linear_s1_23():\n    \"\"\"QuadraticForm with only linear terms (no quadratic).\"\"\"\n    qf = QuadraticForm(num_result_qubits=3, quadratic=None, linear=[2.0, 1.0], offset=0)\n    assert qf.num_qubits == 2 + 3\n    qc = QuantumCircuit(5)\n    qc.x(0)\n    qc.x(1)\n    qc.append(qf.to_gate(), range(5))\n    result = _measure_result_s1(qc, 2, 3)\n    assert result == 3\n    qc2 = QuantumCircuit(5)\n    qc2.x(0)\n    qc2.append(qf.to_gate(), range(5))\n    result2 = _measure_result_s1(qc2, 2, 3)\n    assert result2 == 2\n\ndef test_quadratic_form_only_quadratic_s1_24():\n    \"\"\"QuadraticForm with only quadratic terms (no linear).\"\"\"\n    qf = QuadraticForm(num_result_qubits=3, quadratic=[[2.0, 1.0], [1.0, 3.0]], linear=None, offset=0)\n    assert qf.num_qubits == 2 + 3\n    qc = QuantumCircuit(5)\n    qc.x(0)\n    qc.x(1)\n    qc.append(qf.to_gate(), range(5))\n    result = _measure_result_s1(qc, 2, 3)\n    assert result == 7\n\ndef test_quadratic_form_gate_all_none_s1_25():\n    \"\"\"QuadraticFormGate with all None should create a trivial gate.\"\"\"\n    gate = QuadraticFormGate(num_result_qubits=1, quadratic=None, linear=None, offset=None)\n    assert gate.num_input_qubits == 1\n    assert gate.num_result_qubits == 1\n    assert gate.offset == 0\n    assert gate.num_qubits == 2\n    qc = QuantumCircuit(2)\n    qc.append(gate, range(2))\n    result = _measure_result_s1(qc, 1, 1)\n    assert result == 0\n",
+  "base_test_names": [
+    "test_quadratic_form_all_none_s1_14",
+    "test_quadratic_form_auto_result_qubits_s0_29",
+    "test_quadratic_form_circuit_structure_s0_27",
+    "test_quadratic_form_deprecated_s0_26",
+    "test_quadratic_form_empty_inputs_s0_35",
+    "test_quadratic_form_empty_with_offset_s1_22",
+    "test_quadratic_form_gate_all_none_s1_25",
+    "test_quadratic_form_gate_append_to_circuit_s0_40",
+    "test_quadratic_form_gate_auto_result_qubits_s0_9",
+    "test_quadratic_form_gate_basic_construction_s0_8",
+    "test_quadratic_form_gate_decompose_s0_55",
+    "test_quadratic_form_gate_default_label_s0_51",
+    "test_quadratic_form_gate_define_circuit_qubits_s0_52",
+    "test_quadratic_form_gate_define_with_linear_s0_54",
+    "test_quadratic_form_gate_define_with_offset_s0_53",
+    "test_quadratic_form_gate_definition_has_gates_s0_16",
+    "test_quadratic_form_gate_definition_is_unitary_s0_39",
+    "test_quadratic_form_gate_definition_structure_s0_15",
+    "test_quadratic_form_gate_label_s0_14",
+    "test_quadratic_form_gate_linear_only_s0_13",
+    "test_quadratic_form_gate_linear_only_x0_s0_24",
+    "test_quadratic_form_gate_mismatched_sizes_s0_10",
+    "test_quadratic_form_gate_mismatching_sizes_s1_16",
+    "test_quadratic_form_gate_none_parameters_s0_11",
+    "test_quadratic_form_gate_normalization_superposition_s0_47",
+    "test_quadratic_form_gate_numpy_inputs_s0_37",
+    "test_quadratic_form_gate_numpy_offset_s0_38",
+    "test_quadratic_form_gate_offset_none_s1_18",
+    "test_quadratic_form_gate_offset_only_s0_12",
+    "test_quadratic_form_gate_parameter_expression_s0_48",
+    "test_quadratic_form_gate_parameter_offset_s0_49",
+    "test_quadratic_form_gate_probability_conservation_s0_46",
+    "test_quadratic_form_gate_required_result_qubits_empty_s0_41",
+    "test_quadratic_form_gate_required_result_qubits_exact_power_s0_45",
+    "test_quadratic_form_gate_required_result_qubits_negative_offset_s0_43",
+    "test_quadratic_form_gate_required_result_qubits_only_offset_s0_42",
+    "test_quadratic_form_gate_required_result_qubits_power_of_two_s0_44",
+    "test_quadratic_form_gate_stores_parameters_s0_50",
+    "test_quadratic_form_gate_superposition_s0_25",
+    "test_quadratic_form_gate_validate_parameter_dict_s1_8",
+    "test_quadratic_form_gate_validate_parameter_invalid_type_s1_6",
+    "test_quadratic_form_gate_validate_parameter_nested_list_with_strings_s1_13",
+    "test_quadratic_form_gate_validate_parameter_nested_numpy_s1_21",
+    "test_quadratic_form_gate_validate_parameter_none_s1_7",
+    "test_quadratic_form_gate_validate_parameter_numpy_array_s1_20",
+    "test_quadratic_form_gate_validate_parameter_valid_float_s1_9",
+    "test_quadratic_form_gate_validate_parameter_valid_int_s1_10",
+    "test_quadratic_form_gate_validate_parameter_valid_list_of_floats_s1_11",
+    "test_quadratic_form_gate_validate_parameter_valid_nested_list_s1_12",
+    "test_quadratic_form_little_endian_s0_36",
+    "test_quadratic_form_mismatched_sizes_s0_28",
+    "test_quadratic_form_mismatching_sizes_s1_15",
+    "test_quadratic_form_offset_none_defaults_to_zero_s1_1",
+    "test_quadratic_form_offset_none_with_parameters_s1_17",
+    "test_quadratic_form_only_linear_s1_23",
+    "test_quadratic_form_only_quadratic_s1_24",
+    "test_quadratic_form_parameterized_linear_no_result_qubits_raises_s1_3",
+    "test_quadratic_form_parameterized_linear_raises_s0_31",
+    "test_quadratic_form_parameterized_offset_explicit_result_s1_19",
+    "test_quadratic_form_parameterized_offset_no_result_qubits_raises_s1_4",
+    "test_quadratic_form_parameterized_offset_raises_s0_32",
+    "test_quadratic_form_parameterized_quadratic_no_result_qubits_raises_s1_2",
+    "test_quadratic_form_parameterized_raises_s0_30",
+    "test_quadratic_form_parameterized_with_explicit_result_qubits_s1_5",
+    "test_quadratic_form_parameterized_with_result_qubits_s0_33",
+    "test_quadratic_form_required_result_qubits_static_s0_34",
+    "test_required_result_qubits_all_zeros_s0_1",
+    "test_required_result_qubits_large_value_s0_7",
+    "test_required_result_qubits_mixed_s0_4",
+    "test_required_result_qubits_negative_values_s0_3",
+    "test_required_result_qubits_positive_values_s0_2",
+    "test_required_result_qubits_single_qubit_s0_6",
+    "test_required_result_qubits_with_offset_s0_5",
+    "test_validate_parameter_float_s0_18",
+    "test_validate_parameter_int_s0_17",
+    "test_validate_parameter_list_of_valid_s0_21",
+    "test_validate_parameter_nested_list_invalid_s0_23",
+    "test_validate_parameter_nested_list_of_valid_s0_22",
+    "test_validate_parameter_numpy_s0_19",
+    "test_validate_parameter_parameter_expression_s0_20"
+  ],
+  "accepted_snippets": [
+    "import math\n\nimport warnings\n\nimport numpy as np\n\nimport pytest\n\nfrom qiskit.circuit import QuantumCircuit, Parameter, ParameterExpression\n\nfrom qiskit.quantum_info import Statevector\n\nfrom qiskit.circuit.library.arithmetic.quadratic_form import (\n    QuadraticForm,\n    QuadraticFormGate,\n)\n\ndef _build_qf_circuit(x_bits, quadratic, linear, offset, num_result_qubits):\n    \"\"\"Return (circuit, num_input, num_result) for a given classical input.\"\"\"\n    num_input = max(1, len(linear) if linear else 0, len(quadratic) if quadratic else 0)\n    gate = QuadraticFormGate(\n        num_result_qubits=num_result_qubits,\n        quadratic=quadratic,\n        linear=linear,\n        offset=offset,\n    )\n    qc = QuantumCircuit(num_input + num_result_qubits)\n    # Prepare input register in |x⟩\n    for i, bit in enumerate(x_bits):\n        if bit:\n            qc.x(i)\n    # Apply the gate\n    qc.append(gate, range(num_input + num_result_qubits))\n    return qc, num_input, num_result_qubits\n\ndef _measure_result(qc, num_input, num_result):\n    \"\"\"Sample the result register and return the integer value.\"\"\"\n    sv = Statevector.from_instruction(qc)\n    dim = sv.data.shape[0]\n    probs = np.abs(sv.data) ** 2\n    # Result register is the last num_result qubits (big-endian in Qiskit)\n    result_vals = []\n    result_probs = []\n    for idx in range(dim):\n        if probs[idx] < 1e-10:\n            continue\n        # Extract the result bits (last num_result qubits)\n        # In Qiskit's big-endian convention, qubit 0 is the MSB\n        val = 0\n        for i in range(num_result):\n            bit_pos = num_input + i\n            # bit_pos in the full state: bit 0 is MSB of the full register\n            # For a state of total_bits = num_input + num_result,\n            # qubit index i corresponds to bit (total_bits - 1 - i)\n            bit_val = (idx >> (num_input + num_result - 1 - bit_pos)) & 1\n            val += bit_val * (1 << (num_result - 1 - i))\n        result_vals.append(val)\n        result_probs.append(probs[idx])\n    return result_vals, result_probs\n\ndef _compute_quadratic_form(x_bits, quadratic, linear, offset):\n    \"\"\"Compute Q(x) = x^T Q x + l^T x + offset for binary x.\"\"\"\n    n = len(x_bits)\n    result = offset if offset else 0.0\n    if linear:\n        for j in range(n):\n            if j < len(linear):\n                result += linear[j] * x_bits[j]\n    if quadratic:\n        for j in range(n):\n            for k in range(n):\n                if j < len(quadratic) and k < len(quadratic[j]):\n                    result += quadratic[j][k] * x_bits[j] * x_bits[k]\n    return result\n\ndef test_required_result_qubits_all_zeros():\n    \"\"\"All-zero matrices should require at least 1 result qubit.\"\"\"\n    n = 2\n    q = [[0.0] * n for _ in range(n)]\n    l = [0.0] * n\n    result = QuadraticFormGate.required_result_qubits(q, l, 0.0)\n    assert result == 1\n\ndef test_required_result_qubits_positive_values():\n    \"\"\"Positive coefficients should require enough qubits to represent the max.\"\"\"\n    q = [[1.0, 0.0], [0.0, 2.0]]\n    l = [0.0, 0.0]\n    offset = 0.0\n    result = QuadraticFormGate.required_result_qubits(q, l, offset)\n    # max value = 3, need ceil(log2(3+1)) = 2, plus 1 = 3\n    assert result == 3\n\ndef test_required_result_qubits_negative_values():\n    \"\"\"Negative coefficients should require enough qubits for the min.\"\"\"\n    q = [[-4.0, 0.0], [0.0, 0.0]]\n    l = [0.0, 0.0]\n    offset = 0.0\n    result = QuadraticFormGate.required_result_qubits(q, l, offset)\n    # min value = -4, need ceil(log2(4)) = 2, plus 1 = 3\n    assert result == 3\n\ndef test_required_result_qubits_mixed():\n    \"\"\"Both positive and negative contributions.\"\"\"\n    q = [[3.0, -1.0], [-1.0, 2.0]]\n    l = [1.0, -2.0]\n    offset = 0.0\n    result = QuadraticFormGate.required_result_qubits(q, l, offset)\n    # positive bound: 3+2+1 = 6, ceil(log2(7)) = 3\n    # negative bound: -1-1-2 = -4, ceil(log2(4)) = 2\n    # result = 1 + max(3, 2) = 4\n    assert result == 4\n\ndef test_required_result_qubits_with_offset():\n    \"\"\"Offset contributes to the bounds.\"\"\"\n    q = [[0.0]]\n    l = [0.0]\n    offset = 5.0\n    result = QuadraticFormGate.required_result_qubits(q, l, offset)\n    # positive bound: 5, ceil(log2(6)) = 3, result = 4\n    assert result == 4\n\ndef test_required_result_qubits_single_qubit():\n    \"\"\"Simple case: single coefficient of 1.\"\"\"\n    q = [[1.0]]\n    l = [0.0]\n    offset = 0.0\n    result = QuadraticFormGate.required_result_qubits(q, l, offset)\n    # max = 1, ceil(log2(2)) = 1, result = 2\n    assert result == 2\n\ndef test_required_result_qubits_large_value():\n    \"\"\"Large coefficient requires more qubits.\"\"\"\n    q = [[16.0]]\n    l = [0.0]\n    offset = 0.0\n    result = QuadraticFormGate.required_result_qubits(q, l, offset)\n    # max = 16, ceil(log2(17)) = 5, result = 6\n    assert result == 6\n\ndef test_quadratic_form_gate_basic_construction():\n    \"\"\"Basic construction with known parameters.\"\"\"\n    q = [[1.0, 0.0], [0.0, 1.0]]\n    l = [1.0, 0.0]\n    gate = QuadraticFormGate(num_result_qubits=3, quadratic=q, linear=l, offset=0.0)\n    assert gate.num_input_qubits == 2\n    assert gate.num_result_qubits == 3\n    assert gate.num_qubits == 5\n    assert gate.name == \"QuadraticForm\"\n\ndef test_quadratic_form_gate_auto_result_qubits():\n    \"\"\"Auto-determine result qubits when not specified.\"\"\"\n    q = [[1.0]]\n    l = [0.0]\n    gate = QuadraticFormGate(quadratic=q, linear=l, offset=0.0)\n    expected = QuadraticFormGate.required_result_qubits(q, l, 0.0)\n    assert gate.num_result_qubits == expected\n\ndef test_quadratic_form_gate_mismatched_sizes():\n    \"\"\"Mismatching quadratic and linear sizes should raise ValueError.\"\"\"\n    q = [[1.0, 0.0], [0.0, 1.0]]\n    l = [1.0]  # length 1 vs quadratic length 2\n    with pytest.raises(ValueError, match=\"Mismatching sizes\"):\n        QuadraticFormGate(quadratic=q, linear=l)\n\ndef test_quadratic_form_gate_none_parameters():\n    \"\"\"All None parameters should work with defaults.\"\"\"\n    gate = QuadraticFormGate(num_result_qubits=2)\n    assert gate.num_input_qubits == 1\n    assert gate.num_result_qubits == 2\n    assert gate.quadratic == []\n    assert gate.linear == []\n    assert gate.offset == 0\n\ndef test_quadratic_form_gate_offset_only():\n    \"\"\"Only offset specified.\"\"\"\n    gate = QuadraticFormGate(num_result_qubits=3, offset=2.0)\n    assert gate.offset == 2.0\n    assert gate.num_input_qubits == 1\n\ndef test_quadratic_form_gate_linear_only():\n    \"\"\"Only linear terms.\"\"\"\n    l = [1.0, 2.0, 3.0]\n    gate = QuadraticFormGate(num_result_qubits=4, linear=l)\n    assert gate.num_input_qubits == 3\n    assert gate.linear == l\n\ndef test_quadratic_form_gate_label():\n    \"\"\"Custom label should be stored.\"\"\"\n    gate = QuadraticFormGate(num_result_qubits=2, label=\"my_gate\")\n    assert gate.label == \"my_gate\"\n\ndef test_quadratic_form_gate_definition_structure():\n    \"\"\"The definition should be a valid QuantumCircuit with correct qubit count.\"\"\"\n    q = [[1.0, 0.0], [0.0, 1.0]]\n    l = [1.0, 0.0]\n    gate = QuadraticFormGate(num_result_qubits=3, quadratic=q, linear=l, offset=0.0)\n    defn = gate.definition\n    assert isinstance(defn, QuantumCircuit)\n    assert defn.num_qubits == gate.num_qubits\n\ndef test_quadratic_form_gate_definition_has_gates():\n    \"\"\"The definition should contain actual gates (not empty).\"\"\"\n    q = [[1.0]]\n    l = [1.0]\n    gate = QuadraticFormGate(num_result_qubits=2, quadratic=q, linear=l, offset=0.0)\n    defn = gate.definition\n    assert len(defn.data) > 0\n\ndef test_validate_parameter_int():\n    gate = QuadraticFormGate(num_result_qubits=2)\n    result = gate.validate_parameter(5)\n    assert result == 5\n\ndef test_validate_parameter_float():\n    gate = QuadraticFormGate(num_result_qubits=2)\n    result = gate.validate_parameter(3.14)\n    assert abs(result - 3.14) < 1e-10\n\ndef test_validate_parameter_numpy():\n    gate = QuadraticFormGate(num_result_qubits=2)\n    val = np.float64(2.5)\n    result = gate.validate_parameter(val)\n    assert result == val\n\ndef test_validate_parameter_parameter_expression():\n    gate = QuadraticFormGate(num_result_qubits=2)\n    p = Parameter(\"theta\")\n    result = gate.validate_parameter(p)\n    assert result is p\n\ndef test_validate_parameter_list_of_valid():\n    gate = QuadraticFormGate(num_result_qubits=2)\n    val = [1.0, 2.0, 3.0]\n    result = gate.validate_parameter(val)\n    assert result == val\n\ndef test_validate_parameter_nested_list_of_valid():\n    gate = QuadraticFormGate(num_result_qubits=2)\n    val = [[1.0, 2.0], [3.0, 4.0]]\n    result = gate.validate_parameter(val)\n    assert result == val\n\ndef test_validate_parameter_nested_list_invalid():\n    \"\"\"Nested list with non-numeric elements should raise CircuitError.\"\"\"\n    from qiskit.circuit import CircuitError\n    gate = QuadraticFormGate(num_result_qubits=2)\n    val = [[\"a\", \"b\"], [\"c\", \"d\"]]\n    with pytest.raises(CircuitError):\n        gate.validate_parameter(val)\n\ndef test_quadratic_form_gate_linear_only_x0():\n    \"\"\"Q(x) = x_0 with linear=[1,0], check result register.\"\"\"\n    q = [[0.0, 0.0], [0.0, 0.0]]\n    l = [1.0, 0.0]\n    num_result = 2\n    # x = [1, 0] => Q(x) = 1\n    qc, ni, nr = _build_qf_circuit([1, 0], q, l, 0.0, num_result)\n    vals, probs = _measure_result(qc, ni, nr)\n    # Should be deterministic: result = 1\n    assert len(vals) == 1\n    assert vals[0] == 1\n    assert abs(probs[0] - 1.0) < 1e-6\n\ndef test_quadratic_form_gate_superposition():\n    \"\"\"Test with input in superposition - result should be entangled.\"\"\"\n    q = [[1.0]]\n    l = [0.0]\n    offset = 0.0\n    num_result = 2\n    gate = QuadraticFormGate(num_result_qubits=num_result, quadratic=q, linear=l, offset=offset)\n    qc = QuantumCircuit(3)\n    qc.h(0)  # superposition on input\n    qc.append(gate, [0, 1, 2])\n    sv = Statevector.from_instruction(qc)\n    probs = np.abs(sv.data) ** 2\n    # Should have non-zero probability for multiple outcomes\n    nonzero = np.sum(probs > 1e-6)\n    assert nonzero >= 2, \"Expected superposition/entanglement\"\n\ndef test_quadratic_form_deprecated():\n    \"\"\"QuadraticForm should emit a deprecation warning.\"\"\"\n    with pytest.warns(DeprecationWarning):\n        qf = QuadraticForm(num_result_qubits=2, quadratic=[[1.0]], linear=[0.0], offset=0.0)\n    assert isinstance(qf, QuantumCircuit)\n\ndef test_quadratic_form_circuit_structure():\n    \"\"\"QuadraticForm should produce a valid QuantumCircuit.\"\"\"\n    with pytest.warns(DeprecationWarning):\n        qf = QuadraticForm(\n            num_result_qubits=3,\n            quadratic=[[1.0, 0.0], [0.0, 1.0]],\n            linear=[1.0, 0.0],\n            offset=0.0,\n        )\n    assert qf.num_qubits == 5  # 2 input + 3 result\n    assert len(qf.data) > 0\n\ndef test_quadratic_form_mismatched_sizes():\n    \"\"\"Mismatching sizes should raise ValueError.\"\"\"\n    with pytest.warns(DeprecationWarning):\n        with pytest.raises(ValueError, match=\"Mismatching sizes\"):\n            QuadraticForm(\n                num_result_qubits=2,\n                quadratic=[[1.0, 0.0], [0.0, 1.0]],\n                linear=[1.0],\n            )\n\ndef test_quadratic_form_auto_result_qubits():\n    \"\"\"Auto-determine result qubits.\"\"\"\n    with pytest.warns(DeprecationWarning):\n        qf = QuadraticForm(\n            quadratic=[[1.0]],\n            linear=[0.0],\n            offset=0.0,\n        )\n    # Should have 1 input + auto-determined result qubits\n    expected_result = QuadraticFormGate.required_result_qubits([[1.0]], [0.0], 0.0)\n    assert qf.num_qubits == 1 + expected_result\n\ndef test_quadratic_form_parameterized_raises():\n    \"\"\"Parameterized coefficients without num_result_qubits should raise.\"\"\"\n    p = Parameter(\"theta\")\n    with pytest.warns(DeprecationWarning):\n        with pytest.raises(ValueError, match=\"may not be parameterized\"):\n            QuadraticForm(\n                quadratic=[[p]],\n                linear=[0.0],\n                offset=0.0,\n            )\n\ndef test_quadratic_form_parameterized_linear_raises():\n    \"\"\"Parameterized linear without num_result_qubits should raise.\"\"\"\n    p = Parameter(\"theta\")\n    with pytest.warns(DeprecationWarning):\n        with pytest.raises(ValueError, match=\"may not be parameterized\"):\n            QuadraticForm(\n                quadratic=[[1.0]],\n                linear=[p],\n                offset=0.0,\n            )\n\ndef test_quadratic_form_parameterized_offset_raises():\n    \"\"\"Parameterized offset without num_result_qubits should raise.\"\"\"\n    p = Parameter(\"theta\")\n    with pytest.warns(DeprecationWarning):\n        with pytest.raises(ValueError, match=\"may not be parameterized\"):\n            QuadraticForm(\n                quadratic=[[1.0]],\n                linear=[0.0],\n                offset=p,\n            )\n\ndef test_quadratic_form_parameterized_with_result_qubits():\n    \"\"\"Parameterized coefficients with explicit num_result_qubits should work.\"\"\"\n    p = Parameter(\"theta\")\n    with pytest.warns(DeprecationWarning):\n        qf = QuadraticForm(\n            num_result_qubits=3,\n            quadratic=[[p]],\n            linear=[0.0],\n            offset=0.0,\n        )\n    assert isinstance(qf, QuantumCircuit)\n\ndef test_quadratic_form_required_result_qubits_static():\n    \"\"\"QuadraticForm.required_result_qubits should delegate to QuadraticFormGate.\"\"\"\n    q = [[1.0, 0.0], [0.0, 1.0]]\n    l = [0.0, 0.0]\n    result = QuadraticForm.required_result_qubits(q, l, 0.0)\n    expected = QuadraticFormGate.required_result_qubits(q, l, 0.0)\n    assert result == expected\n\ndef test_quadratic_form_empty_inputs():\n    \"\"\"Empty quadratic and linear should work.\"\"\"\n    with pytest.warns(DeprecationWarning):\n        qf = QuadraticForm(num_result_qubits=2, offset=1.0)\n    assert qf.num_qubits == 3  # 1 input + 2 result\n\ndef test_quadratic_form_little_endian():\n    \"\"\"Test little_endian parameter.\"\"\"\n    with pytest.warns(DeprecationWarning):\n        qf_le = QuadraticForm(\n            num_result_qubits=2,\n            quadratic=[[1.0]],\n            linear=[0.0],\n            offset=0.0,\n            little_endian=True,\n        )\n        qf_be = QuadraticForm(\n            num_result_qubits=2,\n            quadratic=[[1.0]],\n            linear=[0.0],\n            offset=0.0,\n            little_endian=False,\n        )\n    # Both should have the same number of qubits\n    assert qf_le.num_qubits == qf_be.num_qubits\n\ndef test_quadratic_form_gate_numpy_inputs():\n    \"\"\"Test with numpy array inputs.\"\"\"\n    q = np.array([[1.0, 0.0], [0.0, 1.0]])\n    l = np.array([1.0, 0.0])\n    gate = QuadraticFormGate(num_result_qubits=3, quadratic=q, linear=l, offset=0.0)\n    assert gate.num_input_qubits == 2\n    assert gate.num_result_qubits == 3\n\ndef test_quadratic_form_gate_numpy_offset():\n    \"\"\"Test with numpy offset.\"\"\"\n    gate = QuadraticFormGate(num_result_qubits=2, offset=np.float64(3.0))\n    assert gate.offset == 3.0\n\ndef test_quadratic_form_gate_definition_is_unitary():\n    \"\"\"The definition of the gate should be a valid unitary circuit.\"\"\"\n    q = [[1.0, 0.0], [0.0, 1.0]]\n    l = [1.0, 0.0]\n    gate = QuadraticFormGate(num_result_qubits=3, quadratic=q, linear=l, offset=0.0)\n    defn = gate.definition\n    # Check that the circuit has the right number of qubits\n    assert defn.num_qubits == 5\n    # The circuit should be composed of gates\n    assert len(defn.data) > 0\n\ndef test_quadratic_form_gate_append_to_circuit():\n    \"\"\"Test appending the gate to a larger circuit.\"\"\"\n    gate = QuadraticFormGate(num_result_qubits=2, quadratic=[[1.0]], linear=[0.0])\n    qc = QuantumCircuit(3)\n    qc.x(0)\n    qc.append(gate, [0, 1, 2])\n    assert qc.num_qubits == 3\n    assert len(qc.data) == 2  # x gate + QuadraticFormGate\n\ndef test_quadratic_form_gate_required_result_qubits_empty():\n    \"\"\"Empty quadratic and linear with zero offset.\"\"\"\n    result = QuadraticFormGate.required_result_qubits([], [], 0.0)\n    assert result == 1\n\ndef test_quadratic_form_gate_required_result_qubits_only_offset():\n    \"\"\"Only offset, no quadratic or linear.\"\"\"\n    result = QuadraticFormGate.required_result_qubits([], [], 1.0)\n    # positive bound: 1, ceil(log2(2)) = 1, result = 2\n    assert result == 2\n\ndef test_quadratic_form_gate_required_result_qubits_negative_offset():\n    \"\"\"Only negative offset.\"\"\"\n    result = QuadraticFormGate.required_result_qubits([], [], -1.0)\n    # negative bound: -1, ceil(log2(1)) = 0, result = 1\n    assert result == 1\n\ndef test_quadratic_form_gate_required_result_qubits_power_of_two():\n    \"\"\"Exact power of two boundary.\"\"\"\n    q = [[4.0]]\n    l = [0.0]\n    offset = 0.0\n    result = QuadraticFormGate.required_result_qubits(q, l, offset)\n    # max = 4, ceil(log2(5)) = 3, result = 4\n    assert result == 4\n\ndef test_quadratic_form_gate_required_result_qubits_exact_power():\n    \"\"\"Value that is exactly a power of 2 minus 1.\"\"\"\n    q = [[3.0]]\n    l = [0.0]\n    offset = 0.0\n    result = QuadraticFormGate.required_result_qubits(q, l, offset)\n    # max = 3, ceil(log2(4)) = 2, result = 3\n    assert result == 3\n\ndef test_quadratic_form_gate_probability_conservation():\n    \"\"\"Total probability should always be 1.\"\"\"\n    q = [[1.0, 0.0], [0.0, 1.0]]\n    l = [1.0, 0.0]\n    offset = 0.0\n    num_result = 3\n    qc, ni, nr = _build_qf_circuit([1, 0], q, l, offset, num_result)\n    sv = Statevector.from_instruction(qc)\n    probs = np.abs(sv.data) ** 2\n    assert abs(np.sum(probs) - 1.0) < 1e-10\n\ndef test_quadratic_form_gate_normalization_superposition():\n    \"\"\"Test normalization when input is in superposition.\"\"\"\n    q = [[1.0, 0.0], [0.0, 1.0]]\n    l = [0.0, 0.0]\n    offset = 0.0\n    num_result = 3\n    gate = QuadraticFormGate(num_result_qubits=num_result, quadratic=q, linear=l, offset=offset)\n    qc = QuantumCircuit(5)\n    qc.h(0)\n    qc.h(1)\n    qc.append(gate, range(5))\n    sv = Statevector.from_instruction(qc)\n    probs = np.abs(sv.data) ** 2\n    assert abs(np.sum(probs) - 1.0) < 1e-10\n\ndef test_quadratic_form_gate_parameter_expression():\n    \"\"\"QuadraticFormGate should accept ParameterExpression values.\"\"\"\n    p = Parameter(\"theta\")\n    q = [[p]]\n    l = [0.0]\n    gate = QuadraticFormGate(num_result_qubits=3, quadratic=q, linear=l, offset=0.0)\n    assert gate.num_input_qubits == 1\n    assert gate.num_result_qubits == 3\n\ndef test_quadratic_form_gate_parameter_offset():\n    \"\"\"ParameterExpression as offset.\"\"\"\n    p = Parameter(\"alpha\")\n    gate = QuadraticFormGate(num_result_qubits=3, offset=p)\n    assert gate.offset is p\n\ndef test_quadratic_form_gate_stores_parameters():\n    \"\"\"Verify that the gate stores the input parameters.\"\"\"\n    q = [[1.0, 2.0], [3.0, 4.0]]\n    l = [5.0, 6.0]\n    offset = 7.0\n    gate = QuadraticFormGate(num_result_qubits=4, quadratic=q, linear=l, offset=offset)\n    assert gate.quadratic == q\n    assert gate.linear == l\n    assert gate.offset == offset\n    assert gate.num_input_qubits == 2\n    assert gate.num_result_qubits == 4\n\ndef test_quadratic_form_gate_default_label():\n    \"\"\"Default label should be 'Q(x)'.\"\"\"\n    gate = QuadraticFormGate(num_result_qubits=2)\n    assert gate.label == \"Q(x)\"\n\ndef test_quadratic_form_gate_define_circuit_qubits():\n    \"\"\"The definition circuit should have the correct number of qubits.\"\"\"\n    for ni, nr in [(1, 2), (2, 3), (3, 4)]:\n        q = [[1.0] * ni for _ in range(ni)]\n        l = [0.0] * ni\n        gate = QuadraticFormGate(num_result_qubits=nr, quadratic=q, linear=l, offset=0.0)\n        defn = gate.definition\n        assert defn.num_qubits == ni + nr\n\ndef test_quadratic_form_gate_define_with_offset():\n    \"\"\"Definition with non-zero offset should have phase gates.\"\"\"\n    gate = QuadraticFormGate(num_result_qubits=3, offset=2.0)\n    defn = gate.definition\n    # Should contain phase gates\n    op_names = [inst.operation.name for inst in defn.data]\n    assert \"p\" in op_names or \"phase\" in op_names.lower()\n\ndef test_quadratic_form_gate_define_with_linear():\n    \"\"\"Definition with linear terms should have controlled-phase gates.\"\"\"\n    gate = QuadraticFormGate(num_result_qubits=3, linear=[1.0])\n    defn = gate.definition\n    op_names = [inst.operation.name for inst in defn.data]\n    assert \"cp\" in op_names\n\ndef test_quadratic_form_gate_decompose():\n    \"\"\"Test that the gate can be decomposed.\"\"\"\n    gate = QuadraticFormGate(num_result_qubits=2, quadratic=[[1.0]], linear=[0.0])\n    qc = QuantumCircuit(3)\n    qc.append(gate, [0, 1, 2])\n    decomposed = qc.decompose()\n    assert decomposed.num_qubits == 3\n    # After decomposition, should have more gates\n    assert len(decomposed.data) > 1",
+    "import math\n\nimport warnings\n\nimport numpy as np\n\nimport pytest\n\nfrom qiskit.circuit import QuantumCircuit, Parameter, ParameterExpression, CircuitError\n\nfrom qiskit.quantum_info import Statevector\n\nfrom qiskit.circuit.library.arithmetic.quadratic_form import (\n    QuadraticForm,\n    QuadraticFormGate,\n)\n\ndef _build_qf_circuit(x_bits, quadratic, linear, offset, num_result_qubits):\n    \"\"\"Return (circuit, num_input, num_result) for a given classical input.\"\"\"\n    num_input = max(1, len(linear) if linear else 0, len(quadratic) if quadratic else 0)\n    gate = QuadraticFormGate(\n        num_result_qubits=num_result_qubits,\n        quadratic=quadratic,\n        linear=linear,\n        offset=offset,\n    )\n    qc = QuantumCircuit(num_input + num_result_qubits)\n    for i, bit in enumerate(x_bits):\n        if bit:\n            qc.x(i)\n    qc.append(gate, range(num_input + num_result_qubits))\n    return qc, num_input, num_result_qubits\n\ndef _measure_result(qc, num_input, num_result):\n    \"\"\"Sample the result register and return the integer value.\"\"\"\n    sv = Statevector.from_instruction(qc)\n    dim = sv.data.shape[0]\n    probs = np.abs(sv.data) ** 2\n    # Find the most likely outcome\n    idx = int(np.argmax(probs))\n    # Extract result bits (little-endian: bits num_input..num_input+num_result-1)\n    result = 0\n    for j in range(num_result):\n        bit = (idx >> (num_input + j)) & 1\n        result |= bit << j\n    return result\n\ndef test_quadratic_form_offset_none_defaults_to_zero():\n    \"\"\"When offset is None, it should default to 0 and the circuit should work.\"\"\"\n    # Q(x) = x^T * A * x with A = [[1]], b = [], c = None (defaults to 0)\n    qf = QuadraticForm(\n        num_result_qubits=2,\n        quadratic=[[1]],\n        linear=None,\n        offset=None,\n    )\n    # With input |1>, result should be 1 (since 1*1*1 = 1)\n    qc = QuantumCircuit(3)\n    qc.x(0)\n    qc.append(qf.to_gate(), range(3))\n    result = _measure_result(qc, 1, 2)\n    assert result == 1\n\n    # With input |0>, result should be 0\n    qc2 = QuantumCircuit(3)\n    qc2.append(qf.to_gate(), range(3))\n    result2 = _measure_result(qc2, 1, 2)\n    assert result2 == 0\n\ndef test_quadratic_form_parameterized_quadratic_no_result_qubits_raises():\n    \"\"\"If quadratic has ParameterExpression and num_result_qubits is None, raise ValueError.\"\"\"\n    theta = Parameter(\"theta\")\n    with pytest.raises(ValueError, match=\"may not be parameterized\"):\n        QuadraticForm(\n            num_result_qubits=None,\n            quadratic=[[theta]],\n            linear=[1.0],\n            offset=0,\n        )\n\ndef test_quadratic_form_parameterized_linear_no_result_qubits_raises():\n    \"\"\"If linear has ParameterExpression and num_result_qubits is None, raise ValueError.\"\"\"\n    theta = Parameter(\"theta\")\n    with pytest.raises(ValueError, match=\"may not be parameterized\"):\n        QuadraticForm(\n            num_result_qubits=None,\n            quadratic=[[1.0]],\n            linear=[theta],\n            offset=0,\n        )\n\ndef test_quadratic_form_parameterized_offset_no_result_qubits_raises():\n    \"\"\"If offset is ParameterExpression and num_result_qubits is None, raise ValueError.\"\"\"\n    theta = Parameter(\"theta\")\n    with pytest.raises(ValueError, match=\"may not be parameterized\"):\n        QuadraticForm(\n            num_result_qubits=None,\n            quadratic=[[1.0]],\n            linear=[1.0],\n            offset=theta,\n        )\n\ndef test_quadratic_form_parameterized_with_explicit_result_qubits():\n    \"\"\"Parameterized quadratic form with explicit num_result_qubits should work.\"\"\"\n    theta = Parameter(\"theta\")\n    qf = QuadraticForm(\n        num_result_qubits=3,\n        quadratic=[[theta]],\n        linear=[1.0],\n        offset=0,\n    )\n    # The circuit should have been created successfully\n    assert qf.num_qubits == 1 + 3  # 1 input + 3 result\n    # Check that the gate has parameters\n    gate = qf.to_gate()\n    assert len(gate.params) > 0\n\ndef test_quadratic_form_gate_validate_parameter_invalid_type():\n    \"\"\"validate_parameter should raise CircuitError for invalid types like strings.\"\"\"\n    gate = QuadraticFormGate(\n        num_result_qubits=2,\n        quadratic=[[1.0]],\n        linear=[1.0],\n        offset=0,\n    )\n    # Passing a string should trigger the super().validate_parameter path\n    with pytest.raises(CircuitError):\n        gate.validate_parameter(\"not_a_number\")\n\ndef test_quadratic_form_gate_validate_parameter_none():\n    \"\"\"validate_parameter should raise for None type.\"\"\"\n    gate = QuadraticFormGate(\n        num_result_qubits=2,\n        quadratic=[[1.0]],\n        linear=[1.0],\n        offset=0,\n    )\n    with pytest.raises(CircuitError):\n        gate.validate_parameter(None)\n\ndef test_quadratic_form_gate_validate_parameter_dict():\n    \"\"\"validate_parameter should raise for dict type.\"\"\"\n    gate = QuadraticFormGate(\n        num_result_qubits=2,\n        quadratic=[[1.0]],\n        linear=[1.0],\n        offset=0,\n    )\n    with pytest.raises(CircuitError):\n        gate.validate_parameter({\"key\": \"value\"})\n\ndef test_quadratic_form_gate_validate_parameter_valid_float():\n    \"\"\"validate_parameter should accept a plain float.\"\"\"\n    gate = QuadraticFormGate(\n        num_result_qubits=2,\n        quadratic=[[1.0]],\n        linear=[1.0],\n        offset=0,\n    )\n    result = gate.validate_parameter(3.14)\n    assert result == 3.14\n\ndef test_quadratic_form_gate_validate_parameter_valid_int():\n    \"\"\"validate_parameter should accept a plain int.\"\"\"\n    gate = QuadraticFormGate(\n        num_result_qubits=2,\n        quadratic=[[1.0]],\n        linear=[1.0],\n        offset=0,\n    )\n    result = gate.validate_parameter(5)\n    assert result == 5\n\ndef test_quadratic_form_gate_validate_parameter_valid_list_of_floats():\n    \"\"\"validate_parameter should accept a list of floats.\"\"\"\n    gate = QuadraticFormGate(\n        num_result_qubits=2,\n        quadratic=[[1.0]],\n        linear=[1.0],\n        offset=0,\n    )\n    result = gate.validate_parameter([1.0, 2.0, 3.0])\n    assert result == [1.0, 2.0, 3.0]\n\ndef test_quadratic_form_gate_validate_parameter_valid_nested_list():\n    \"\"\"validate_parameter should accept a nested list of floats.\"\"\"\n    gate = QuadraticFormGate(\n        num_result_qubits=2,\n        quadratic=[[1.0]],\n        linear=[1.0],\n        offset=0,\n    )\n    result = gate.validate_parameter([[1.0, 2.0], [3.0, 4.0]])\n    assert result == [[1.0, 2.0], [3.0, 4.0]]\n\ndef test_quadratic_form_gate_validate_parameter_nested_list_with_strings():\n    \"\"\"validate_parameter should raise CircuitError for nested list containing strings.\"\"\"\n    gate = QuadraticFormGate(\n        num_result_qubits=2,\n        quadratic=[[1.0]],\n        linear=[1.0],\n        offset=0,\n    )\n    with pytest.raises(CircuitError, match=\"Invalid parameter type\"):\n        gate.validate_parameter([[\"a\", \"b\"], [\"c\", \"d\"]])\n\ndef test_quadratic_form_all_none():\n    \"\"\"QuadraticForm with all None should create a trivial circuit.\"\"\"\n    qf = QuadraticForm(\n        num_result_qubits=1,\n        quadratic=None,\n        linear=None,\n        offset=None,\n    )\n    # Should have 1 input qubit + 1 result qubit\n    assert qf.num_qubits == 2\n    # With no coefficients, result should always be 0\n    qc = QuantumCircuit(2)\n    qc.append(qf.to_gate(), range(2))\n    result = _measure_result(qc, 1, 1)\n    assert result == 0\n\ndef test_quadratic_form_mismatching_sizes():\n    \"\"\"Mismatching quadratic and linear sizes should raise ValueError.\"\"\"\n    with pytest.raises(ValueError, match=\"Mismatching sizes\"):\n        QuadraticForm(\n            num_result_qubits=2,\n            quadratic=[[1.0, 2.0], [3.0, 4.0]],\n            linear=[1.0],  # length 1 vs quadratic length 2\n            offset=0,\n        )\n\ndef test_quadratic_form_gate_mismatching_sizes():\n    \"\"\"Mismatching quadratic and linear sizes should raise ValueError.\"\"\"\n    with pytest.raises(ValueError, match=\"Mismatching sizes\"):\n        QuadraticFormGate(\n            num_result_qubits=2,\n            quadratic=[[1.0, 2.0], [3.0, 4.0]],\n            linear=[1.0],\n            offset=0,\n        )\n\ndef test_quadratic_form_offset_none_with_parameters():\n    \"\"\"offset=None with parameterized quadratic should still raise if num_result_qubits is None.\"\"\"\n    theta = Parameter(\"theta\")\n    with pytest.raises(ValueError, match=\"may not be parameterized\"):\n        QuadraticForm(\n            num_result_qubits=None,\n            quadratic=[[theta]],\n            linear=None,\n            offset=None,\n        )\n\ndef test_quadratic_form_gate_offset_none():\n    \"\"\"QuadraticFormGate with offset=None should default to 0.\"\"\"\n    gate = QuadraticFormGate(\n        num_result_qubits=2,\n        quadratic=[[1.0]],\n        linear=[1.0],\n        offset=None,\n    )\n    assert gate.offset == 0\n\n    # Verify computation: x=[1] => Q = 1*1*1 + 1*1 + 0 = 2\n    qc = QuantumCircuit(3)\n    qc.x(0)\n    qc.append(gate, range(3))\n    result = _measure_result(qc, 1, 2)\n    assert result == 2\n\ndef test_quadratic_form_parameterized_offset_explicit_result():\n    \"\"\"Parameterized offset with explicit num_result_qubits should work.\"\"\"\n    theta = Parameter(\"theta\")\n    qf = QuadraticForm(\n        num_result_qubits=3,\n        quadratic=[[1.0]],\n        linear=[1.0],\n        offset=theta,\n    )\n    assert qf.num_qubits == 1 + 3\n    gate = qf.to_gate()\n    # Should have parameters\n    assert len(gate.params) > 0\n\ndef test_quadratic_form_gate_validate_parameter_numpy_array():\n    \"\"\"validate_parameter should accept numpy arrays.\"\"\"\n    gate = QuadraticFormGate(\n        num_result_qubits=2,\n        quadratic=[[1.0]],\n        linear=[1.0],\n        offset=0,\n    )\n    arr = np.array([1.0, 2.0, 3.0])\n    result = gate.validate_parameter(arr)\n    np.testing.assert_array_equal(result, arr)\n\ndef test_quadratic_form_gate_validate_parameter_nested_numpy():\n    \"\"\"validate_parameter should accept nested numpy arrays of floats.\"\"\"\n    gate = QuadraticFormGate(\n        num_result_qubits=2,\n        quadratic=[[1.0]],\n        linear=[1.0],\n        offset=0,\n    )\n    arr = np.array([[1.0, 2.0], [3.0, 4.0]])\n    result = gate.validate_parameter(arr)\n    np.testing.assert_array_equal(result, arr)\n\ndef test_quadratic_form_empty_with_offset():\n    \"\"\"QuadraticForm with empty quadratic/linear but non-zero offset.\"\"\"\n    qf = QuadraticForm(\n        num_result_qubits=2,\n        quadratic=[],\n        linear=[],\n        offset=3.0,\n    )\n    # Result should always be 3 regardless of input\n    qc = QuantumCircuit(3)\n    qc.x(0)\n    qc.append(qf.to_gate(), range(3))\n    result = _measure_result(qc, 1, 2)\n    assert result == 3\n\ndef test_quadratic_form_only_linear():\n    \"\"\"QuadraticForm with only linear terms (no quadratic).\"\"\"\n    qf = QuadraticForm(\n        num_result_qubits=3,\n        quadratic=None,\n        linear=[2.0, 1.0],\n        offset=0,\n    )\n    assert qf.num_qubits == 2 + 3\n\n    # x = [1, 1] => Q = 2*1 + 1*1 = 3\n    qc = QuantumCircuit(5)\n    qc.x(0)\n    qc.x(1)\n    qc.append(qf.to_gate(), range(5))\n    result = _measure_result(qc, 2, 3)\n    assert result == 3\n\n    # x = [1, 0] => Q = 2*1 + 1*0 = 2\n    qc2 = QuantumCircuit(5)\n    qc2.x(0)\n    qc2.append(qf.to_gate(), range(5))\n    result2 = _measure_result(qc2, 2, 3)\n    assert result2 == 2\n\ndef test_quadratic_form_only_quadratic():\n    \"\"\"QuadraticForm with only quadratic terms (no linear).\"\"\"\n    qf = QuadraticForm(\n        num_result_qubits=3,\n        quadratic=[[2.0, 1.0], [1.0, 3.0]],\n        linear=None,\n        offset=0,\n    )\n    assert qf.num_qubits == 2 + 3\n\n    # x = [1, 1] => Q = 2*1 + 1*1*2 + 3*1 = 2 + 2 + 3 = 7\n    # Actually: x^T A x = [1,1] [[2,1],[1,3]] [1,1]^T = 2+1+1+3 = 7\n    qc = QuantumCircuit(5)\n    qc.x(0)\n    qc.x(1)\n    qc.append(qf.to_gate(), range(5))\n    result = _measure_result(qc, 2, 3)\n    assert result == 7\n\ndef test_quadratic_form_gate_all_none():\n    \"\"\"QuadraticFormGate with all None should create a trivial gate.\"\"\"\n    gate = QuadraticFormGate(\n        num_result_qubits=1,\n        quadratic=None,\n        linear=None,\n        offset=None,\n    )\n    assert gate.num_input_qubits == 1\n    assert gate.num_result_qubits == 1\n    assert gate.offset == 0\n    assert gate.num_qubits == 2\n\n    # Result should always be 0\n    qc = QuantumCircuit(2)\n    qc.append(gate, range(2))\n    result = _measure_result(qc, 1, 1)\n    assert result == 0"
+  ],
+  "covered_lines": [
+    15,
+    18,
+    19,
+    21,
+    23,
+    24,
+    25,
+    27,
+    30,
+    74,
+    97,
+    98,
+    99,
+    102,
+    103,
+    105,
+    106,
+    108,
+    109,
+    111,
+    114,
+    121,
+    125,
+    127,
+    128,
+    129,
+    132,
+    133,
+    135,
+    136,
+    138,
+    141,
+    143,
+    144,
+    147,
+    148,
+    149,
+    153,
+    154,
+    155,
+    156,
+    157,
+    158,
+    161,
+    162,
+    163,
+    164,
+    165,
+    166,
+    167,
+    170,
+    171,
+    173,
+    174,
+    177,
+    193,
+    196,
+    235,
+    244,
+    245,
+    246,
+    249,
+    250,
+    252,
+    253,
+    255,
+    256,
+    258,
+    261,
+    262,
+    264,
+    265,
+    266,
+    267,
+    269,
+    270,
+    273,
+    290,
+    291,
+    292,
+    293,
+    294,
+    295,
+    296,
+    300,
+    301,
+    302,
+    304,
+    306,
+    307,
+    308,
+    310,
+    311,
+    312,
+    313,
+    314,
+    315,
+    319,
+    321,
+    323,
+    324,
+    326,
+    327,
+    328,
+    331,
+    332,
+    334,
+    335,
+    337,
+    340,
+    341,
+    344,
+    345,
+    346,
+    350,
+    351,
+    352,
+    353,
+    354,
+    355,
+    358,
+    359,
+    360,
+    361,
+    362,
+    363,
+    364,
+    367,
+    368,
+    370
+  ],
+  "fp_cache": {
+    "QuadraticFormGate._define": [
+      {
+        "args": [
+          {
+            "type": "QuadraticFormGate",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "QuadraticFormGate(Instruction(name='QuadraticForm', num_qubits=5, num_clbits=0, params=[)"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "QuadraticFormGate",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "QuadraticFormGate(Instruction(name='QuadraticForm', num_qubits=3, num_clbits=0, params=[)"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "QuadraticFormGate",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "QuadraticFormGate(Instruction(name='QuadraticForm', num_qubits=4, num_clbits=0, params=[)"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "QuadraticFormGate",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "QuadraticFormGate(Instruction(name='QuadraticForm', num_qubits=4, num_clbits=0, params=[)"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "QuadraticFormGate",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "QuadraticFormGate(Instruction(name='QuadraticForm', num_qubits=4, num_clbits=0, params=[)"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "QuadraticFormGate",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "QuadraticFormGate(Instruction(name='QuadraticForm', num_qubits=5, num_clbits=0, params=[)"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      }
+    ],
+    "QuadraticFormGate.validate_parameter": [
+      {
+        "args": [
+          {
+            "type": "QuadraticFormGate",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "QuadraticFormGate(Instruction(name='QuadraticForm', num_qubits=3, num_clbits=0, params=[)"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "5"
+          }
+        ],
+        "return": {
+          "type": "int",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "5"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "QuadraticFormGate",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "QuadraticFormGate(Instruction(name='QuadraticForm', num_qubits=3, num_clbits=0, params=[)"
+          },
+          {
+            "type": "float",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "3.14"
+          }
+        ],
+        "return": {
+          "type": "float",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "3.14"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "QuadraticFormGate",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "QuadraticFormGate(Instruction(name='QuadraticForm', num_qubits=3, num_clbits=0, params=[)"
+          },
+          {
+            "type": "float64",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "2.5"
+          }
+        ],
+        "return": {
+          "type": "float64",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "2.5"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "QuadraticFormGate",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "QuadraticFormGate(Instruction(name='QuadraticForm', num_qubits=3, num_clbits=0, params=[)"
+          },
+          {
+            "type": "Parameter",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "Parameter(Parameter(theta))"
+          }
+        ],
+        "return": {
+          "type": "Parameter",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "Parameter(Parameter(theta))"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "QuadraticFormGate",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "QuadraticFormGate(Instruction(name='QuadraticForm', num_qubits=3, num_clbits=0, params=[)"
+          },
+          {
+            "type": "float",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "3.14"
+          }
+        ],
+        "return": {
+          "type": "float",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "3.14"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "QuadraticFormGate",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "QuadraticFormGate(Instruction(name='QuadraticForm', num_qubits=3, num_clbits=0, params=[)"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "5"
+          }
+        ],
+        "return": {
+          "type": "int",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "5"
+        }
+      }
+    ]
+  },
+  "exc_cache": {
+    "QuadraticFormGate.validate_parameter": [
+      {
+        "exc_type": "CircuitError",
+        "msg": "\"Invalid parameter type <class 'list'> for QuadraticFormGate\"",
+        "args": [
+          "QuadraticFormGate(Instruction(name='QuadraticForm', num_qubits=3, num_clbits=0, params=[)",
+          "list(len=2, [list(len=2, ['a', 'b']), list(len=2, ['c', 'd'])])"
+        ]
+      },
+      {
+        "exc_type": "CircuitError",
+        "msg": "\"Invalid parameter type <class 'str'> for QuadraticFormGate\"",
+        "args": [
+          "QuadraticFormGate(Instruction(name='QuadraticForm', num_qubits=3, num_clbits=0, params=[)",
+          "'not_a_number'"
+        ]
+      },
+      {
+        "exc_type": "CircuitError",
+        "msg": "\"Invalid param type <class 'NoneType'> for gate QuadraticForm.\"",
+        "args": [
+          "QuadraticFormGate(Instruction(name='QuadraticForm', num_qubits=3, num_clbits=0, params=[)",
+          "None"
+        ]
+      },
+      {
+        "exc_type": "CircuitError",
+        "msg": "\"Invalid parameter type <class 'str'> for QuadraticFormGate\"",
+        "args": [
+          "QuadraticFormGate(Instruction(name='QuadraticForm', num_qubits=3, num_clbits=0, params=[)",
+          "'not_a_number'"
+        ]
+      }
+    ]
+  },
+  "base_meta": {
+    "profile": "qwen",
+    "family": "Qwen",
+    "protocol": "chat_completions",
+    "endpoint_url": "https://api.chat.csu.edu.cn/v1/chat/completions",
+    "requested_model": "Qwen",
+    "api_calls": 5,
+    "max_calls": 8,
+    "input_tokens": 30695,
+    "output_tokens": 34286,
+    "reasoning_tokens": 0,
+    "cached_tokens": 0,
+    "cache_write_tokens": 0,
+    "total_tokens": 64981,
+    "base_tokens": 64981,
+    "p3_tokens": 0,
+    "p3_input_tokens": 0,
+    "p3_output_tokens": 0,
+    "p3_reasoning_tokens": 0,
+    "p3_cached_tokens": 0,
+    "llm_error_count": 0,
+    "llm_errors": [],
+    "length_truncations": 0,
+    "finish_reasons": [
+      "stop",
+      "stop",
+      "stop",
+      "stop",
+      "stop"
+    ],
+    "temperature_echoes": [],
+    "reasoning_echo_sample": null,
+    "call_records": [
+      {
+        "call_idx": 1,
+        "timestamp": "2026-12-24T23:07:20",
+        "returned_model": "Qwen",
+        "finish_reason": "stop",
+        "truncated": false,
+        "input_tokens": 3266,
+        "output_tokens": 11846,
+        "reasoning_tokens": 0,
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "temperature_echo": null,
+        "reasoning_echo": null,
+        "wall_sec": 33.92,
+        "retries": 0
+      },
+      {
+        "call_idx": 2,
+        "timestamp": "2026-12-24T23:08:08",
+        "returned_model": "Qwen",
+        "finish_reason": "stop",
+        "truncated": false,
+        "input_tokens": 15181,
+        "output_tokens": 11743,
+        "reasoning_tokens": 0,
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "temperature_echo": null,
+        "reasoning_echo": null,
+        "wall_sec": 43.92,
+        "retries": 0
+      },
+      {
+        "call_idx": 3,
+        "timestamp": "2026-12-24T23:08:26",
+        "returned_model": "Qwen",
+        "finish_reason": "stop",
+        "truncated": false,
+        "input_tokens": 2219,
+        "output_tokens": 1865,
+        "reasoning_tokens": 0,
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "temperature_echo": null,
+        "reasoning_echo": null,
+        "wall_sec": 7.66,
+        "retries": 0
+      },
+      {
+        "call_idx": 4,
+        "timestamp": "2026-12-24T23:08:45",
+        "returned_model": "Qwen",
+        "finish_reason": "stop",
+        "truncated": false,
+        "input_tokens": 2746,
+        "output_tokens": 4360,
+        "reasoning_tokens": 0,
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "temperature_echo": null,
+        "reasoning_echo": null,
+        "wall_sec": 12.36,
+        "retries": 0
+      },
+      {
+        "call_idx": 5,
+        "timestamp": "2026-12-24T23:09:07",
+        "returned_model": "Qwen",
+        "finish_reason": "stop",
+        "truncated": false,
+        "input_tokens": 7283,
+        "output_tokens": 4472,
+        "reasoning_tokens": 0,
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "temperature_echo": null,
+        "reasoning_echo": null,
+        "wall_sec": 12.36,
+        "retries": 0
+      }
+    ],
+    "gen_wall_sec": 150.41,
+    "base_wall_sec": 150.41,
+    "p3_wall_sec": 0.0,
+    "diag_probe_wall_sec": 0.0,
+    "returned_models": [
+      "Qwen"
+    ],
+    "token_usage_complete": true,
+    "infra_retry_count": 0,
+    "shared_base": "qwen/qiskit.circuit.library.arithmetic.quadratic_form/seed42"
+  },
+  "base_cov_pct": 99.24,
+  "generation_sha256": "51e3b4ae26f2d70a39ec61aacd456696b3fbfcdf900e1a3c287fc9f1bf83fa15"
+}

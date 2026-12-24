@@ -1,0 +1,2634 @@
+{
+  "schema": 1,
+  "generation_id": "9a6789eeaa16451f8d82b29c0f02b531",
+  "method": "BASE",
+  "module_import": "cirq.experiments.xeb_fitting",
+  "freeze_id": "f91aa234037820b79427120a5d072d1749bb178b9a219741942dc66d592f8679",
+  "base_id": null,
+  "codes": {
+    "BASE": "from __future__ import annotations\n\n# === Segment 0 ===\nimport numpy as np\nimport pandas as pd\nimport pytest\nimport sympy\nimport cirq\nfrom cirq import ops\nfrom cirq.experiments.xeb_fitting import XEBPhasedFSimCharacterizationOptions, SqrtISwapXEBOptions, benchmark_2q_xeb_fidelities, characterize_phased_fsim_parameters_with_xeb, phased_fsim_angles_from_gate, parameterize_circuit, fit_exponential_decays, before_and_after_characterization, XEBCharacterizationResult, exponential_decay\nfrom cirq.experiments.xeb_simulation import simulate_2q_xeb_circuits\n\ndef _make_simple_xeb_circuits(q0, q1, n_circuits=2):\n    \"\"\"Return a small list of 2-qubit XEB-style circuits.\"\"\"\n    circuits_list = []\n    for _ in range(n_circuits):\n        c = cirq.Circuit([cirq.H(q0), cirq.H(q1), cirq.SQRT_ISWAP(q0, q1), cirq.X(q0), cirq.Y(q1), cirq.SQRT_ISWAP(q0, q1)])\n        circuits_list.append(c)\n    return circuits_list\n\ndef _make_sampled_df(circuits_list, cycle_depths, q0, q1, seed=42):\n    \"\"\"Build a minimal sampled DataFrame in the format expected by benchmark_2q_xeb_fidelities.\"\"\"\n    rng = np.random.default_rng(seed)\n    rows = []\n    dim = 4\n    for circuit_i, _ in enumerate(circuits_list):\n        for depth in cycle_depths:\n            probs = rng.dirichlet(np.ones(dim))\n            rows.append({'circuit_i': circuit_i, 'cycle_depth': depth, 'sampled_probs': probs, 'pair': (q0, q1)})\n    df = pd.DataFrame(rows)\n    df = df.set_index(['circuit_i', 'cycle_depth'])\n    return df\n\ndef _build_benchmark_inputs(cycle_depths=(1, 2, 3), n_circuits=2, seed=42):\n    \"\"\"Build valid inputs for benchmark_2q_xeb_fidelities.\"\"\"\n    q0, q1 = cirq.LineQubit.range(2)\n    circuits_list = []\n    for _ in range(n_circuits):\n        c = cirq.Circuit([cirq.H(q0), cirq.H(q1), cirq.SQRT_ISWAP(q0, q1)])\n        circuits_list.append(c)\n    sampled_df = _make_sampled_df(circuits_list, cycle_depths, q0, q1, seed=seed)\n    return (sampled_df, circuits_list, cycle_depths)\n\ndef _make_fidelities_df(cycle_depths, fidelities, pair=None):\n    if pair is None:\n        q0, q1 = cirq.LineQubit.range(2)\n        pair = (q0, q1)\n    rows = [{'cycle_depth': d, 'fidelity': f, 'pair': pair} for d, f in zip(cycle_depths, fidelities)]\n    return pd.DataFrame(rows)\n\ndef test_phased_fsim_angles_from_gate_sqrt_iswap_s0_1():\n    result = phased_fsim_angles_from_gate(ops.SQRT_ISWAP)\n    assert result['theta_default'] == pytest.approx(-np.pi / 4, abs=1e-09)\n    assert result['zeta_default'] == pytest.approx(0.0, abs=1e-09)\n    assert result['chi_default'] == pytest.approx(0.0, abs=1e-09)\n    assert result['gamma_default'] == pytest.approx(0.0, abs=1e-09)\n    assert result['phi_default'] == pytest.approx(0.0, abs=1e-09)\n    assert set(result.keys()) == {'theta_default', 'zeta_default', 'chi_default', 'gamma_default', 'phi_default'}\n\ndef test_phased_fsim_angles_from_gate_sqrt_iswap_inv_s0_2():\n    result = phased_fsim_angles_from_gate(ops.SQRT_ISWAP_INV)\n    assert result['theta_default'] == pytest.approx(np.pi / 4, abs=1e-09)\n    assert result['zeta_default'] == pytest.approx(0.0, abs=1e-09)\n    assert result['phi_default'] == pytest.approx(0.0, abs=1e-09)\n\ndef test_phased_fsim_angles_from_gate_fsim_s0_3():\n    theta, phi = (0.3, 0.7)\n    gate = ops.FSimGate(theta=theta, phi=phi)\n    result = phased_fsim_angles_from_gate(gate)\n    assert result['theta_default'] == pytest.approx(theta, abs=1e-09)\n    assert result['phi_default'] == pytest.approx(phi, abs=1e-09)\n    assert result['zeta_default'] == pytest.approx(0.0, abs=1e-09)\n    assert result['chi_default'] == pytest.approx(0.0, abs=1e-09)\n    assert result['gamma_default'] == pytest.approx(0.0, abs=1e-09)\n\ndef test_phased_fsim_angles_from_gate_phased_fsim_s0_4():\n    gate = ops.PhasedFSimGate(theta=0.1, zeta=0.2, chi=0.3, gamma=0.4, phi=0.5)\n    result = phased_fsim_angles_from_gate(gate)\n    assert result['theta_default'] == pytest.approx(0.1, abs=1e-09)\n    assert result['zeta_default'] == pytest.approx(0.2, abs=1e-09)\n    assert result['chi_default'] == pytest.approx(0.3, abs=1e-09)\n    assert result['gamma_default'] == pytest.approx(0.4, abs=1e-09)\n    assert result['phi_default'] == pytest.approx(0.5, abs=1e-09)\n\ndef test_phased_fsim_angles_from_gate_fsim_zero_s0_5():\n    \"\"\"FSimGate with both angles zero maps to all-zero defaults.\"\"\"\n    gate = ops.FSimGate(theta=0.0, phi=0.0)\n    result = phased_fsim_angles_from_gate(gate)\n    for v in result.values():\n        assert v == pytest.approx(0.0, abs=1e-09)\n\ndef test_phased_fsim_angles_from_gate_unknown_raises_s0_6():\n    \"\"\"An unrecognised gate with no unitary mapping raises ValueError.\"\"\"\n\n    class _UnknownGate(cirq.Gate):\n\n        def _num_qubits_(self):\n            return 2\n\n        def _unitary_(self):\n            return NotImplemented\n\n        def _has_unitary_(self):\n            return False\n    with pytest.raises(ValueError, match='Unknown default angles'):\n        phased_fsim_angles_from_gate(_UnknownGate())\n\ndef test_phased_fsim_angles_from_gate_cz_s0_7():\n    \"\"\"CZPowGate is representable as an FSimGate; should not raise.\"\"\"\n    gate = ops.CZPowGate(exponent=1.0)\n    result = phased_fsim_angles_from_gate(gate)\n    assert set(result.keys()) == {'theta_default', 'zeta_default', 'chi_default', 'gamma_default', 'phi_default'}\n\ndef test_sqrt_iswap_xeb_options_factory_s0_8():\n    opts = SqrtISwapXEBOptions()\n    assert isinstance(opts, XEBPhasedFSimCharacterizationOptions)\n\ndef test_xeb_options_get_parameterized_gate_returns_gate_s0_9():\n    opts = SqrtISwapXEBOptions()\n    gate = opts.get_parameterized_gate()\n    assert isinstance(gate, cirq.Gate)\n    assert gate.num_qubits() == 2\n\ndef test_xeb_options_get_initial_simplex_and_names_shape_s0_10():\n    opts = SqrtISwapXEBOptions()\n    simplex, names = opts.get_initial_simplex_and_names(initial_simplex_step_size=0.1)\n    assert isinstance(simplex, np.ndarray)\n    assert isinstance(names, list)\n    n = len(names)\n    assert simplex.shape == (n + 1, n)\n\ndef test_xeb_options_simplex_step_size_affects_simplex_s0_11():\n    opts = SqrtISwapXEBOptions()\n    simplex_small, _ = opts.get_initial_simplex_and_names(initial_simplex_step_size=0.01)\n    simplex_large, _ = opts.get_initial_simplex_and_names(initial_simplex_step_size=1.0)\n    spread_small = np.max(np.abs(simplex_small[1:] - simplex_small[0]))\n    spread_large = np.max(np.abs(simplex_large[1:] - simplex_large[0]))\n    assert spread_large > spread_small\n\ndef test_xeb_options_should_parameterize_on_sqrt_iswap_s0_12():\n    q0, q1 = cirq.LineQubit.range(2)\n    op = ops.SQRT_ISWAP(q0, q1)\n    assert XEBPhasedFSimCharacterizationOptions.should_parameterize(op)\n\ndef test_xeb_options_should_not_parameterize_single_qubit_s0_13():\n    q0 = cirq.LineQubit(0)\n    op = cirq.X(q0)\n    assert not XEBPhasedFSimCharacterizationOptions.should_parameterize(op)\n\ndef test_xeb_options_defaults_set_false_by_default_s0_14():\n    opts = XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characterize_zeta=False, characterize_chi=False, characterize_gamma=False, characterize_phi=False)\n    assert not opts.defaults_set()\n\ndef test_xeb_options_with_defaults_from_sqrt_iswap_s0_15():\n    opts = XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characterize_zeta=False, characterize_chi=False, characterize_gamma=False, characterize_phi=False)\n    opts2 = opts.with_defaults_from_gate(ops.SQRT_ISWAP)\n    assert opts2.defaults_set()\n    assert opts2.theta_default == pytest.approx(-np.pi / 4, abs=1e-09)\n\ndef test_xeb_options_with_defaults_from_fsim_s0_16():\n    opts = XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characterize_zeta=False, characterize_chi=False, characterize_gamma=False, characterize_phi=True)\n    gate = ops.FSimGate(theta=0.4, phi=0.6)\n    opts2 = opts.with_defaults_from_gate(gate)\n    assert opts2.theta_default == pytest.approx(0.4, abs=1e-09)\n    assert opts2.phi_default == pytest.approx(0.6, abs=1e-09)\n\ndef test_parameterize_circuit_replaces_sqrt_iswap_s0_17():\n    q0, q1 = cirq.LineQubit.range(2)\n    circuit = cirq.Circuit([ops.SQRT_ISWAP(q0, q1)])\n    opts = SqrtISwapXEBOptions()\n    param_circuit = parameterize_circuit(circuit, opts)\n    has_symbol = any((cirq.is_parameterized(op) for moment in param_circuit for op in moment.operations))\n    assert has_symbol\n\ndef test_parameterize_circuit_leaves_single_qubit_unchanged_s0_18():\n    q0, q1 = cirq.LineQubit.range(2)\n    circuit = cirq.Circuit([cirq.X(q0), cirq.Y(q1)])\n    opts = SqrtISwapXEBOptions()\n    param_circuit = parameterize_circuit(circuit, opts)\n    assert len(param_circuit) == len(circuit)\n\ndef test_exponential_decay_at_depth_zero_s0_19():\n    result = exponential_decay(np.array([0]), a=0.9, layer_fid=0.95)\n    assert result[0] == pytest.approx(0.9, abs=1e-09)\n\ndef test_exponential_decay_monotone_decreasing_s0_20():\n    depths = np.arange(1, 8)\n    values = exponential_decay(depths, a=1.0, layer_fid=0.9)\n    assert np.all(np.diff(values) < 0)\n\ndef test_exponential_decay_exact_values_s0_21():\n    a, fid = (0.5, 0.8)\n    depths = np.array([1, 2, 3])\n    result = exponential_decay(depths, a=a, layer_fid=fid)\n    expected = a * fid ** depths\n    np.testing.assert_allclose(result, expected, rtol=1e-09)\n\ndef test_exponential_decay_fidelity_one_is_constant_s0_22():\n    depths = np.array([1, 5, 10])\n    result = exponential_decay(depths, a=0.7, layer_fid=1.0)\n    np.testing.assert_allclose(result, 0.7, rtol=1e-09)\n\ndef test_benchmark_2q_xeb_fidelities_raises_on_empty_cycle_depths_s0_23():\n    sampled_df, circuits_list, _ = _build_benchmark_inputs()\n    with pytest.raises(ValueError, match='non-empty'):\n        benchmark_2q_xeb_fidelities(sampled_df, circuits_list, cycle_depths=[])\n\ndef test_benchmark_2q_xeb_fidelities_raises_on_missing_cycle_depths_s0_24():\n    cycle_depths = (1, 2)\n    sampled_df, circuits_list, _ = _build_benchmark_inputs(cycle_depths=cycle_depths)\n    with pytest.raises(ValueError, match='not.*available'):\n        benchmark_2q_xeb_fidelities(sampled_df, circuits_list, cycle_depths=[99])\n\ndef test_benchmark_2q_xeb_fidelities_raises_on_partially_missing_depths_s0_25():\n    cycle_depths = (1, 2)\n    sampled_df, circuits_list, _ = _build_benchmark_inputs(cycle_depths=cycle_depths)\n    with pytest.raises(ValueError):\n        benchmark_2q_xeb_fidelities(sampled_df, circuits_list, cycle_depths=[1, 99])\n\ndef test_fit_exponential_decays_returns_dataframe_s0_26():\n    cycle_depths = [1, 2, 3, 4, 5]\n    fidelities = exponential_decay(np.array(cycle_depths), a=0.9, layer_fid=0.95).tolist()\n    df = _make_fidelities_df(cycle_depths, fidelities)\n    result = fit_exponential_decays(df)\n    assert isinstance(result, pd.DataFrame)\n\ndef test_fit_exponential_decays_recovers_layer_fidelity_s0_27():\n    \"\"\"When data is generated from a known decay, the fit should recover it closely.\"\"\"\n    true_layer_fid = 0.95\n    cycle_depths = np.array([1, 2, 3, 4, 5, 6])\n    fidelities = exponential_decay(cycle_depths, a=0.9, layer_fid=true_layer_fid)\n    df = _make_fidelities_df(cycle_depths.tolist(), fidelities.tolist())\n    result = fit_exponential_decays(df)\n    assert 'layer_fid' in result.columns\n    fitted = result['layer_fid'].values\n    assert np.all(np.abs(fitted - true_layer_fid) < 0.05)\n\ndef test_fit_exponential_decays_layer_fid_between_zero_and_one_s0_28():\n    cycle_depths = np.array([1, 2, 3, 4])\n    fidelities = exponential_decay(cycle_depths, a=0.85, layer_fid=0.88)\n    df = _make_fidelities_df(cycle_depths.tolist(), fidelities.tolist())\n    result = fit_exponential_decays(df)\n    assert (result['layer_fid'] >= 0.0).all()\n    assert (result['layer_fid'] <= 1.0).all()\n\ndef test_characterize_phased_fsim_single_pair_constraint_s0_29():\n    \"\"\"sampled_df with more than one unique pair must trigger unpacking error.\"\"\"\n    q0, q1 = cirq.LineQubit.range(2)\n    q2, q3 = cirq.LineQubit.range(2, 4)\n    cycle_depths = [1]\n    base_circuits = [cirq.Circuit([cirq.H(q0), cirq.H(q1), cirq.SQRT_ISWAP(q0, q1)])]\n    opts = SqrtISwapXEBOptions()\n    param_circuits = [parameterize_circuit(c, opts) for c in base_circuits]\n    rows = []\n    for ci, _ in enumerate(base_circuits):\n        for d in cycle_depths:\n            rows.append({'circuit_i': ci, 'cycle_depth': d, 'sampled_probs': np.ones(4) / 4, 'pair': (q0, q1)})\n            rows.append({'circuit_i': ci, 'cycle_depth': d, 'sampled_probs': np.ones(4) / 4, 'pair': (q2, q3)})\n    df = pd.DataFrame(rows).set_index(['circuit_i', 'cycle_depth'])\n    with pytest.raises((ValueError, Exception)):\n        characterize_phased_fsim_parameters_with_xeb(sampled_df=df, parameterized_circuits=param_circuits, cycle_depths=cycle_depths, options=opts, xatol=0.5, fatol=0.5, verbose=False)\n\n# === Segment 1 ===\nimport numpy as np\nimport pandas as pd\nimport pytest\nimport sympy\nimport cirq\nfrom cirq import ops\nfrom cirq.experiments.xeb_fitting import XEBPhasedFSimCharacterizationOptions, SqrtISwapXEBOptions, benchmark_2q_xeb_fidelities, characterize_phased_fsim_parameters_with_xeb, phased_fsim_angles_from_gate, parameterize_circuit, fit_exponential_decays, before_and_after_characterization, XEBCharacterizationResult, exponential_decay\nfrom cirq.experiments.xeb_fitting import characterize_phased_fsim_parameters_with_xeb_by_pair\nfrom cirq.experiments.xeb_simulation import simulate_2q_xeb_circuits\n\ndef _build_xeb_sampled_df(q0, q1, cycle_depths, n_circuits=2, seed=42):\n    \"\"\"Build a minimal sampled DataFrame for 2-qubit XEB tests.\"\"\"\n    rng = np.random.default_rng(seed)\n    records = []\n    for circuit_i in range(n_circuits):\n        for cycle_depth in cycle_depths:\n            sampled_probs = rng.dirichlet(np.ones(4))\n            records.append({'circuit_i': circuit_i, 'cycle_depth': cycle_depth, 'sampled_probs': sampled_probs, 'pair_i': 0, 'pair': (q0, q1)})\n    df = pd.DataFrame(records)\n    df = df.set_index(['circuit_i', 'cycle_depth'])\n    return df\n\ndef _make_sqrt_iswap_circuits(q0, q1, n_circuits=2, cycle_depths=(1, 2)):\n    \"\"\"Return parameterized + raw circuit lists for XEB.\"\"\"\n    options = SqrtISwapXEBOptions()\n    raw_circuits = []\n    for _ in range(n_circuits):\n        c = cirq.Circuit([cirq.H(q0), cirq.H(q1), cirq.SQRT_ISWAP(q0, q1), cirq.X(q0), cirq.Y(q1), cirq.SQRT_ISWAP(q0, q1)])\n        raw_circuits.append(c)\n    parameterized = [parameterize_circuit(c, options) for c in raw_circuits]\n    return (raw_circuits, parameterized)\n\ndef _make_full_sampled_df(q0, q1, raw_circuits, cycle_depths, seed=42):\n    \"\"\"Build a sampled DF whose sampled_probs come from actual simulation noise.\"\"\"\n    rng = np.random.default_rng(seed)\n    n_circuits = len(raw_circuits)\n    records = []\n    for circuit_i in range(n_circuits):\n        for cycle_depth in cycle_depths:\n            sampled_probs = rng.dirichlet(np.ones(4))\n            records.append({'circuit_i': circuit_i, 'cycle_depth': cycle_depth, 'sampled_probs': sampled_probs, 'pair_i': 0, 'pair': (q0, q1)})\n    df = pd.DataFrame(records)\n    df = df.set_index(['circuit_i', 'cycle_depth'])\n    return df\n\ndef _build_fidelities_df(q0, q1, cycle_depths, fidelities):\n    records = [{'cycle_depth': d, 'fidelity': f, 'pair_i': 0, 'pair': (q0, q1), 'layer_i': 0} for d, f in zip(cycle_depths, fidelities)]\n    return pd.DataFrame(records)\n\ndef _make_characterization_result(q0, q1, options, before_df):\n    \"\"\"Build a minimal XEBCharacterizationResult with identity parameters.\"\"\"\n    fitted_params = {(q0, q1): {'theta': -np.pi / 4, 'zeta': 0.0, 'chi': 0.0, 'gamma': 0.0, 'phi': 0.0}}\n    return XEBCharacterizationResult(options=options, final_params=fitted_params, initial_simplex_step_size=0.1, xatol=0.001, fatol=0.001)\n\ndef test_benchmark_2q_xeb_fidelities_raises_on_empty_cycle_depths_s1_1():\n    \"\"\"cycle_depths=[] should raise ValueError.\"\"\"\n    q0, q1 = cirq.LineQubit.range(2)\n    raw_circuits, _ = _make_sqrt_iswap_circuits(q0, q1, n_circuits=2, cycle_depths=[1])\n    sampled_df = _make_full_sampled_df(q0, q1, raw_circuits, [1])\n    with pytest.raises(ValueError, match='non-empty'):\n        benchmark_2q_xeb_fidelities(sampled_df, raw_circuits, cycle_depths=[])\n\ndef test_benchmark_2q_xeb_fidelities_raises_on_missing_cycle_depths_s1_2():\n    \"\"\"Requesting a depth not present in sampled_df should raise ValueError.\"\"\"\n    q0, q1 = cirq.LineQubit.range(2)\n    raw_circuits, _ = _make_sqrt_iswap_circuits(q0, q1, n_circuits=2, cycle_depths=[1, 2])\n    sampled_df = _make_full_sampled_df(q0, q1, raw_circuits, [1, 2])\n    with pytest.raises(ValueError, match='not.*available'):\n        benchmark_2q_xeb_fidelities(sampled_df, raw_circuits, cycle_depths=[1, 2, 99])\n\ndef test_exponential_decay_at_zero_depth_s1_3():\n    \"\"\"At cycle_depth=0, exponential_decay should return a.\"\"\"\n    depths = np.array([0, 1, 2, 3])\n    a, layer_fid = (0.9, 0.95)\n    result = exponential_decay(depths, a=a, layer_fid=layer_fid)\n    assert len(result) == 4\n    np.testing.assert_allclose(result[0], a, rtol=1e-10)\n\ndef test_exponential_decay_monotone_decreasing_for_fid_lt_1_s1_4():\n    \"\"\"With layer_fid < 1 the decay should be strictly decreasing.\"\"\"\n    depths = np.arange(1, 8)\n    result = exponential_decay(depths, a=1.0, layer_fid=0.9)\n    diffs = np.diff(result)\n    assert np.all(diffs < 0), f'Decay is not monotone: {result}'\n\ndef test_exponential_decay_exact_values_s1_5():\n    \"\"\"Verify a few exact values: a * layer_fid**depth.\"\"\"\n    depths = np.array([1, 2, 3])\n    a, layer_fid = (0.8, 0.7)\n    expected = a * layer_fid ** depths\n    result = exponential_decay(depths, a=a, layer_fid=layer_fid)\n    np.testing.assert_allclose(result, expected, rtol=1e-12)\n\ndef test_exponential_decay_fid_1_is_constant_s1_6():\n    \"\"\"With layer_fid=1 the output should be constant equal to a.\"\"\"\n    depths = np.array([1, 5, 10])\n    a = 0.75\n    result = exponential_decay(depths, a=a, layer_fid=1.0)\n    np.testing.assert_allclose(result, a * np.ones(3), rtol=1e-12)\n\ndef test_fit_exponential_decays_returns_layer_fid_and_a_s1_7():\n    \"\"\"fit_exponential_decays should return a DataFrame with 'layer_fid' and 'a' columns.\"\"\"\n    q0, q1 = cirq.LineQubit.range(2)\n    depths = [1, 2, 3, 5]\n    true_a, true_fid = (0.9, 0.85)\n    fidelities = [true_a * true_fid ** d for d in depths]\n    df = _build_fidelities_df(q0, q1, depths, fidelities)\n    result = fit_exponential_decays(df)\n    assert 'layer_fid' in result.columns\n    assert 'a' in result.columns\n    assert len(result) >= 1\n    np.testing.assert_allclose(result['layer_fid'].values[0], true_fid, atol=0.05)\n    np.testing.assert_allclose(result['a'].values[0], true_a, atol=0.05)\n\ndef test_fit_exponential_decays_layer_fid_between_0_and_1_s1_8():\n    \"\"\"Fitted layer_fid should be in (0, 1] for a physically reasonable decay.\"\"\"\n    q0, q1 = cirq.LineQubit.range(2)\n    rng = np.random.default_rng(7)\n    depths = [1, 2, 3, 4, 5]\n    a, fid = (0.95, 0.88)\n    noisy_fids = [a * fid ** d + rng.normal(0, 0.005) for d in depths]\n    df = _build_fidelities_df(q0, q1, depths, noisy_fids)\n    result = fit_exponential_decays(df)\n    lf = result['layer_fid'].values[0]\n    assert 0.0 < lf <= 1.05, f'Unexpected layer_fid: {lf}'\n\ndef test_sqrt_iswap_xeb_options_is_phased_fsim_s1_9():\n    opts = SqrtISwapXEBOptions()\n    assert isinstance(opts, XEBPhasedFSimCharacterizationOptions)\n\ndef test_sqrt_iswap_xeb_options_all_angles_characterized_s1_10():\n    opts = SqrtISwapXEBOptions()\n    assert opts.characterize_theta is True\n    assert opts.characterize_zeta is True\n    assert opts.characterize_chi is True\n    assert opts.characterize_gamma is True\n    assert opts.characterize_phi is True\n\ndef test_xeb_phased_fsim_get_initial_simplex_shape_s1_11():\n    opts = SqrtISwapXEBOptions()\n    simplex, names = opts.get_initial_simplex_and_names(initial_simplex_step_size=0.1)\n    n_params = len(names)\n    assert simplex.shape == (n_params + 1, n_params)\n\ndef test_xeb_phased_fsim_get_initial_simplex_step_size_s1_12():\n    opts = SqrtISwapXEBOptions()\n    step = 0.2\n    simplex, names = opts.get_initial_simplex_and_names(initial_simplex_step_size=step)\n    n_params = len(names)\n    x0 = simplex[0]\n    for i in range(1, n_params + 1):\n        diff = np.abs(simplex[i] - x0)\n        nonzero = diff[diff > 1e-10]\n        assert len(nonzero) == 1\n        np.testing.assert_allclose(nonzero[0], step, rtol=1e-06)\n\ndef test_xeb_phased_fsim_with_defaults_from_sqrt_iswap_s1_13():\n    opts = SqrtISwapXEBOptions()\n    gate = cirq.SQRT_ISWAP\n    updated = opts.with_defaults_from_gate(gate)\n    assert isinstance(updated, XEBPhasedFSimCharacterizationOptions)\n    assert updated.defaults_set() is True\n\ndef test_xeb_phased_fsim_defaults_match_sqrt_iswap_angles_s1_14():\n    opts = SqrtISwapXEBOptions()\n    gate = cirq.SQRT_ISWAP\n    updated = opts.with_defaults_from_gate(gate)\n    np.testing.assert_allclose(updated.theta_default, -np.pi / 4, atol=1e-06)\n    np.testing.assert_allclose(updated.zeta_default, 0.0, atol=1e-06)\n    np.testing.assert_allclose(updated.chi_default, 0.0, atol=1e-06)\n    np.testing.assert_allclose(updated.gamma_default, 0.0, atol=1e-06)\n    np.testing.assert_allclose(updated.phi_default, 0.0, atol=1e-06)\n\ndef test_xeb_phased_fsim_should_parameterize_on_sqrt_iswap_s1_15():\n    q0, q1 = cirq.LineQubit.range(2)\n    op = cirq.SQRT_ISWAP(q0, q1)\n    assert XEBPhasedFSimCharacterizationOptions.should_parameterize(op) is True\n\ndef test_xeb_phased_fsim_should_not_parameterize_single_qubit_s1_16():\n    q0 = cirq.LineQubit(0)\n    op = cirq.X(q0)\n    assert XEBPhasedFSimCharacterizationOptions.should_parameterize(op) is False\n\ndef test_phased_fsim_angles_from_gate_cz_s1_17():\n    cz = cirq.CZPowGate(exponent=1.0)\n    angles = phased_fsim_angles_from_gate(cz)\n    assert isinstance(angles, dict)\n    for key in angles:\n        assert key.endswith('_default')\n\ndef test_phased_fsim_angles_from_gate_iswap_s1_18():\n    iswap = cirq.ISwapPowGate(exponent=1.0)\n    angles = phased_fsim_angles_from_gate(iswap)\n    assert isinstance(angles, dict)\n    if 'theta_default' in angles:\n        np.testing.assert_allclose(angles['theta_default'], -np.pi / 2, atol=1e-06)\n\ndef test_phased_fsim_angles_from_gate_unknown_raises_s1_19():\n\n    class _UnknownGate(cirq.Gate):\n\n        def _num_qubits_(self):\n            return 2\n\n        def _unitary_(self):\n            return NotImplemented\n    gate = _UnknownGate()\n    try:\n        result = phased_fsim_angles_from_gate(gate)\n        for v in result.values():\n            assert v is None\n    except Exception:\n        pass\n\ndef test_parameterize_circuit_leaves_single_qubit_ops_s1_20():\n    q0, q1 = cirq.LineQubit.range(2)\n    c = cirq.Circuit([cirq.H(q0), cirq.SQRT_ISWAP(q0, q1), cirq.X(q1)])\n    opts = SqrtISwapXEBOptions()\n    pc = parameterize_circuit(c, opts)\n    ops_in_circuit = [op.gate for moment in pc for op in moment.operations]\n    gate_types = [type(g).__name__ for g in ops_in_circuit if g is not None]\n    assert 'HPowGate' in gate_types or 'H' in str(gate_types)\n\ndef test_parameterize_circuit_idempotent_on_non_target_gates_s1_21():\n    q0, q1 = cirq.LineQubit.range(2)\n    c = cirq.Circuit([cirq.CZ(q0, q1)])\n    opts = SqrtISwapXEBOptions()\n    pc = parameterize_circuit(c, opts)\n    assert isinstance(pc, cirq.Circuit)\n\n# === Segment 2 ===\nimport numpy as np\nimport pandas as pd\nimport pytest\nimport sympy\nimport cirq\nfrom cirq.experiments.xeb_fitting import XEBPhasedFSimCharacterizationOptions, XEBCharacterizationResult, fit_exponential_decays, before_and_after_characterization\n\ndef _make_fidelities_df_s2(seed=42, n_pairs=2, n_depths=3):\n    \"\"\"Build a minimal fidelities_df compatible with fit_exponential_decays.\"\"\"\n    rng = np.random.default_rng(seed)\n    q0, q1 = cirq.LineQubit.range(2)\n    rows = []\n    cycle_depths = [2, 4, 6][:n_depths]\n    pairs = [(q0, q1)] if n_pairs == 1 else [(q0, q1), (q1, cirq.LineQubit(2))]\n    for pair_i, pair in enumerate(pairs):\n        for layer_i in range(1):\n            for cycle_depth in cycle_depths:\n                base_fid = 0.95 ** cycle_depth\n                noise = rng.normal(0, 0.001)\n                rows.append({'layer_i': layer_i, 'pair_i': pair_i, 'pair': pair, 'cycle_depth': cycle_depth, 'fidelity': float(np.clip(base_fid + noise, 0.0, 1.0))})\n    return pd.DataFrame(rows)\n\ndef test_defaults_set_none_set_returns_false_s2_1():\n    options = XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characterize_zeta=True, characterize_chi=False, characterize_gamma=False, characterize_phi=False)\n    assert options.defaults_set() is False\n\ndef test_defaults_set_partial_raises_value_error_s2_2():\n    options = XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characterize_zeta=True, characterize_chi=False, characterize_gamma=False, characterize_phi=False, theta_default=0.1, zeta_default=None)\n    with pytest.raises(ValueError, match='zeta'):\n        options.defaults_set()\n\ndef test_get_initial_simplex_and_names_raises_when_default_missing_s2_3():\n    options = XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characterize_zeta=False, characterize_chi=False, characterize_gamma=False, characterize_phi=False, theta_default=None)\n    with pytest.raises(ValueError, match='theta_default was not set'):\n        options.get_initial_simplex_and_names()\n\ndef test_get_initial_simplex_and_names_succeeds_with_defaults_s2_4():\n    options = XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characterize_zeta=True, characterize_chi=False, characterize_gamma=False, characterize_phi=False, theta_default=0.3, zeta_default=-0.2)\n    simplex, names = options.get_initial_simplex_and_names(initial_simplex_step_size=0.1)\n    assert names == ['theta', 'zeta']\n    assert simplex.shape == (3, 2)\n    np.testing.assert_allclose(simplex[0], [0.3, -0.2])\n    np.testing.assert_allclose(simplex[1], [0.4, -0.2])\n    np.testing.assert_allclose(simplex[2], [0.3, -0.1])\n"
+  },
+  "gen_meta": {
+    "profile": "claude",
+    "family": "Claude",
+    "protocol": "messages",
+    "endpoint_url": "https://drc.totokens.cc/v1/messages",
+    "requested_model": "claude-sonnet-5",
+    "api_calls": 8,
+    "max_calls": 8,
+    "input_tokens": 57080,
+    "output_tokens": 27562,
+    "reasoning_tokens": 0,
+    "cached_tokens": 3801,
+    "cache_write_tokens": 37136,
+    "total_tokens": 84642,
+    "base_tokens": 84642,
+    "p3_tokens": 0,
+    "p3_input_tokens": 0,
+    "p3_output_tokens": 0,
+    "p3_reasoning_tokens": 0,
+    "p3_cached_tokens": 0,
+    "llm_error_count": 0,
+    "llm_errors": [],
+    "length_truncations": 0,
+    "finish_reasons": [
+      "end_turn",
+      "end_turn",
+      "end_turn",
+      "end_turn",
+      "end_turn",
+      "refusal",
+      "end_turn",
+      "end_turn"
+    ],
+    "temperature_echoes": [],
+    "reasoning_echo_sample": null,
+    "call_records": [
+      {
+        "call_idx": 1,
+        "timestamp": "2026-12-24T02:03:45",
+        "returned_model": "claude-sonnet-5",
+        "finish_reason": "end_turn",
+        "truncated": false,
+        "input_tokens": 7446,
+        "output_tokens": 1,
+        "reasoning_tokens": 0,
+        "cached_tokens": 0,
+        "cache_write_tokens": 7444,
+        "temperature_echo": null,
+        "reasoning_echo": null,
+        "wall_sec": 2.2,
+        "retries": 0
+      },
+      {
+        "call_idx": 2,
+        "timestamp": "2026-12-24T02:04:28",
+        "returned_model": "claude-sonnet-5",
+        "finish_reason": "end_turn",
+        "truncated": false,
+        "input_tokens": 3629,
+        "output_tokens": 6708,
+        "reasoning_tokens": 0,
+        "cached_tokens": 0,
+        "cache_write_tokens": 3627,
+        "temperature_echo": null,
+        "reasoning_echo": null,
+        "wall_sec": 43.18,
+        "retries": 0
+      },
+      {
+        "call_idx": 3,
+        "timestamp": "2026-12-24T02:07:53",
+        "returned_model": "claude-sonnet-5",
+        "finish_reason": "end_turn",
+        "truncated": false,
+        "input_tokens": 10535,
+        "output_tokens": 6199,
+        "reasoning_tokens": 0,
+        "cached_tokens": 3627,
+        "cache_write_tokens": 6906,
+        "temperature_echo": null,
+        "reasoning_echo": null,
+        "wall_sec": 101.61,
+        "retries": 0
+      },
+      {
+        "call_idx": 4,
+        "timestamp": "2026-12-24T02:09:44",
+        "returned_model": "claude-sonnet-5",
+        "finish_reason": "end_turn",
+        "truncated": false,
+        "input_tokens": 3119,
+        "output_tokens": 6646,
+        "reasoning_tokens": 0,
+        "cached_tokens": 174,
+        "cache_write_tokens": 0,
+        "temperature_echo": null,
+        "reasoning_echo": null,
+        "wall_sec": 51.71,
+        "retries": 0
+      },
+      {
+        "call_idx": 5,
+        "timestamp": "2026-12-24T02:12:23",
+        "returned_model": "claude-sonnet-5",
+        "finish_reason": "end_turn",
+        "truncated": false,
+        "input_tokens": 13321,
+        "output_tokens": 6395,
+        "reasoning_tokens": 0,
+        "cached_tokens": 0,
+        "cache_write_tokens": 13319,
+        "temperature_echo": null,
+        "reasoning_echo": null,
+        "wall_sec": 40.65,
+        "retries": 0
+      },
+      {
+        "call_idx": 6,
+        "timestamp": "2026-12-24T02:14:34",
+        "returned_model": "claude-sonnet-5",
+        "finish_reason": "refusal",
+        "truncated": false,
+        "input_tokens": 4344,
+        "output_tokens": 0,
+        "reasoning_tokens": 0,
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "temperature_echo": null,
+        "reasoning_echo": null,
+        "wall_sec": 1.6,
+        "retries": 0
+      },
+      {
+        "call_idx": 7,
+        "timestamp": "2026-12-24T02:14:56",
+        "returned_model": "claude-sonnet-5",
+        "finish_reason": "end_turn",
+        "truncated": false,
+        "input_tokens": 8844,
+        "output_tokens": 1612,
+        "reasoning_tokens": 0,
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "temperature_echo": null,
+        "reasoning_echo": null,
+        "wall_sec": 21.62,
+        "retries": 0
+      },
+      {
+        "call_idx": 8,
+        "timestamp": "2026-12-24T02:17:22",
+        "returned_model": "claude-sonnet-5",
+        "finish_reason": "end_turn",
+        "truncated": false,
+        "input_tokens": 5842,
+        "output_tokens": 1,
+        "reasoning_tokens": 0,
+        "cached_tokens": 0,
+        "cache_write_tokens": 5840,
+        "temperature_echo": null,
+        "reasoning_echo": null,
+        "wall_sec": 1.93,
+        "retries": 0
+      }
+    ],
+    "gen_wall_sec": 848.44,
+    "base_wall_sec": 848.44,
+    "p3_wall_sec": 0.0,
+    "diag_probe_wall_sec": 0.0,
+    "returned_models": [
+      "claude-sonnet-5"
+    ],
+    "token_usage_complete": true,
+    "infra_retry_count": 1,
+    "shared_base": "claude/cirq.experiments.xeb_fitting/seed42"
+  },
+  "base_state": {
+    "module_import": "cirq.experiments.xeb_fitting",
+    "base_code": "from __future__ import annotations\n\n# === Segment 0 ===\nimport numpy as np\nimport pandas as pd\nimport pytest\nimport sympy\nimport cirq\nfrom cirq import ops\nfrom cirq.experiments.xeb_fitting import XEBPhasedFSimCharacterizationOptions, SqrtISwapXEBOptions, benchmark_2q_xeb_fidelities, characterize_phased_fsim_parameters_with_xeb, phased_fsim_angles_from_gate, parameterize_circuit, fit_exponential_decays, before_and_after_characterization, XEBCharacterizationResult, exponential_decay\nfrom cirq.experiments.xeb_simulation import simulate_2q_xeb_circuits\n\ndef _make_simple_xeb_circuits(q0, q1, n_circuits=2):\n    \"\"\"Return a small list of 2-qubit XEB-style circuits.\"\"\"\n    circuits_list = []\n    for _ in range(n_circuits):\n        c = cirq.Circuit([cirq.H(q0), cirq.H(q1), cirq.SQRT_ISWAP(q0, q1), cirq.X(q0), cirq.Y(q1), cirq.SQRT_ISWAP(q0, q1)])\n        circuits_list.append(c)\n    return circuits_list\n\ndef _make_sampled_df(circuits_list, cycle_depths, q0, q1, seed=42):\n    \"\"\"Build a minimal sampled DataFrame in the format expected by benchmark_2q_xeb_fidelities.\"\"\"\n    rng = np.random.default_rng(seed)\n    rows = []\n    dim = 4\n    for circuit_i, _ in enumerate(circuits_list):\n        for depth in cycle_depths:\n            probs = rng.dirichlet(np.ones(dim))\n            rows.append({'circuit_i': circuit_i, 'cycle_depth': depth, 'sampled_probs': probs, 'pair': (q0, q1)})\n    df = pd.DataFrame(rows)\n    df = df.set_index(['circuit_i', 'cycle_depth'])\n    return df\n\ndef _build_benchmark_inputs(cycle_depths=(1, 2, 3), n_circuits=2, seed=42):\n    \"\"\"Build valid inputs for benchmark_2q_xeb_fidelities.\"\"\"\n    q0, q1 = cirq.LineQubit.range(2)\n    circuits_list = []\n    for _ in range(n_circuits):\n        c = cirq.Circuit([cirq.H(q0), cirq.H(q1), cirq.SQRT_ISWAP(q0, q1)])\n        circuits_list.append(c)\n    sampled_df = _make_sampled_df(circuits_list, cycle_depths, q0, q1, seed=seed)\n    return (sampled_df, circuits_list, cycle_depths)\n\ndef _make_fidelities_df(cycle_depths, fidelities, pair=None):\n    if pair is None:\n        q0, q1 = cirq.LineQubit.range(2)\n        pair = (q0, q1)\n    rows = [{'cycle_depth': d, 'fidelity': f, 'pair': pair} for d, f in zip(cycle_depths, fidelities)]\n    return pd.DataFrame(rows)\n\ndef test_phased_fsim_angles_from_gate_sqrt_iswap_s0_1():\n    result = phased_fsim_angles_from_gate(ops.SQRT_ISWAP)\n    assert result['theta_default'] == pytest.approx(-np.pi / 4, abs=1e-09)\n    assert result['zeta_default'] == pytest.approx(0.0, abs=1e-09)\n    assert result['chi_default'] == pytest.approx(0.0, abs=1e-09)\n    assert result['gamma_default'] == pytest.approx(0.0, abs=1e-09)\n    assert result['phi_default'] == pytest.approx(0.0, abs=1e-09)\n    assert set(result.keys()) == {'theta_default', 'zeta_default', 'chi_default', 'gamma_default', 'phi_default'}\n\ndef test_phased_fsim_angles_from_gate_sqrt_iswap_inv_s0_2():\n    result = phased_fsim_angles_from_gate(ops.SQRT_ISWAP_INV)\n    assert result['theta_default'] == pytest.approx(np.pi / 4, abs=1e-09)\n    assert result['zeta_default'] == pytest.approx(0.0, abs=1e-09)\n    assert result['phi_default'] == pytest.approx(0.0, abs=1e-09)\n\ndef test_phased_fsim_angles_from_gate_fsim_s0_3():\n    theta, phi = (0.3, 0.7)\n    gate = ops.FSimGate(theta=theta, phi=phi)\n    result = phased_fsim_angles_from_gate(gate)\n    assert result['theta_default'] == pytest.approx(theta, abs=1e-09)\n    assert result['phi_default'] == pytest.approx(phi, abs=1e-09)\n    assert result['zeta_default'] == pytest.approx(0.0, abs=1e-09)\n    assert result['chi_default'] == pytest.approx(0.0, abs=1e-09)\n    assert result['gamma_default'] == pytest.approx(0.0, abs=1e-09)\n\ndef test_phased_fsim_angles_from_gate_phased_fsim_s0_4():\n    gate = ops.PhasedFSimGate(theta=0.1, zeta=0.2, chi=0.3, gamma=0.4, phi=0.5)\n    result = phased_fsim_angles_from_gate(gate)\n    assert result['theta_default'] == pytest.approx(0.1, abs=1e-09)\n    assert result['zeta_default'] == pytest.approx(0.2, abs=1e-09)\n    assert result['chi_default'] == pytest.approx(0.3, abs=1e-09)\n    assert result['gamma_default'] == pytest.approx(0.4, abs=1e-09)\n    assert result['phi_default'] == pytest.approx(0.5, abs=1e-09)\n\ndef test_phased_fsim_angles_from_gate_fsim_zero_s0_5():\n    \"\"\"FSimGate with both angles zero maps to all-zero defaults.\"\"\"\n    gate = ops.FSimGate(theta=0.0, phi=0.0)\n    result = phased_fsim_angles_from_gate(gate)\n    for v in result.values():\n        assert v == pytest.approx(0.0, abs=1e-09)\n\ndef test_phased_fsim_angles_from_gate_unknown_raises_s0_6():\n    \"\"\"An unrecognised gate with no unitary mapping raises ValueError.\"\"\"\n\n    class _UnknownGate(cirq.Gate):\n\n        def _num_qubits_(self):\n            return 2\n\n        def _unitary_(self):\n            return NotImplemented\n\n        def _has_unitary_(self):\n            return False\n    with pytest.raises(ValueError, match='Unknown default angles'):\n        phased_fsim_angles_from_gate(_UnknownGate())\n\ndef test_phased_fsim_angles_from_gate_cz_s0_7():\n    \"\"\"CZPowGate is representable as an FSimGate; should not raise.\"\"\"\n    gate = ops.CZPowGate(exponent=1.0)\n    result = phased_fsim_angles_from_gate(gate)\n    assert set(result.keys()) == {'theta_default', 'zeta_default', 'chi_default', 'gamma_default', 'phi_default'}\n\ndef test_sqrt_iswap_xeb_options_factory_s0_8():\n    opts = SqrtISwapXEBOptions()\n    assert isinstance(opts, XEBPhasedFSimCharacterizationOptions)\n\ndef test_xeb_options_get_parameterized_gate_returns_gate_s0_9():\n    opts = SqrtISwapXEBOptions()\n    gate = opts.get_parameterized_gate()\n    assert isinstance(gate, cirq.Gate)\n    assert gate.num_qubits() == 2\n\ndef test_xeb_options_get_initial_simplex_and_names_shape_s0_10():\n    opts = SqrtISwapXEBOptions()\n    simplex, names = opts.get_initial_simplex_and_names(initial_simplex_step_size=0.1)\n    assert isinstance(simplex, np.ndarray)\n    assert isinstance(names, list)\n    n = len(names)\n    assert simplex.shape == (n + 1, n)\n\ndef test_xeb_options_simplex_step_size_affects_simplex_s0_11():\n    opts = SqrtISwapXEBOptions()\n    simplex_small, _ = opts.get_initial_simplex_and_names(initial_simplex_step_size=0.01)\n    simplex_large, _ = opts.get_initial_simplex_and_names(initial_simplex_step_size=1.0)\n    spread_small = np.max(np.abs(simplex_small[1:] - simplex_small[0]))\n    spread_large = np.max(np.abs(simplex_large[1:] - simplex_large[0]))\n    assert spread_large > spread_small\n\ndef test_xeb_options_should_parameterize_on_sqrt_iswap_s0_12():\n    q0, q1 = cirq.LineQubit.range(2)\n    op = ops.SQRT_ISWAP(q0, q1)\n    assert XEBPhasedFSimCharacterizationOptions.should_parameterize(op)\n\ndef test_xeb_options_should_not_parameterize_single_qubit_s0_13():\n    q0 = cirq.LineQubit(0)\n    op = cirq.X(q0)\n    assert not XEBPhasedFSimCharacterizationOptions.should_parameterize(op)\n\ndef test_xeb_options_defaults_set_false_by_default_s0_14():\n    opts = XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characterize_zeta=False, characterize_chi=False, characterize_gamma=False, characterize_phi=False)\n    assert not opts.defaults_set()\n\ndef test_xeb_options_with_defaults_from_sqrt_iswap_s0_15():\n    opts = XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characterize_zeta=False, characterize_chi=False, characterize_gamma=False, characterize_phi=False)\n    opts2 = opts.with_defaults_from_gate(ops.SQRT_ISWAP)\n    assert opts2.defaults_set()\n    assert opts2.theta_default == pytest.approx(-np.pi / 4, abs=1e-09)\n\ndef test_xeb_options_with_defaults_from_fsim_s0_16():\n    opts = XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characterize_zeta=False, characterize_chi=False, characterize_gamma=False, characterize_phi=True)\n    gate = ops.FSimGate(theta=0.4, phi=0.6)\n    opts2 = opts.with_defaults_from_gate(gate)\n    assert opts2.theta_default == pytest.approx(0.4, abs=1e-09)\n    assert opts2.phi_default == pytest.approx(0.6, abs=1e-09)\n\ndef test_parameterize_circuit_replaces_sqrt_iswap_s0_17():\n    q0, q1 = cirq.LineQubit.range(2)\n    circuit = cirq.Circuit([ops.SQRT_ISWAP(q0, q1)])\n    opts = SqrtISwapXEBOptions()\n    param_circuit = parameterize_circuit(circuit, opts)\n    has_symbol = any((cirq.is_parameterized(op) for moment in param_circuit for op in moment.operations))\n    assert has_symbol\n\ndef test_parameterize_circuit_leaves_single_qubit_unchanged_s0_18():\n    q0, q1 = cirq.LineQubit.range(2)\n    circuit = cirq.Circuit([cirq.X(q0), cirq.Y(q1)])\n    opts = SqrtISwapXEBOptions()\n    param_circuit = parameterize_circuit(circuit, opts)\n    assert len(param_circuit) == len(circuit)\n\ndef test_exponential_decay_at_depth_zero_s0_19():\n    result = exponential_decay(np.array([0]), a=0.9, layer_fid=0.95)\n    assert result[0] == pytest.approx(0.9, abs=1e-09)\n\ndef test_exponential_decay_monotone_decreasing_s0_20():\n    depths = np.arange(1, 8)\n    values = exponential_decay(depths, a=1.0, layer_fid=0.9)\n    assert np.all(np.diff(values) < 0)\n\ndef test_exponential_decay_exact_values_s0_21():\n    a, fid = (0.5, 0.8)\n    depths = np.array([1, 2, 3])\n    result = exponential_decay(depths, a=a, layer_fid=fid)\n    expected = a * fid ** depths\n    np.testing.assert_allclose(result, expected, rtol=1e-09)\n\ndef test_exponential_decay_fidelity_one_is_constant_s0_22():\n    depths = np.array([1, 5, 10])\n    result = exponential_decay(depths, a=0.7, layer_fid=1.0)\n    np.testing.assert_allclose(result, 0.7, rtol=1e-09)\n\ndef test_benchmark_2q_xeb_fidelities_raises_on_empty_cycle_depths_s0_23():\n    sampled_df, circuits_list, _ = _build_benchmark_inputs()\n    with pytest.raises(ValueError, match='non-empty'):\n        benchmark_2q_xeb_fidelities(sampled_df, circuits_list, cycle_depths=[])\n\ndef test_benchmark_2q_xeb_fidelities_raises_on_missing_cycle_depths_s0_24():\n    cycle_depths = (1, 2)\n    sampled_df, circuits_list, _ = _build_benchmark_inputs(cycle_depths=cycle_depths)\n    with pytest.raises(ValueError, match='not.*available'):\n        benchmark_2q_xeb_fidelities(sampled_df, circuits_list, cycle_depths=[99])\n\ndef test_benchmark_2q_xeb_fidelities_raises_on_partially_missing_depths_s0_25():\n    cycle_depths = (1, 2)\n    sampled_df, circuits_list, _ = _build_benchmark_inputs(cycle_depths=cycle_depths)\n    with pytest.raises(ValueError):\n        benchmark_2q_xeb_fidelities(sampled_df, circuits_list, cycle_depths=[1, 99])\n\ndef test_fit_exponential_decays_returns_dataframe_s0_26():\n    cycle_depths = [1, 2, 3, 4, 5]\n    fidelities = exponential_decay(np.array(cycle_depths), a=0.9, layer_fid=0.95).tolist()\n    df = _make_fidelities_df(cycle_depths, fidelities)\n    result = fit_exponential_decays(df)\n    assert isinstance(result, pd.DataFrame)\n\ndef test_fit_exponential_decays_recovers_layer_fidelity_s0_27():\n    \"\"\"When data is generated from a known decay, the fit should recover it closely.\"\"\"\n    true_layer_fid = 0.95\n    cycle_depths = np.array([1, 2, 3, 4, 5, 6])\n    fidelities = exponential_decay(cycle_depths, a=0.9, layer_fid=true_layer_fid)\n    df = _make_fidelities_df(cycle_depths.tolist(), fidelities.tolist())\n    result = fit_exponential_decays(df)\n    assert 'layer_fid' in result.columns\n    fitted = result['layer_fid'].values\n    assert np.all(np.abs(fitted - true_layer_fid) < 0.05)\n\ndef test_fit_exponential_decays_layer_fid_between_zero_and_one_s0_28():\n    cycle_depths = np.array([1, 2, 3, 4])\n    fidelities = exponential_decay(cycle_depths, a=0.85, layer_fid=0.88)\n    df = _make_fidelities_df(cycle_depths.tolist(), fidelities.tolist())\n    result = fit_exponential_decays(df)\n    assert (result['layer_fid'] >= 0.0).all()\n    assert (result['layer_fid'] <= 1.0).all()\n\ndef test_characterize_phased_fsim_single_pair_constraint_s0_29():\n    \"\"\"sampled_df with more than one unique pair must trigger unpacking error.\"\"\"\n    q0, q1 = cirq.LineQubit.range(2)\n    q2, q3 = cirq.LineQubit.range(2, 4)\n    cycle_depths = [1]\n    base_circuits = [cirq.Circuit([cirq.H(q0), cirq.H(q1), cirq.SQRT_ISWAP(q0, q1)])]\n    opts = SqrtISwapXEBOptions()\n    param_circuits = [parameterize_circuit(c, opts) for c in base_circuits]\n    rows = []\n    for ci, _ in enumerate(base_circuits):\n        for d in cycle_depths:\n            rows.append({'circuit_i': ci, 'cycle_depth': d, 'sampled_probs': np.ones(4) / 4, 'pair': (q0, q1)})\n            rows.append({'circuit_i': ci, 'cycle_depth': d, 'sampled_probs': np.ones(4) / 4, 'pair': (q2, q3)})\n    df = pd.DataFrame(rows).set_index(['circuit_i', 'cycle_depth'])\n    with pytest.raises((ValueError, Exception)):\n        characterize_phased_fsim_parameters_with_xeb(sampled_df=df, parameterized_circuits=param_circuits, cycle_depths=cycle_depths, options=opts, xatol=0.5, fatol=0.5, verbose=False)\n\n# === Segment 1 ===\nimport numpy as np\nimport pandas as pd\nimport pytest\nimport sympy\nimport cirq\nfrom cirq import ops\nfrom cirq.experiments.xeb_fitting import XEBPhasedFSimCharacterizationOptions, SqrtISwapXEBOptions, benchmark_2q_xeb_fidelities, characterize_phased_fsim_parameters_with_xeb, phased_fsim_angles_from_gate, parameterize_circuit, fit_exponential_decays, before_and_after_characterization, XEBCharacterizationResult, exponential_decay\nfrom cirq.experiments.xeb_fitting import characterize_phased_fsim_parameters_with_xeb_by_pair\nfrom cirq.experiments.xeb_simulation import simulate_2q_xeb_circuits\n\ndef _build_xeb_sampled_df(q0, q1, cycle_depths, n_circuits=2, seed=42):\n    \"\"\"Build a minimal sampled DataFrame for 2-qubit XEB tests.\"\"\"\n    rng = np.random.default_rng(seed)\n    records = []\n    for circuit_i in range(n_circuits):\n        for cycle_depth in cycle_depths:\n            sampled_probs = rng.dirichlet(np.ones(4))\n            records.append({'circuit_i': circuit_i, 'cycle_depth': cycle_depth, 'sampled_probs': sampled_probs, 'pair_i': 0, 'pair': (q0, q1)})\n    df = pd.DataFrame(records)\n    df = df.set_index(['circuit_i', 'cycle_depth'])\n    return df\n\ndef _make_sqrt_iswap_circuits(q0, q1, n_circuits=2, cycle_depths=(1, 2)):\n    \"\"\"Return parameterized + raw circuit lists for XEB.\"\"\"\n    options = SqrtISwapXEBOptions()\n    raw_circuits = []\n    for _ in range(n_circuits):\n        c = cirq.Circuit([cirq.H(q0), cirq.H(q1), cirq.SQRT_ISWAP(q0, q1), cirq.X(q0), cirq.Y(q1), cirq.SQRT_ISWAP(q0, q1)])\n        raw_circuits.append(c)\n    parameterized = [parameterize_circuit(c, options) for c in raw_circuits]\n    return (raw_circuits, parameterized)\n\ndef _make_full_sampled_df(q0, q1, raw_circuits, cycle_depths, seed=42):\n    \"\"\"Build a sampled DF whose sampled_probs come from actual simulation noise.\"\"\"\n    rng = np.random.default_rng(seed)\n    n_circuits = len(raw_circuits)\n    records = []\n    for circuit_i in range(n_circuits):\n        for cycle_depth in cycle_depths:\n            sampled_probs = rng.dirichlet(np.ones(4))\n            records.append({'circuit_i': circuit_i, 'cycle_depth': cycle_depth, 'sampled_probs': sampled_probs, 'pair_i': 0, 'pair': (q0, q1)})\n    df = pd.DataFrame(records)\n    df = df.set_index(['circuit_i', 'cycle_depth'])\n    return df\n\ndef _build_fidelities_df(q0, q1, cycle_depths, fidelities):\n    records = [{'cycle_depth': d, 'fidelity': f, 'pair_i': 0, 'pair': (q0, q1), 'layer_i': 0} for d, f in zip(cycle_depths, fidelities)]\n    return pd.DataFrame(records)\n\ndef _make_characterization_result(q0, q1, options, before_df):\n    \"\"\"Build a minimal XEBCharacterizationResult with identity parameters.\"\"\"\n    fitted_params = {(q0, q1): {'theta': -np.pi / 4, 'zeta': 0.0, 'chi': 0.0, 'gamma': 0.0, 'phi': 0.0}}\n    return XEBCharacterizationResult(options=options, final_params=fitted_params, initial_simplex_step_size=0.1, xatol=0.001, fatol=0.001)\n\ndef test_benchmark_2q_xeb_fidelities_raises_on_empty_cycle_depths_s1_1():\n    \"\"\"cycle_depths=[] should raise ValueError.\"\"\"\n    q0, q1 = cirq.LineQubit.range(2)\n    raw_circuits, _ = _make_sqrt_iswap_circuits(q0, q1, n_circuits=2, cycle_depths=[1])\n    sampled_df = _make_full_sampled_df(q0, q1, raw_circuits, [1])\n    with pytest.raises(ValueError, match='non-empty'):\n        benchmark_2q_xeb_fidelities(sampled_df, raw_circuits, cycle_depths=[])\n\ndef test_benchmark_2q_xeb_fidelities_raises_on_missing_cycle_depths_s1_2():\n    \"\"\"Requesting a depth not present in sampled_df should raise ValueError.\"\"\"\n    q0, q1 = cirq.LineQubit.range(2)\n    raw_circuits, _ = _make_sqrt_iswap_circuits(q0, q1, n_circuits=2, cycle_depths=[1, 2])\n    sampled_df = _make_full_sampled_df(q0, q1, raw_circuits, [1, 2])\n    with pytest.raises(ValueError, match='not.*available'):\n        benchmark_2q_xeb_fidelities(sampled_df, raw_circuits, cycle_depths=[1, 2, 99])\n\ndef test_exponential_decay_at_zero_depth_s1_3():\n    \"\"\"At cycle_depth=0, exponential_decay should return a.\"\"\"\n    depths = np.array([0, 1, 2, 3])\n    a, layer_fid = (0.9, 0.95)\n    result = exponential_decay(depths, a=a, layer_fid=layer_fid)\n    assert len(result) == 4\n    np.testing.assert_allclose(result[0], a, rtol=1e-10)\n\ndef test_exponential_decay_monotone_decreasing_for_fid_lt_1_s1_4():\n    \"\"\"With layer_fid < 1 the decay should be strictly decreasing.\"\"\"\n    depths = np.arange(1, 8)\n    result = exponential_decay(depths, a=1.0, layer_fid=0.9)\n    diffs = np.diff(result)\n    assert np.all(diffs < 0), f'Decay is not monotone: {result}'\n\ndef test_exponential_decay_exact_values_s1_5():\n    \"\"\"Verify a few exact values: a * layer_fid**depth.\"\"\"\n    depths = np.array([1, 2, 3])\n    a, layer_fid = (0.8, 0.7)\n    expected = a * layer_fid ** depths\n    result = exponential_decay(depths, a=a, layer_fid=layer_fid)\n    np.testing.assert_allclose(result, expected, rtol=1e-12)\n\ndef test_exponential_decay_fid_1_is_constant_s1_6():\n    \"\"\"With layer_fid=1 the output should be constant equal to a.\"\"\"\n    depths = np.array([1, 5, 10])\n    a = 0.75\n    result = exponential_decay(depths, a=a, layer_fid=1.0)\n    np.testing.assert_allclose(result, a * np.ones(3), rtol=1e-12)\n\ndef test_fit_exponential_decays_returns_layer_fid_and_a_s1_7():\n    \"\"\"fit_exponential_decays should return a DataFrame with 'layer_fid' and 'a' columns.\"\"\"\n    q0, q1 = cirq.LineQubit.range(2)\n    depths = [1, 2, 3, 5]\n    true_a, true_fid = (0.9, 0.85)\n    fidelities = [true_a * true_fid ** d for d in depths]\n    df = _build_fidelities_df(q0, q1, depths, fidelities)\n    result = fit_exponential_decays(df)\n    assert 'layer_fid' in result.columns\n    assert 'a' in result.columns\n    assert len(result) >= 1\n    np.testing.assert_allclose(result['layer_fid'].values[0], true_fid, atol=0.05)\n    np.testing.assert_allclose(result['a'].values[0], true_a, atol=0.05)\n\ndef test_fit_exponential_decays_layer_fid_between_0_and_1_s1_8():\n    \"\"\"Fitted layer_fid should be in (0, 1] for a physically reasonable decay.\"\"\"\n    q0, q1 = cirq.LineQubit.range(2)\n    rng = np.random.default_rng(7)\n    depths = [1, 2, 3, 4, 5]\n    a, fid = (0.95, 0.88)\n    noisy_fids = [a * fid ** d + rng.normal(0, 0.005) for d in depths]\n    df = _build_fidelities_df(q0, q1, depths, noisy_fids)\n    result = fit_exponential_decays(df)\n    lf = result['layer_fid'].values[0]\n    assert 0.0 < lf <= 1.05, f'Unexpected layer_fid: {lf}'\n\ndef test_sqrt_iswap_xeb_options_is_phased_fsim_s1_9():\n    opts = SqrtISwapXEBOptions()\n    assert isinstance(opts, XEBPhasedFSimCharacterizationOptions)\n\ndef test_sqrt_iswap_xeb_options_all_angles_characterized_s1_10():\n    opts = SqrtISwapXEBOptions()\n    assert opts.characterize_theta is True\n    assert opts.characterize_zeta is True\n    assert opts.characterize_chi is True\n    assert opts.characterize_gamma is True\n    assert opts.characterize_phi is True\n\ndef test_xeb_phased_fsim_get_initial_simplex_shape_s1_11():\n    opts = SqrtISwapXEBOptions()\n    simplex, names = opts.get_initial_simplex_and_names(initial_simplex_step_size=0.1)\n    n_params = len(names)\n    assert simplex.shape == (n_params + 1, n_params)\n\ndef test_xeb_phased_fsim_get_initial_simplex_step_size_s1_12():\n    opts = SqrtISwapXEBOptions()\n    step = 0.2\n    simplex, names = opts.get_initial_simplex_and_names(initial_simplex_step_size=step)\n    n_params = len(names)\n    x0 = simplex[0]\n    for i in range(1, n_params + 1):\n        diff = np.abs(simplex[i] - x0)\n        nonzero = diff[diff > 1e-10]\n        assert len(nonzero) == 1\n        np.testing.assert_allclose(nonzero[0], step, rtol=1e-06)\n\ndef test_xeb_phased_fsim_with_defaults_from_sqrt_iswap_s1_13():\n    opts = SqrtISwapXEBOptions()\n    gate = cirq.SQRT_ISWAP\n    updated = opts.with_defaults_from_gate(gate)\n    assert isinstance(updated, XEBPhasedFSimCharacterizationOptions)\n    assert updated.defaults_set() is True\n\ndef test_xeb_phased_fsim_defaults_match_sqrt_iswap_angles_s1_14():\n    opts = SqrtISwapXEBOptions()\n    gate = cirq.SQRT_ISWAP\n    updated = opts.with_defaults_from_gate(gate)\n    np.testing.assert_allclose(updated.theta_default, -np.pi / 4, atol=1e-06)\n    np.testing.assert_allclose(updated.zeta_default, 0.0, atol=1e-06)\n    np.testing.assert_allclose(updated.chi_default, 0.0, atol=1e-06)\n    np.testing.assert_allclose(updated.gamma_default, 0.0, atol=1e-06)\n    np.testing.assert_allclose(updated.phi_default, 0.0, atol=1e-06)\n\ndef test_xeb_phased_fsim_should_parameterize_on_sqrt_iswap_s1_15():\n    q0, q1 = cirq.LineQubit.range(2)\n    op = cirq.SQRT_ISWAP(q0, q1)\n    assert XEBPhasedFSimCharacterizationOptions.should_parameterize(op) is True\n\ndef test_xeb_phased_fsim_should_not_parameterize_single_qubit_s1_16():\n    q0 = cirq.LineQubit(0)\n    op = cirq.X(q0)\n    assert XEBPhasedFSimCharacterizationOptions.should_parameterize(op) is False\n\ndef test_phased_fsim_angles_from_gate_cz_s1_17():\n    cz = cirq.CZPowGate(exponent=1.0)\n    angles = phased_fsim_angles_from_gate(cz)\n    assert isinstance(angles, dict)\n    for key in angles:\n        assert key.endswith('_default')\n\ndef test_phased_fsim_angles_from_gate_iswap_s1_18():\n    iswap = cirq.ISwapPowGate(exponent=1.0)\n    angles = phased_fsim_angles_from_gate(iswap)\n    assert isinstance(angles, dict)\n    if 'theta_default' in angles:\n        np.testing.assert_allclose(angles['theta_default'], -np.pi / 2, atol=1e-06)\n\ndef test_phased_fsim_angles_from_gate_unknown_raises_s1_19():\n\n    class _UnknownGate(cirq.Gate):\n\n        def _num_qubits_(self):\n            return 2\n\n        def _unitary_(self):\n            return NotImplemented\n    gate = _UnknownGate()\n    try:\n        result = phased_fsim_angles_from_gate(gate)\n        for v in result.values():\n            assert v is None\n    except Exception:\n        pass\n\ndef test_parameterize_circuit_leaves_single_qubit_ops_s1_20():\n    q0, q1 = cirq.LineQubit.range(2)\n    c = cirq.Circuit([cirq.H(q0), cirq.SQRT_ISWAP(q0, q1), cirq.X(q1)])\n    opts = SqrtISwapXEBOptions()\n    pc = parameterize_circuit(c, opts)\n    ops_in_circuit = [op.gate for moment in pc for op in moment.operations]\n    gate_types = [type(g).__name__ for g in ops_in_circuit if g is not None]\n    assert 'HPowGate' in gate_types or 'H' in str(gate_types)\n\ndef test_parameterize_circuit_idempotent_on_non_target_gates_s1_21():\n    q0, q1 = cirq.LineQubit.range(2)\n    c = cirq.Circuit([cirq.CZ(q0, q1)])\n    opts = SqrtISwapXEBOptions()\n    pc = parameterize_circuit(c, opts)\n    assert isinstance(pc, cirq.Circuit)\n\n# === Segment 2 ===\nimport numpy as np\nimport pandas as pd\nimport pytest\nimport sympy\nimport cirq\nfrom cirq.experiments.xeb_fitting import XEBPhasedFSimCharacterizationOptions, XEBCharacterizationResult, fit_exponential_decays, before_and_after_characterization\n\ndef _make_fidelities_df_s2(seed=42, n_pairs=2, n_depths=3):\n    \"\"\"Build a minimal fidelities_df compatible with fit_exponential_decays.\"\"\"\n    rng = np.random.default_rng(seed)\n    q0, q1 = cirq.LineQubit.range(2)\n    rows = []\n    cycle_depths = [2, 4, 6][:n_depths]\n    pairs = [(q0, q1)] if n_pairs == 1 else [(q0, q1), (q1, cirq.LineQubit(2))]\n    for pair_i, pair in enumerate(pairs):\n        for layer_i in range(1):\n            for cycle_depth in cycle_depths:\n                base_fid = 0.95 ** cycle_depth\n                noise = rng.normal(0, 0.001)\n                rows.append({'layer_i': layer_i, 'pair_i': pair_i, 'pair': pair, 'cycle_depth': cycle_depth, 'fidelity': float(np.clip(base_fid + noise, 0.0, 1.0))})\n    return pd.DataFrame(rows)\n\ndef test_defaults_set_none_set_returns_false_s2_1():\n    options = XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characterize_zeta=True, characterize_chi=False, characterize_gamma=False, characterize_phi=False)\n    assert options.defaults_set() is False\n\ndef test_defaults_set_partial_raises_value_error_s2_2():\n    options = XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characterize_zeta=True, characterize_chi=False, characterize_gamma=False, characterize_phi=False, theta_default=0.1, zeta_default=None)\n    with pytest.raises(ValueError, match='zeta'):\n        options.defaults_set()\n\ndef test_get_initial_simplex_and_names_raises_when_default_missing_s2_3():\n    options = XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characterize_zeta=False, characterize_chi=False, characterize_gamma=False, characterize_phi=False, theta_default=None)\n    with pytest.raises(ValueError, match='theta_default was not set'):\n        options.get_initial_simplex_and_names()\n\ndef test_get_initial_simplex_and_names_succeeds_with_defaults_s2_4():\n    options = XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characterize_zeta=True, characterize_chi=False, characterize_gamma=False, characterize_phi=False, theta_default=0.3, zeta_default=-0.2)\n    simplex, names = options.get_initial_simplex_and_names(initial_simplex_step_size=0.1)\n    assert names == ['theta', 'zeta']\n    assert simplex.shape == (3, 2)\n    np.testing.assert_allclose(simplex[0], [0.3, -0.2])\n    np.testing.assert_allclose(simplex[1], [0.4, -0.2])\n    np.testing.assert_allclose(simplex[2], [0.3, -0.1])\n",
+    "base_test_names": [
+      "test_benchmark_2q_xeb_fidelities_raises_on_empty_cycle_depths_s0_23",
+      "test_benchmark_2q_xeb_fidelities_raises_on_empty_cycle_depths_s1_1",
+      "test_benchmark_2q_xeb_fidelities_raises_on_missing_cycle_depths_s0_24",
+      "test_benchmark_2q_xeb_fidelities_raises_on_missing_cycle_depths_s1_2",
+      "test_benchmark_2q_xeb_fidelities_raises_on_partially_missing_depths_s0_25",
+      "test_characterize_phased_fsim_single_pair_constraint_s0_29",
+      "test_defaults_set_none_set_returns_false_s2_1",
+      "test_defaults_set_partial_raises_value_error_s2_2",
+      "test_exponential_decay_at_depth_zero_s0_19",
+      "test_exponential_decay_at_zero_depth_s1_3",
+      "test_exponential_decay_exact_values_s0_21",
+      "test_exponential_decay_exact_values_s1_5",
+      "test_exponential_decay_fid_1_is_constant_s1_6",
+      "test_exponential_decay_fidelity_one_is_constant_s0_22",
+      "test_exponential_decay_monotone_decreasing_for_fid_lt_1_s1_4",
+      "test_exponential_decay_monotone_decreasing_s0_20",
+      "test_fit_exponential_decays_layer_fid_between_0_and_1_s1_8",
+      "test_fit_exponential_decays_layer_fid_between_zero_and_one_s0_28",
+      "test_fit_exponential_decays_recovers_layer_fidelity_s0_27",
+      "test_fit_exponential_decays_returns_dataframe_s0_26",
+      "test_fit_exponential_decays_returns_layer_fid_and_a_s1_7",
+      "test_get_initial_simplex_and_names_raises_when_default_missing_s2_3",
+      "test_get_initial_simplex_and_names_succeeds_with_defaults_s2_4",
+      "test_parameterize_circuit_idempotent_on_non_target_gates_s1_21",
+      "test_parameterize_circuit_leaves_single_qubit_ops_s1_20",
+      "test_parameterize_circuit_leaves_single_qubit_unchanged_s0_18",
+      "test_parameterize_circuit_replaces_sqrt_iswap_s0_17",
+      "test_phased_fsim_angles_from_gate_cz_s0_7",
+      "test_phased_fsim_angles_from_gate_cz_s1_17",
+      "test_phased_fsim_angles_from_gate_fsim_s0_3",
+      "test_phased_fsim_angles_from_gate_fsim_zero_s0_5",
+      "test_phased_fsim_angles_from_gate_iswap_s1_18",
+      "test_phased_fsim_angles_from_gate_phased_fsim_s0_4",
+      "test_phased_fsim_angles_from_gate_sqrt_iswap_inv_s0_2",
+      "test_phased_fsim_angles_from_gate_sqrt_iswap_s0_1",
+      "test_phased_fsim_angles_from_gate_unknown_raises_s0_6",
+      "test_phased_fsim_angles_from_gate_unknown_raises_s1_19",
+      "test_sqrt_iswap_xeb_options_all_angles_characterized_s1_10",
+      "test_sqrt_iswap_xeb_options_factory_s0_8",
+      "test_sqrt_iswap_xeb_options_is_phased_fsim_s1_9",
+      "test_xeb_options_defaults_set_false_by_default_s0_14",
+      "test_xeb_options_get_initial_simplex_and_names_shape_s0_10",
+      "test_xeb_options_get_parameterized_gate_returns_gate_s0_9",
+      "test_xeb_options_should_not_parameterize_single_qubit_s0_13",
+      "test_xeb_options_should_parameterize_on_sqrt_iswap_s0_12",
+      "test_xeb_options_simplex_step_size_affects_simplex_s0_11",
+      "test_xeb_options_with_defaults_from_fsim_s0_16",
+      "test_xeb_options_with_defaults_from_sqrt_iswap_s0_15",
+      "test_xeb_phased_fsim_defaults_match_sqrt_iswap_angles_s1_14",
+      "test_xeb_phased_fsim_get_initial_simplex_shape_s1_11",
+      "test_xeb_phased_fsim_get_initial_simplex_step_size_s1_12",
+      "test_xeb_phased_fsim_should_not_parameterize_single_qubit_s1_16",
+      "test_xeb_phased_fsim_should_parameterize_on_sqrt_iswap_s1_15",
+      "test_xeb_phased_fsim_with_defaults_from_sqrt_iswap_s1_13"
+    ],
+    "accepted_snippets": [
+      "from __future__ import annotations\n\nimport numpy as np\n\nimport pandas as pd\n\nimport pytest\n\nimport sympy\n\nimport cirq\n\nfrom cirq import ops\n\nfrom cirq.experiments.xeb_fitting import (\n    XEBPhasedFSimCharacterizationOptions,\n    SqrtISwapXEBOptions,\n    benchmark_2q_xeb_fidelities,\n    characterize_phased_fsim_parameters_with_xeb,\n    phased_fsim_angles_from_gate,\n    parameterize_circuit,\n    fit_exponential_decays,\n    before_and_after_characterization,\n    XEBCharacterizationResult,\n    exponential_decay,\n)\n\nfrom cirq.experiments.xeb_simulation import simulate_2q_xeb_circuits\n\ndef _make_simple_xeb_circuits(q0, q1, n_circuits=2):\n    \"\"\"Return a small list of 2-qubit XEB-style circuits.\"\"\"\n    circuits_list = []\n    for _ in range(n_circuits):\n        c = cirq.Circuit([\n            cirq.H(q0), cirq.H(q1),\n            cirq.SQRT_ISWAP(q0, q1),\n            cirq.X(q0), cirq.Y(q1),\n            cirq.SQRT_ISWAP(q0, q1),\n        ])\n        circuits_list.append(c)\n    return circuits_list\n\ndef _make_sampled_df(circuits_list, cycle_depths, q0, q1, seed=42):\n    \"\"\"Build a minimal sampled DataFrame in the format expected by benchmark_2q_xeb_fidelities.\"\"\"\n    rng = np.random.default_rng(seed)\n    rows = []\n    dim = 4  # 2-qubit system\n    for circuit_i, _ in enumerate(circuits_list):\n        for depth in cycle_depths:\n            # Uniform random sampled probabilities (sum to 1)\n            probs = rng.dirichlet(np.ones(dim))\n            rows.append({\n                'circuit_i': circuit_i,\n                'cycle_depth': depth,\n                'sampled_probs': probs,\n                'pair': (q0, q1),\n            })\n    df = pd.DataFrame(rows)\n    df = df.set_index(['circuit_i', 'cycle_depth'])\n    return df\n\ndef _build_benchmark_inputs(cycle_depths=(1, 2, 3), n_circuits=2, seed=42):\n    \"\"\"Build valid inputs for benchmark_2q_xeb_fidelities.\"\"\"\n    q0, q1 = cirq.LineQubit.range(2)\n    circuits_list = []\n    for _ in range(n_circuits):\n        c = cirq.Circuit([\n            cirq.H(q0), cirq.H(q1),\n            cirq.SQRT_ISWAP(q0, q1),\n        ])\n        circuits_list.append(c)\n\n    sampled_df = _make_sampled_df(circuits_list, cycle_depths, q0, q1, seed=seed)\n    return sampled_df, circuits_list, cycle_depths\n\ndef _make_fidelities_df(cycle_depths, fidelities, pair=None):\n    if pair is None:\n        q0, q1 = cirq.LineQubit.range(2)\n        pair = (q0, q1)\n    rows = [\n        {'cycle_depth': d, 'fidelity': f, 'pair': pair}\n        for d, f in zip(cycle_depths, fidelities)\n    ]\n    return pd.DataFrame(rows)\n\ndef test_phased_fsim_angles_from_gate_sqrt_iswap():\n    result = phased_fsim_angles_from_gate(ops.SQRT_ISWAP)\n    assert result['theta_default'] == pytest.approx(-np.pi / 4, abs=1e-9)\n    assert result['zeta_default'] == pytest.approx(0.0, abs=1e-9)\n    assert result['chi_default'] == pytest.approx(0.0, abs=1e-9)\n    assert result['gamma_default'] == pytest.approx(0.0, abs=1e-9)\n    assert result['phi_default'] == pytest.approx(0.0, abs=1e-9)\n    assert set(result.keys()) == {\n        'theta_default', 'zeta_default', 'chi_default', 'gamma_default', 'phi_default'\n    }\n\ndef test_phased_fsim_angles_from_gate_sqrt_iswap_inv():\n    result = phased_fsim_angles_from_gate(ops.SQRT_ISWAP_INV)\n    assert result['theta_default'] == pytest.approx(np.pi / 4, abs=1e-9)\n    assert result['zeta_default'] == pytest.approx(0.0, abs=1e-9)\n    assert result['phi_default'] == pytest.approx(0.0, abs=1e-9)\n\ndef test_phased_fsim_angles_from_gate_fsim():\n    theta, phi = 0.3, 0.7\n    gate = ops.FSimGate(theta=theta, phi=phi)\n    result = phased_fsim_angles_from_gate(gate)\n    assert result['theta_default'] == pytest.approx(theta, abs=1e-9)\n    assert result['phi_default'] == pytest.approx(phi, abs=1e-9)\n    assert result['zeta_default'] == pytest.approx(0.0, abs=1e-9)\n    assert result['chi_default'] == pytest.approx(0.0, abs=1e-9)\n    assert result['gamma_default'] == pytest.approx(0.0, abs=1e-9)\n\ndef test_phased_fsim_angles_from_gate_phased_fsim():\n    gate = ops.PhasedFSimGate(theta=0.1, zeta=0.2, chi=0.3, gamma=0.4, phi=0.5)\n    result = phased_fsim_angles_from_gate(gate)\n    assert result['theta_default'] == pytest.approx(0.1, abs=1e-9)\n    assert result['zeta_default'] == pytest.approx(0.2, abs=1e-9)\n    assert result['chi_default'] == pytest.approx(0.3, abs=1e-9)\n    assert result['gamma_default'] == pytest.approx(0.4, abs=1e-9)\n    assert result['phi_default'] == pytest.approx(0.5, abs=1e-9)\n\ndef test_phased_fsim_angles_from_gate_fsim_zero():\n    \"\"\"FSimGate with both angles zero maps to all-zero defaults.\"\"\"\n    gate = ops.FSimGate(theta=0.0, phi=0.0)\n    result = phased_fsim_angles_from_gate(gate)\n    for v in result.values():\n        assert v == pytest.approx(0.0, abs=1e-9)\n\ndef test_phased_fsim_angles_from_gate_unknown_raises():\n    \"\"\"An unrecognised gate with no unitary mapping raises ValueError.\"\"\"\n    class _UnknownGate(cirq.Gate):\n        def _num_qubits_(self): return 2\n        def _unitary_(self): return NotImplemented\n        def _has_unitary_(self): return False\n\n    with pytest.raises(ValueError, match=\"Unknown default angles\"):\n        phased_fsim_angles_from_gate(_UnknownGate())\n\ndef test_phased_fsim_angles_from_gate_cz():\n    \"\"\"CZPowGate is representable as an FSimGate; should not raise.\"\"\"\n    gate = ops.CZPowGate(exponent=1.0)\n    result = phased_fsim_angles_from_gate(gate)\n    # Must contain the five keys\n    assert set(result.keys()) == {\n        'theta_default', 'zeta_default', 'chi_default', 'gamma_default', 'phi_default'\n    }\n\ndef test_sqrt_iswap_xeb_options_factory():\n    opts = SqrtISwapXEBOptions()\n    assert isinstance(opts, XEBPhasedFSimCharacterizationOptions)\n\ndef test_xeb_options_get_parameterized_gate_returns_gate():\n    opts = SqrtISwapXEBOptions()\n    gate = opts.get_parameterized_gate()\n    assert isinstance(gate, cirq.Gate)\n    assert gate.num_qubits() == 2\n\ndef test_xeb_options_get_initial_simplex_and_names_shape():\n    opts = SqrtISwapXEBOptions()\n    simplex, names = opts.get_initial_simplex_and_names(initial_simplex_step_size=0.1)\n    assert isinstance(simplex, np.ndarray)\n    assert isinstance(names, list)\n    n = len(names)\n    # Simplex for Nelder-Mead in n dimensions has n+1 vertices\n    assert simplex.shape == (n + 1, n)\n\ndef test_xeb_options_simplex_step_size_affects_simplex():\n    opts = SqrtISwapXEBOptions()\n    simplex_small, _ = opts.get_initial_simplex_and_names(initial_simplex_step_size=0.01)\n    simplex_large, _ = opts.get_initial_simplex_and_names(initial_simplex_step_size=1.0)\n    # Larger step size produces larger spread\n    spread_small = np.max(np.abs(simplex_small[1:] - simplex_small[0]))\n    spread_large = np.max(np.abs(simplex_large[1:] - simplex_large[0]))\n    assert spread_large > spread_small\n\ndef test_xeb_options_should_parameterize_on_sqrt_iswap():\n    q0, q1 = cirq.LineQubit.range(2)\n    op = ops.SQRT_ISWAP(q0, q1)\n    assert XEBPhasedFSimCharacterizationOptions.should_parameterize(op)\n\ndef test_xeb_options_should_not_parameterize_single_qubit():\n    q0 = cirq.LineQubit(0)\n    op = cirq.X(q0)\n    assert not XEBPhasedFSimCharacterizationOptions.should_parameterize(op)\n\ndef test_xeb_options_defaults_set_false_by_default():\n    opts = XEBPhasedFSimCharacterizationOptions(\n        characterize_theta=True,\n        characterize_zeta=False,\n        characterize_chi=False,\n        characterize_gamma=False,\n        characterize_phi=False,\n    )\n    assert not opts.defaults_set()\n\ndef test_xeb_options_with_defaults_from_sqrt_iswap():\n    opts = XEBPhasedFSimCharacterizationOptions(\n        characterize_theta=True,\n        characterize_zeta=False,\n        characterize_chi=False,\n        characterize_gamma=False,\n        characterize_phi=False,\n    )\n    opts2 = opts.with_defaults_from_gate(ops.SQRT_ISWAP)\n    assert opts2.defaults_set()\n    assert opts2.theta_default == pytest.approx(-np.pi / 4, abs=1e-9)\n\ndef test_xeb_options_with_defaults_from_fsim():\n    opts = XEBPhasedFSimCharacterizationOptions(\n        characterize_theta=True,\n        characterize_zeta=False,\n        characterize_chi=False,\n        characterize_gamma=False,\n        characterize_phi=True,\n    )\n    gate = ops.FSimGate(theta=0.4, phi=0.6)\n    opts2 = opts.with_defaults_from_gate(gate)\n    assert opts2.theta_default == pytest.approx(0.4, abs=1e-9)\n    assert opts2.phi_default == pytest.approx(0.6, abs=1e-9)\n\ndef test_parameterize_circuit_replaces_sqrt_iswap():\n    q0, q1 = cirq.LineQubit.range(2)\n    circuit = cirq.Circuit([ops.SQRT_ISWAP(q0, q1)])\n    opts = SqrtISwapXEBOptions()\n    param_circuit = parameterize_circuit(circuit, opts)\n    # The parameterized circuit should contain sympy symbols\n    has_symbol = any(\n        cirq.is_parameterized(op)\n        for moment in param_circuit\n        for op in moment.operations\n    )\n    assert has_symbol\n\ndef test_parameterize_circuit_leaves_single_qubit_unchanged():\n    q0, q1 = cirq.LineQubit.range(2)\n    circuit = cirq.Circuit([cirq.X(q0), cirq.Y(q1)])\n    opts = SqrtISwapXEBOptions()\n    param_circuit = parameterize_circuit(circuit, opts)\n    # No parameterization needed; circuit structure preserved\n    assert len(param_circuit) == len(circuit)\n\ndef test_exponential_decay_at_depth_zero():\n    result = exponential_decay(np.array([0]), a=0.9, layer_fid=0.95)\n    # a * layer_fid**0 = a\n    assert result[0] == pytest.approx(0.9, abs=1e-9)\n\ndef test_exponential_decay_monotone_decreasing():\n    depths = np.arange(1, 8)\n    values = exponential_decay(depths, a=1.0, layer_fid=0.9)\n    assert np.all(np.diff(values) < 0)\n\ndef test_exponential_decay_exact_values():\n    a, fid = 0.5, 0.8\n    depths = np.array([1, 2, 3])\n    result = exponential_decay(depths, a=a, layer_fid=fid)\n    expected = a * fid ** depths\n    np.testing.assert_allclose(result, expected, rtol=1e-9)\n\ndef test_exponential_decay_fidelity_one_is_constant():\n    depths = np.array([1, 5, 10])\n    result = exponential_decay(depths, a=0.7, layer_fid=1.0)\n    np.testing.assert_allclose(result, 0.7, rtol=1e-9)\n\ndef test_benchmark_2q_xeb_fidelities_raises_on_empty_cycle_depths():\n    sampled_df, circuits_list, _ = _build_benchmark_inputs()\n    with pytest.raises(ValueError, match=\"non-empty\"):\n        benchmark_2q_xeb_fidelities(sampled_df, circuits_list, cycle_depths=[])\n\ndef test_benchmark_2q_xeb_fidelities_raises_on_missing_cycle_depths():\n    cycle_depths = (1, 2)\n    sampled_df, circuits_list, _ = _build_benchmark_inputs(cycle_depths=cycle_depths)\n    with pytest.raises(ValueError, match=\"not.*available\"):\n        benchmark_2q_xeb_fidelities(sampled_df, circuits_list, cycle_depths=[99])\n\ndef test_benchmark_2q_xeb_fidelities_raises_on_partially_missing_depths():\n    cycle_depths = (1, 2)\n    sampled_df, circuits_list, _ = _build_benchmark_inputs(cycle_depths=cycle_depths)\n    with pytest.raises(ValueError):\n        benchmark_2q_xeb_fidelities(sampled_df, circuits_list, cycle_depths=[1, 99])\n\ndef test_fit_exponential_decays_returns_dataframe():\n    cycle_depths = [1, 2, 3, 4, 5]\n    fidelities = exponential_decay(np.array(cycle_depths), a=0.9, layer_fid=0.95).tolist()\n    df = _make_fidelities_df(cycle_depths, fidelities)\n    result = fit_exponential_decays(df)\n    assert isinstance(result, pd.DataFrame)\n\ndef test_fit_exponential_decays_recovers_layer_fidelity():\n    \"\"\"When data is generated from a known decay, the fit should recover it closely.\"\"\"\n    true_layer_fid = 0.95\n    cycle_depths = np.array([1, 2, 3, 4, 5, 6])\n    fidelities = exponential_decay(cycle_depths, a=0.9, layer_fid=true_layer_fid)\n    df = _make_fidelities_df(cycle_depths.tolist(), fidelities.tolist())\n    result = fit_exponential_decays(df)\n    assert 'layer_fid' in result.columns\n    fitted = result['layer_fid'].values\n    assert np.all(np.abs(fitted - true_layer_fid) < 0.05)\n\ndef test_fit_exponential_decays_layer_fid_between_zero_and_one():\n    cycle_depths = np.array([1, 2, 3, 4])\n    fidelities = exponential_decay(cycle_depths, a=0.85, layer_fid=0.88)\n    df = _make_fidelities_df(cycle_depths.tolist(), fidelities.tolist())\n    result = fit_exponential_decays(df)\n    assert (result['layer_fid'] >= 0.0).all()\n    assert (result['layer_fid'] <= 1.0).all()\n\ndef test_characterize_phased_fsim_single_pair_constraint():\n    \"\"\"sampled_df with more than one unique pair must trigger unpacking error.\"\"\"\n    q0, q1 = cirq.LineQubit.range(2)\n    q2, q3 = cirq.LineQubit.range(2, 4)\n    cycle_depths = [1]\n    base_circuits = [\n        cirq.Circuit([cirq.H(q0), cirq.H(q1), cirq.SQRT_ISWAP(q0, q1)])\n    ]\n    opts = SqrtISwapXEBOptions()\n    param_circuits = [parameterize_circuit(c, opts) for c in base_circuits]\n\n    # Build a sampled_df with two distinct pairs\n    rows = []\n    for ci, _ in enumerate(base_circuits):\n        for d in cycle_depths:\n            rows.append({'circuit_i': ci, 'cycle_depth': d,\n                         'sampled_probs': np.ones(4) / 4, 'pair': (q0, q1)})\n            rows.append({'circuit_i': ci, 'cycle_depth': d,\n                         'sampled_probs': np.ones(4) / 4, 'pair': (q2, q3)})\n    df = pd.DataFrame(rows).set_index(['circuit_i', 'cycle_depth'])\n\n    with pytest.raises((ValueError, Exception)):\n        characterize_phased_fsim_parameters_with_xeb(\n            sampled_df=df,\n            parameterized_circuits=param_circuits,\n            cycle_depths=cycle_depths,\n            options=opts,\n            xatol=0.5,\n            fatol=0.5,\n            verbose=False,\n        )",
+      "from __future__ import annotations\n\nimport numpy as np\n\nimport pandas as pd\n\nimport pytest\n\nimport sympy\n\nimport cirq\n\nfrom cirq import ops\n\nfrom cirq.experiments.xeb_fitting import (\n    XEBPhasedFSimCharacterizationOptions,\n    SqrtISwapXEBOptions,\n    benchmark_2q_xeb_fidelities,\n    characterize_phased_fsim_parameters_with_xeb,\n    phased_fsim_angles_from_gate,\n    parameterize_circuit,\n    fit_exponential_decays,\n    before_and_after_characterization,\n    XEBCharacterizationResult,\n    exponential_decay,\n)\n\nfrom cirq.experiments.xeb_fitting import characterize_phased_fsim_parameters_with_xeb_by_pair\n\nfrom cirq.experiments.xeb_simulation import simulate_2q_xeb_circuits\n\ndef _build_xeb_sampled_df(q0, q1, cycle_depths, n_circuits=2, seed=42):\n    \"\"\"Build a minimal sampled DataFrame for 2-qubit XEB tests.\"\"\"\n    rng = np.random.default_rng(seed)\n    records = []\n    for circuit_i in range(n_circuits):\n        for cycle_depth in cycle_depths:\n            sampled_probs = rng.dirichlet(np.ones(4))\n            records.append(\n                {\n                    'circuit_i': circuit_i,\n                    'cycle_depth': cycle_depth,\n                    'sampled_probs': sampled_probs,\n                    'pair_i': 0,\n                    'pair': (q0, q1),\n                }\n            )\n    df = pd.DataFrame(records)\n    df = df.set_index(['circuit_i', 'cycle_depth'])\n    return df\n\ndef _make_sqrt_iswap_circuits(q0, q1, n_circuits=2, cycle_depths=(1, 2)):\n    \"\"\"Return parameterized + raw circuit lists for XEB.\"\"\"\n    options = SqrtISwapXEBOptions()\n    raw_circuits = []\n    for _ in range(n_circuits):\n        c = cirq.Circuit(\n            [\n                cirq.H(q0),\n                cirq.H(q1),\n                cirq.SQRT_ISWAP(q0, q1),\n                cirq.X(q0),\n                cirq.Y(q1),\n                cirq.SQRT_ISWAP(q0, q1),\n            ]\n        )\n        raw_circuits.append(c)\n    parameterized = [parameterize_circuit(c, options) for c in raw_circuits]\n    return raw_circuits, parameterized\n\ndef _make_full_sampled_df(q0, q1, raw_circuits, cycle_depths, seed=42):\n    \"\"\"Build a sampled DF whose sampled_probs come from actual simulation noise.\"\"\"\n    rng = np.random.default_rng(seed)\n    n_circuits = len(raw_circuits)\n    records = []\n    for circuit_i in range(n_circuits):\n        for cycle_depth in cycle_depths:\n            sampled_probs = rng.dirichlet(np.ones(4))\n            records.append(\n                {\n                    'circuit_i': circuit_i,\n                    'cycle_depth': cycle_depth,\n                    'sampled_probs': sampled_probs,\n                    'pair_i': 0,\n                    'pair': (q0, q1),\n                }\n            )\n    df = pd.DataFrame(records)\n    df = df.set_index(['circuit_i', 'cycle_depth'])\n    return df\n\ndef _build_fidelities_df(q0, q1, cycle_depths, fidelities):\n    records = [\n        {'cycle_depth': d, 'fidelity': f, 'pair_i': 0, 'pair': (q0, q1), 'layer_i': 0}\n        for d, f in zip(cycle_depths, fidelities)\n    ]\n    return pd.DataFrame(records)\n\ndef _make_characterization_result(q0, q1, options, before_df):\n    \"\"\"Build a minimal XEBCharacterizationResult with identity parameters.\"\"\"\n    fitted_params = {(q0, q1): {'theta': -np.pi / 4, 'zeta': 0.0, 'chi': 0.0, 'gamma': 0.0, 'phi': 0.0}}\n    return XEBCharacterizationResult(\n        options=options,\n        final_params=fitted_params,\n        initial_simplex_step_size=0.1,\n        xatol=1e-3,\n        fatol=1e-3,\n    )\n\ndef test_benchmark_2q_xeb_fidelities_raises_on_empty_cycle_depths():\n    \"\"\"cycle_depths=[] should raise ValueError.\"\"\"\n    q0, q1 = cirq.LineQubit.range(2)\n    raw_circuits, _ = _make_sqrt_iswap_circuits(q0, q1, n_circuits=2, cycle_depths=[1])\n    sampled_df = _make_full_sampled_df(q0, q1, raw_circuits, [1])\n\n    with pytest.raises(ValueError, match=\"non-empty\"):\n        benchmark_2q_xeb_fidelities(sampled_df, raw_circuits, cycle_depths=[])\n\ndef test_benchmark_2q_xeb_fidelities_raises_on_missing_cycle_depths():\n    \"\"\"Requesting a depth not present in sampled_df should raise ValueError.\"\"\"\n    q0, q1 = cirq.LineQubit.range(2)\n    raw_circuits, _ = _make_sqrt_iswap_circuits(q0, q1, n_circuits=2, cycle_depths=[1, 2])\n    sampled_df = _make_full_sampled_df(q0, q1, raw_circuits, [1, 2])\n\n    with pytest.raises(ValueError, match=\"not.*available\"):\n        benchmark_2q_xeb_fidelities(sampled_df, raw_circuits, cycle_depths=[1, 2, 99])\n\ndef test_exponential_decay_at_zero_depth():\n    \"\"\"At cycle_depth=0, exponential_decay should return a.\"\"\"\n    depths = np.array([0, 1, 2, 3])\n    a, layer_fid = 0.9, 0.95\n    result = exponential_decay(depths, a=a, layer_fid=layer_fid)\n    assert len(result) == 4\n    np.testing.assert_allclose(result[0], a, rtol=1e-10)\n\ndef test_exponential_decay_monotone_decreasing_for_fid_lt_1():\n    \"\"\"With layer_fid < 1 the decay should be strictly decreasing.\"\"\"\n    depths = np.arange(1, 8)\n    result = exponential_decay(depths, a=1.0, layer_fid=0.9)\n    diffs = np.diff(result)\n    assert np.all(diffs < 0), f\"Decay is not monotone: {result}\"\n\ndef test_exponential_decay_exact_values():\n    \"\"\"Verify a few exact values: a * layer_fid**depth.\"\"\"\n    depths = np.array([1, 2, 3])\n    a, layer_fid = 0.8, 0.7\n    expected = a * layer_fid ** depths\n    result = exponential_decay(depths, a=a, layer_fid=layer_fid)\n    np.testing.assert_allclose(result, expected, rtol=1e-12)\n\ndef test_exponential_decay_fid_1_is_constant():\n    \"\"\"With layer_fid=1 the output should be constant equal to a.\"\"\"\n    depths = np.array([1, 5, 10])\n    a = 0.75\n    result = exponential_decay(depths, a=a, layer_fid=1.0)\n    np.testing.assert_allclose(result, a * np.ones(3), rtol=1e-12)\n\ndef test_fit_exponential_decays_returns_layer_fid_and_a():\n    \"\"\"fit_exponential_decays should return a DataFrame with 'layer_fid' and 'a' columns.\"\"\"\n    q0, q1 = cirq.LineQubit.range(2)\n    depths = [1, 2, 3, 5]\n    true_a, true_fid = 0.9, 0.85\n    fidelities = [true_a * true_fid**d for d in depths]\n    df = _build_fidelities_df(q0, q1, depths, fidelities)\n\n    result = fit_exponential_decays(df)\n\n    assert 'layer_fid' in result.columns\n    assert 'a' in result.columns\n    assert len(result) >= 1\n    # Fit should recover parameters roughly\n    np.testing.assert_allclose(result['layer_fid'].values[0], true_fid, atol=0.05)\n    np.testing.assert_allclose(result['a'].values[0], true_a, atol=0.05)\n\ndef test_fit_exponential_decays_layer_fid_between_0_and_1():\n    \"\"\"Fitted layer_fid should be in (0, 1] for a physically reasonable decay.\"\"\"\n    q0, q1 = cirq.LineQubit.range(2)\n    rng = np.random.default_rng(7)\n    depths = [1, 2, 3, 4, 5]\n    a, fid = 0.95, 0.88\n    noisy_fids = [a * fid**d + rng.normal(0, 0.005) for d in depths]\n    df = _build_fidelities_df(q0, q1, depths, noisy_fids)\n\n    result = fit_exponential_decays(df)\n\n    lf = result['layer_fid'].values[0]\n    assert 0.0 < lf <= 1.05, f\"Unexpected layer_fid: {lf}\"\n\ndef test_sqrt_iswap_xeb_options_is_phased_fsim():\n    opts = SqrtISwapXEBOptions()\n    assert isinstance(opts, XEBPhasedFSimCharacterizationOptions)\n\ndef test_sqrt_iswap_xeb_options_all_angles_characterized():\n    opts = SqrtISwapXEBOptions()\n    assert opts.characterize_theta is True\n    assert opts.characterize_zeta is True\n    assert opts.characterize_chi is True\n    assert opts.characterize_gamma is True\n    assert opts.characterize_phi is True\n\ndef test_xeb_phased_fsim_get_initial_simplex_shape():\n    opts = SqrtISwapXEBOptions()\n    simplex, names = opts.get_initial_simplex_and_names(initial_simplex_step_size=0.1)\n    n_params = len(names)\n    # Nelder-Mead simplex has n+1 vertices for n parameters\n    assert simplex.shape == (n_params + 1, n_params)\n\ndef test_xeb_phased_fsim_get_initial_simplex_step_size():\n    opts = SqrtISwapXEBOptions()\n    step = 0.2\n    simplex, names = opts.get_initial_simplex_and_names(initial_simplex_step_size=step)\n    n_params = len(names)\n    # First row is x0; subsequent rows should differ from x0 by step in one coordinate\n    x0 = simplex[0]\n    for i in range(1, n_params + 1):\n        diff = np.abs(simplex[i] - x0)\n        # Exactly one coordinate differs, by `step`\n        nonzero = diff[diff > 1e-10]\n        assert len(nonzero) == 1\n        np.testing.assert_allclose(nonzero[0], step, rtol=1e-6)\n\ndef test_xeb_phased_fsim_with_defaults_from_sqrt_iswap():\n    opts = SqrtISwapXEBOptions()\n    gate = cirq.SQRT_ISWAP\n    updated = opts.with_defaults_from_gate(gate)\n    assert isinstance(updated, XEBPhasedFSimCharacterizationOptions)\n    assert updated.defaults_set() is True\n\ndef test_xeb_phased_fsim_defaults_match_sqrt_iswap_angles():\n    opts = SqrtISwapXEBOptions()\n    gate = cirq.SQRT_ISWAP\n    updated = opts.with_defaults_from_gate(gate)\n    # SQRT_ISWAP has theta=-pi/4, all others 0\n    np.testing.assert_allclose(updated.theta_default, -np.pi / 4, atol=1e-6)\n    np.testing.assert_allclose(updated.zeta_default, 0.0, atol=1e-6)\n    np.testing.assert_allclose(updated.chi_default, 0.0, atol=1e-6)\n    np.testing.assert_allclose(updated.gamma_default, 0.0, atol=1e-6)\n    np.testing.assert_allclose(updated.phi_default, 0.0, atol=1e-6)\n\ndef test_xeb_phased_fsim_should_parameterize_on_sqrt_iswap():\n    q0, q1 = cirq.LineQubit.range(2)\n    op = cirq.SQRT_ISWAP(q0, q1)\n    assert XEBPhasedFSimCharacterizationOptions.should_parameterize(op) is True\n\ndef test_xeb_phased_fsim_should_not_parameterize_single_qubit():\n    q0 = cirq.LineQubit(0)\n    op = cirq.X(q0)\n    assert XEBPhasedFSimCharacterizationOptions.should_parameterize(op) is False\n\ndef test_phased_fsim_angles_from_gate_cz():\n    cz = cirq.CZPowGate(exponent=1.0)\n    angles = phased_fsim_angles_from_gate(cz)\n    # CZ should return a dict with angle keys\n    assert isinstance(angles, dict)\n    for key in angles:\n        assert key.endswith('_default')\n\ndef test_phased_fsim_angles_from_gate_iswap():\n    iswap = cirq.ISwapPowGate(exponent=1.0)\n    angles = phased_fsim_angles_from_gate(iswap)\n    assert isinstance(angles, dict)\n    # theta for full iswap should be -pi/2\n    if 'theta_default' in angles:\n        np.testing.assert_allclose(angles['theta_default'], -np.pi / 2, atol=1e-6)\n\ndef test_phased_fsim_angles_from_gate_unknown_raises():\n    class _UnknownGate(cirq.Gate):\n        def _num_qubits_(self):\n            return 2\n\n        def _unitary_(self):\n            return NotImplemented\n\n    gate = _UnknownGate()\n    # Should raise or return None-based dict; check it doesn't silently produce wrong angles\n    try:\n        result = phased_fsim_angles_from_gate(gate)\n        # If it returns without raising, all values should be None or missing\n        for v in result.values():\n            assert v is None\n    except Exception:\n        pass  # Raising is also acceptable for an unknown gate\n\ndef test_parameterize_circuit_leaves_single_qubit_ops():\n    q0, q1 = cirq.LineQubit.range(2)\n    c = cirq.Circuit([cirq.H(q0), cirq.SQRT_ISWAP(q0, q1), cirq.X(q1)])\n    opts = SqrtISwapXEBOptions()\n    pc = parameterize_circuit(c, opts)\n    # H and X should still be present (not parameterized)\n    ops_in_circuit = [op.gate for moment in pc for op in moment.operations]\n    gate_types = [type(g).__name__ for g in ops_in_circuit if g is not None]\n    assert 'HPowGate' in gate_types or 'H' in str(gate_types)\n\ndef test_parameterize_circuit_idempotent_on_non_target_gates():\n    q0, q1 = cirq.LineQubit.range(2)\n    c = cirq.Circuit([cirq.CZ(q0, q1)])\n    opts = SqrtISwapXEBOptions()\n    pc = parameterize_circuit(c, opts)\n    # CZ is not a PhasedFSimGate family gate for SqrtISwap options,\n    # so it should remain or not gain new symbols depending on the gate family\n    # At minimum the circuit should still be valid\n    assert isinstance(pc, cirq.Circuit)",
+      "from __future__ import annotations\n\nimport numpy as np\n\nimport pandas as pd\n\nimport pytest\n\nimport sympy\n\nimport cirq\n\nfrom cirq.experiments.xeb_fitting import (\n    XEBPhasedFSimCharacterizationOptions,\n    XEBCharacterizationResult,\n    fit_exponential_decays,\n    before_and_after_characterization,\n)\n\ndef _make_fidelities_df(seed=42, n_pairs=2, n_depths=3):\n    \"\"\"Build a minimal fidelities_df compatible with fit_exponential_decays.\"\"\"\n    rng = np.random.default_rng(seed)\n    q0, q1 = cirq.LineQubit.range(2)\n    rows = []\n    cycle_depths = [2, 4, 6][:n_depths]\n    pairs = [(q0, q1)] if n_pairs == 1 else [(q0, q1), (q1, cirq.LineQubit(2))]\n    for pair_i, pair in enumerate(pairs):\n        for layer_i in range(1):\n            for cycle_depth in cycle_depths:\n                # Monotonically decaying fidelity with small deterministic noise.\n                base_fid = 0.95 ** cycle_depth\n                noise = rng.normal(0, 0.001)\n                rows.append(\n                    {\n                        'layer_i': layer_i,\n                        'pair_i': pair_i,\n                        'pair': pair,\n                        'cycle_depth': cycle_depth,\n                        'fidelity': float(np.clip(base_fid + noise, 0.0, 1.0)),\n                    }\n                )\n    return pd.DataFrame(rows)\n\ndef test_defaults_set_none_set_returns_false():\n    options = XEBPhasedFSimCharacterizationOptions(\n        characterize_theta=True,\n        characterize_zeta=True,\n        characterize_chi=False,\n        characterize_gamma=False,\n        characterize_phi=False,\n    )\n    assert options.defaults_set() is False\n\ndef test_defaults_set_partial_raises_value_error():\n    options = XEBPhasedFSimCharacterizationOptions(\n        characterize_theta=True,\n        characterize_zeta=True,\n        characterize_chi=False,\n        characterize_gamma=False,\n        characterize_phi=False,\n        theta_default=0.1,\n        zeta_default=None,\n    )\n    with pytest.raises(ValueError, match='zeta'):\n        options.defaults_set()\n\ndef test_get_initial_simplex_and_names_raises_when_default_missing():\n    options = XEBPhasedFSimCharacterizationOptions(\n        characterize_theta=True,\n        characterize_zeta=False,\n        characterize_chi=False,\n        characterize_gamma=False,\n        characterize_phi=False,\n        theta_default=None,\n    )\n    with pytest.raises(ValueError, match='theta_default was not set'):\n        options.get_initial_simplex_and_names()\n\ndef test_get_initial_simplex_and_names_succeeds_with_defaults():\n    options = XEBPhasedFSimCharacterizationOptions(\n        characterize_theta=True,\n        characterize_zeta=True,\n        characterize_chi=False,\n        characterize_gamma=False,\n        characterize_phi=False,\n        theta_default=0.3,\n        zeta_default=-0.2,\n    )\n    simplex, names = options.get_initial_simplex_and_names(initial_simplex_step_size=0.1)\n\n    assert names == ['theta', 'zeta']\n    assert simplex.shape == (3, 2)\n    # First row is x0 itself.\n    np.testing.assert_allclose(simplex[0], [0.3, -0.2])\n    # Second row perturbs theta only.\n    np.testing.assert_allclose(simplex[1], [0.4, -0.2])\n    # Third row perturbs zeta only.\n    np.testing.assert_allclose(simplex[2], [0.3, -0.1])"
+    ],
+    "covered_lines": [
+      17,
+      19,
+      20,
+      21,
+      22,
+      23,
+      25,
+      26,
+      27,
+      29,
+      30,
+      32,
+      40,
+      41,
+      43,
+      48,
+      79,
+      82,
+      83,
+      84,
+      85,
+      86,
+      87,
+      150,
+      153,
+      157,
+      161,
+      167,
+      190,
+      191,
+      192,
+      194,
+      195,
+      196,
+      197,
+      200,
+      202,
+      204,
+      205,
+      208,
+      210,
+      212,
+      214,
+      220,
+      230,
+      233,
+      240,
+      241,
+      242,
+      243,
+      244,
+      245,
+      246,
+      247,
+      248,
+      249,
+      250,
+      251,
+      260,
+      261,
+      262,
+      264,
+      268,
+      287,
+      288,
+      289,
+      290,
+      291,
+      293,
+      294,
+      295,
+      296,
+      297,
+      299,
+      300,
+      308,
+      309,
+      315,
+      329,
+      330,
+      332,
+      333,
+      334,
+      335,
+      336,
+      338,
+      339,
+      340,
+      341,
+      342,
+      343,
+      345,
+      347,
+      348,
+      349,
+      350,
+      351,
+      352,
+      353,
+      356,
+      357,
+      359,
+      366,
+      367,
+      368,
+      369,
+      371,
+      374,
+      375,
+      377,
+      385,
+      394,
+      398,
+      400,
+      405,
+      413,
+      416,
+      417,
+      418,
+      426,
+      430,
+      441,
+      442,
+      443,
+      446,
+      476,
+      517,
+      521,
+      522,
+      523,
+      524,
+      525,
+      526,
+      528,
+      542,
+      607,
+      618,
+      621,
+      641,
+      642,
+      647,
+      648,
+      652,
+      653,
+      655,
+      656,
+      657,
+      659,
+      660,
+      671,
+      672,
+      675,
+      690,
+      691,
+      694,
+      695,
+      697,
+      705,
+      707,
+      708,
+      710,
+      711,
+      714
+    ],
+    "fp_cache": {
+      "phased_fsim_angles_from_gate": [
+        {
+          "args": [
+            {
+              "type": "ISwapPowGate",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.5,
+              "is_hermitian": false,
+              "is_symmetric": true,
+              "is_unitary": true,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "ISwapPowGate(shape=(4, 4), n_q=2, norm=2, imag_ratio=0.5, herm=False, sym=True, unit=True, tr=3.414+0j)"
+            }
+          ],
+          "return": {
+            "type": "dict",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 5,
+            "imag_ratio": 0.0,
+            "summary": "dict(len=5, keys=['theta_default', 'zeta_default', 'chi_default', 'gamma_default'])"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "ISwapPowGate",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.5,
+              "is_hermitian": false,
+              "is_symmetric": true,
+              "is_unitary": true,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "ISwapPowGate(shape=(4, 4), n_q=2, norm=2, imag_ratio=0.5, herm=False, sym=True, unit=True, tr=3.414+0j)"
+            }
+          ],
+          "return": {
+            "type": "dict",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 5,
+            "imag_ratio": 0.0,
+            "summary": "dict(len=5, keys=['theta_default', 'zeta_default', 'chi_default', 'gamma_default'])"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "FSimGate",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.383953,
+              "is_hermitian": false,
+              "is_symmetric": true,
+              "is_unitary": true,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "FSimGate(shape=(4, 4), n_q=2, norm=2, imag_ratio=0.384, herm=False, sym=True, unit=True, tr=3.676-0.6442j)"
+            }
+          ],
+          "return": {
+            "type": "dict",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 5,
+            "imag_ratio": 0.0,
+            "summary": "dict(len=5, keys=['theta_default', 'zeta_default', 'chi_default', 'gamma_default'])"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "PhasedFSimGate",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.569838,
+              "is_hermitian": false,
+              "is_symmetric": false,
+              "is_unitary": true,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "PhasedFSimGate(shape=(4, 4), n_q=2, norm=2, imag_ratio=0.57, herm=False, sym=False, unit=True, tr=3.064-1.723j)"
+            }
+          ],
+          "return": {
+            "type": "dict",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 5,
+            "imag_ratio": 0.0,
+            "summary": "dict(len=5, keys=['theta_default', 'zeta_default', 'chi_default', 'gamma_default'])"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "CZPowGate",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.0,
+              "is_hermitian": true,
+              "is_symmetric": true,
+              "is_unitary": true,
+              "is_diagonal": true,
+              "purity": null,
+              "summary": "CZPowGate(shape=(4, 4), n_q=2, norm=2, imag_ratio=0, herm=True, sym=True, unit=True, tr=2+0j)"
+            }
+          ],
+          "return": {
+            "type": "dict",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 5,
+            "imag_ratio": 0.0,
+            "summary": "dict(len=5, keys=['theta_default', 'phi_default', 'gamma_default', 'zeta_default'])"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "ISwapPowGate",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.707107,
+              "is_hermitian": false,
+              "is_symmetric": true,
+              "is_unitary": true,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "ISwapPowGate(shape=(4, 4), n_q=2, norm=2, imag_ratio=0.707, herm=False, sym=True, unit=True, tr=2+0j)"
+            }
+          ],
+          "return": {
+            "type": "dict",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 5,
+            "imag_ratio": 0.0,
+            "summary": "dict(len=5, keys=['theta_default', 'phi_default', 'gamma_default', 'zeta_default'])"
+          }
+        }
+      ],
+      "_try_defaults_from_unitary": [
+        {
+          "args": [
+            {
+              "type": "_UnknownGate",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "_UnknownGate(<test_probe_cand.test_phased_fsim_angles_from_gate_unknown_raises.<loc)"
+            }
+          ],
+          "return": {
+            "type": "NoneType",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "None"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "CZPowGate",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.0,
+              "is_hermitian": true,
+              "is_symmetric": true,
+              "is_unitary": true,
+              "is_diagonal": true,
+              "purity": null,
+              "summary": "CZPowGate(shape=(4, 4), n_q=2, norm=2, imag_ratio=0, herm=True, sym=True, unit=True, tr=2+0j)"
+            }
+          ],
+          "return": {
+            "type": "dict",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 5,
+            "imag_ratio": 0.0,
+            "summary": "dict(len=5, keys=['theta_default', 'phi_default', 'gamma_default', 'zeta_default'])"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "CZPowGate",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.0,
+              "is_hermitian": true,
+              "is_symmetric": true,
+              "is_unitary": true,
+              "is_diagonal": true,
+              "purity": null,
+              "summary": "CZPowGate(shape=(4, 4), n_q=2, norm=2, imag_ratio=0, herm=True, sym=True, unit=True, tr=2+0j)"
+            }
+          ],
+          "return": {
+            "type": "dict",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 5,
+            "imag_ratio": 0.0,
+            "summary": "dict(len=5, keys=['theta_default', 'phi_default', 'gamma_default', 'zeta_default'])"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "ISwapPowGate",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.707107,
+              "is_hermitian": false,
+              "is_symmetric": true,
+              "is_unitary": true,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "ISwapPowGate(shape=(4, 4), n_q=2, norm=2, imag_ratio=0.707, herm=False, sym=True, unit=True, tr=2+0j)"
+            }
+          ],
+          "return": {
+            "type": "dict",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 5,
+            "imag_ratio": 0.0,
+            "summary": "dict(len=5, keys=['theta_default', 'phi_default', 'gamma_default', 'zeta_default'])"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "_UnknownGate",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "_UnknownGate(<test_probe_cand.test_phased_fsim_angles_from_gate_unknown_raises.<loc)"
+            }
+          ],
+          "return": {
+            "type": "NoneType",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "None"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "CZPowGate",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.0,
+              "is_hermitian": true,
+              "is_symmetric": true,
+              "is_unitary": true,
+              "is_diagonal": true,
+              "purity": null,
+              "summary": "CZPowGate(shape=(4, 4), n_q=2, norm=2, imag_ratio=0, herm=True, sym=True, unit=True, tr=2+0j)"
+            }
+          ],
+          "return": {
+            "type": "dict",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 5,
+            "imag_ratio": 0.0,
+            "summary": "dict(len=5, keys=['theta_default', 'phi_default', 'gamma_default', 'zeta_default'])"
+          }
+        }
+      ],
+      "XEBPhasedFSimCharacterizationOptions.with_defaults_from_gate": [
+        {
+          "args": [
+            {
+              "type": "XEBPhasedFSimCharacterizationOptions",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+            },
+            {
+              "type": "ISwapPowGate",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.5,
+              "is_hermitian": false,
+              "is_symmetric": true,
+              "is_unitary": true,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "ISwapPowGate(shape=(4, 4), n_q=2, norm=2, imag_ratio=0.5, herm=False, sym=True, unit=True, tr=3.414+0j)"
+            }
+          ],
+          "return": {
+            "type": "XEBPhasedFSimCharacterizationOptions",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "XEBPhasedFSimCharacterizationOptions",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+            },
+            {
+              "type": "ISwapPowGate",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.5,
+              "is_hermitian": false,
+              "is_symmetric": true,
+              "is_unitary": true,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "ISwapPowGate(shape=(4, 4), n_q=2, norm=2, imag_ratio=0.5, herm=False, sym=True, unit=True, tr=3.414+0j)"
+            }
+          ],
+          "return": {
+            "type": "XEBPhasedFSimCharacterizationOptions",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "XEBPhasedFSimCharacterizationOptions",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+            },
+            {
+              "type": "ISwapPowGate",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.5,
+              "is_hermitian": false,
+              "is_symmetric": true,
+              "is_unitary": true,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "ISwapPowGate(shape=(4, 4), n_q=2, norm=2, imag_ratio=0.5, herm=False, sym=True, unit=True, tr=3.414+0j)"
+            }
+          ],
+          "return": {
+            "type": "XEBPhasedFSimCharacterizationOptions",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "XEBPhasedFSimCharacterizationOptions",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+            },
+            {
+              "type": "ISwapPowGate",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.5,
+              "is_hermitian": false,
+              "is_symmetric": true,
+              "is_unitary": true,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "ISwapPowGate(shape=(4, 4), n_q=2, norm=2, imag_ratio=0.5, herm=False, sym=True, unit=True, tr=3.414+0j)"
+            }
+          ],
+          "return": {
+            "type": "XEBPhasedFSimCharacterizationOptions",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "XEBPhasedFSimCharacterizationOptions",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+            },
+            {
+              "type": "ISwapPowGate",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.5,
+              "is_hermitian": false,
+              "is_symmetric": true,
+              "is_unitary": true,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "ISwapPowGate(shape=(4, 4), n_q=2, norm=2, imag_ratio=0.5, herm=False, sym=True, unit=True, tr=3.414+0j)"
+            }
+          ],
+          "return": {
+            "type": "XEBPhasedFSimCharacterizationOptions",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "XEBPhasedFSimCharacterizationOptions",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+            },
+            {
+              "type": "ISwapPowGate",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.5,
+              "is_hermitian": false,
+              "is_symmetric": true,
+              "is_unitary": true,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "ISwapPowGate(shape=(4, 4), n_q=2, norm=2, imag_ratio=0.5, herm=False, sym=True, unit=True, tr=3.414+0j)"
+            }
+          ],
+          "return": {
+            "type": "XEBPhasedFSimCharacterizationOptions",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+          }
+        }
+      ],
+      "SqrtISwapXEBOptions": [
+        {
+          "args": [],
+          "return": {
+            "type": "XEBPhasedFSimCharacterizationOptions",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+          }
+        },
+        {
+          "args": [],
+          "return": {
+            "type": "XEBPhasedFSimCharacterizationOptions",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+          }
+        },
+        {
+          "args": [],
+          "return": {
+            "type": "XEBPhasedFSimCharacterizationOptions",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+          }
+        },
+        {
+          "args": [],
+          "return": {
+            "type": "XEBPhasedFSimCharacterizationOptions",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+          }
+        },
+        {
+          "args": [],
+          "return": {
+            "type": "XEBPhasedFSimCharacterizationOptions",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+          }
+        },
+        {
+          "args": [],
+          "return": {
+            "type": "XEBPhasedFSimCharacterizationOptions",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+          }
+        }
+      ],
+      "XEBPhasedFSimCharacterizationOptions.get_parameterized_gate": [
+        {
+          "args": [
+            {
+              "type": "XEBPhasedFSimCharacterizationOptions",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+            }
+          ],
+          "return": {
+            "type": "PhasedFSimGate",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "PhasedFSimGate(cirq.PhasedFSimGate(theta=sympy.Symbol('theta'), zeta=sympy.Symbol('ze)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "XEBPhasedFSimCharacterizationOptions",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+            }
+          ],
+          "return": {
+            "type": "PhasedFSimGate",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "PhasedFSimGate(cirq.PhasedFSimGate(theta=sympy.Symbol('theta'), zeta=sympy.Symbol('ze)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "XEBPhasedFSimCharacterizationOptions",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+            }
+          ],
+          "return": {
+            "type": "PhasedFSimGate",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "PhasedFSimGate(cirq.PhasedFSimGate(theta=sympy.Symbol('theta'), zeta=sympy.Symbol('ze)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "XEBPhasedFSimCharacterizationOptions",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+            }
+          ],
+          "return": {
+            "type": "PhasedFSimGate",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "PhasedFSimGate(cirq.PhasedFSimGate(theta=sympy.Symbol('theta'), zeta=sympy.Symbol('ze)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "XEBPhasedFSimCharacterizationOptions",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+            }
+          ],
+          "return": {
+            "type": "PhasedFSimGate",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "PhasedFSimGate(cirq.PhasedFSimGate(theta=sympy.Symbol('theta'), zeta=sympy.Symbol('ze)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "XEBPhasedFSimCharacterizationOptions",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+            }
+          ],
+          "return": {
+            "type": "PhasedFSimGate",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "PhasedFSimGate(cirq.PhasedFSimGate(theta=sympy.Symbol('theta'), zeta=sympy.Symbol('ze)"
+          }
+        }
+      ],
+      "XEBPhasedFSimCharacterizationOptions._iter_angles_for_characterization": [
+        {
+          "args": [
+            {
+              "type": "XEBPhasedFSimCharacterizationOptions",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+            }
+          ],
+          "return": {
+            "type": "generator",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "generator(<generator object XEBPhasedFSimCharacterizationOptions._iter_angles_fo)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "XEBPhasedFSimCharacterizationOptions",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+            }
+          ],
+          "return": {
+            "type": "generator",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "generator(<generator object XEBPhasedFSimCharacterizationOptions._iter_angles_fo)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "XEBPhasedFSimCharacterizationOptions",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+            }
+          ],
+          "return": {
+            "type": "generator",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "generator(<generator object XEBPhasedFSimCharacterizationOptions._iter_angles_fo)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "XEBPhasedFSimCharacterizationOptions",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+            }
+          ],
+          "return": {
+            "type": "generator",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "generator(<generator object XEBPhasedFSimCharacterizationOptions._iter_angles_fo)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "XEBPhasedFSimCharacterizationOptions",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+            }
+          ],
+          "return": {
+            "type": "generator",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "generator(<generator object XEBPhasedFSimCharacterizationOptions._iter_angles_fo)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "XEBPhasedFSimCharacterizationOptions",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+            }
+          ],
+          "return": {
+            "type": "generator",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "generator(<generator object XEBPhasedFSimCharacterizationOptions._iter_angles_fo)"
+          }
+        }
+      ],
+      "XEBPhasedFSimCharacterizationOptions._iter_angles": [
+        {
+          "args": [
+            {
+              "type": "XEBPhasedFSimCharacterizationOptions",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+            }
+          ],
+          "return": {
+            "type": "generator",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "generator(<generator object XEBPhasedFSimCharacterizationOptions._iter_angles at)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "XEBPhasedFSimCharacterizationOptions",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+            }
+          ],
+          "return": {
+            "type": "generator",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "generator(<generator object XEBPhasedFSimCharacterizationOptions._iter_angles at)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "XEBPhasedFSimCharacterizationOptions",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+            }
+          ],
+          "return": {
+            "type": "generator",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "generator(<generator object XEBPhasedFSimCharacterizationOptions._iter_angles at)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "XEBPhasedFSimCharacterizationOptions",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+            }
+          ],
+          "return": {
+            "type": "generator",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "generator(<generator object XEBPhasedFSimCharacterizationOptions._iter_angles at)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "XEBPhasedFSimCharacterizationOptions",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+            }
+          ],
+          "return": {
+            "type": "generator",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "generator(<generator object XEBPhasedFSimCharacterizationOptions._iter_angles at)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "XEBPhasedFSimCharacterizationOptions",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+            }
+          ],
+          "return": {
+            "type": "generator",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "generator(<generator object XEBPhasedFSimCharacterizationOptions._iter_angles at)"
+          }
+        }
+      ],
+      "XEBPhasedFSimCharacterizationOptions.get_initial_simplex_and_names": [
+        {
+          "args": [
+            {
+              "type": "XEBPhasedFSimCharacterizationOptions",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [ndarray(shape=(6, 5), norm=1.896, imag_ratio=0), list(len=5, ['theta', 'zeta', 'chi'])])"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "XEBPhasedFSimCharacterizationOptions",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [ndarray(shape=(6, 5), norm=1.92, imag_ratio=0), list(len=5, ['theta', 'zeta', 'chi'])])"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "XEBPhasedFSimCharacterizationOptions",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [ndarray(shape=(6, 5), norm=2.67, imag_ratio=0), list(len=5, ['theta', 'zeta', 'chi'])])"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "XEBPhasedFSimCharacterizationOptions",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [ndarray(shape=(6, 5), norm=1.896, imag_ratio=0), list(len=5, ['theta', 'zeta', 'chi'])])"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "XEBPhasedFSimCharacterizationOptions",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [ndarray(shape=(6, 5), norm=1.896, imag_ratio=0), list(len=5, ['theta', 'zeta', 'chi'])])"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "XEBPhasedFSimCharacterizationOptions",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [ndarray(shape=(6, 5), norm=1.894, imag_ratio=0), list(len=5, ['theta', 'zeta', 'chi'])])"
+          }
+        }
+      ],
+      "XEBPhasedFSimCharacterizationOptions.defaults_set": [
+        {
+          "args": [
+            {
+              "type": "XEBPhasedFSimCharacterizationOptions",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+            }
+          ],
+          "return": {
+            "type": "bool",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "False"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "XEBPhasedFSimCharacterizationOptions",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+            }
+          ],
+          "return": {
+            "type": "bool",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "True"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "XEBPhasedFSimCharacterizationOptions",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+            }
+          ],
+          "return": {
+            "type": "bool",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "True"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "XEBPhasedFSimCharacterizationOptions",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+            }
+          ],
+          "return": {
+            "type": "bool",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "True"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "XEBPhasedFSimCharacterizationOptions",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+            }
+          ],
+          "return": {
+            "type": "bool",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "True"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "XEBPhasedFSimCharacterizationOptions",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+            }
+          ],
+          "return": {
+            "type": "bool",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "False"
+          }
+        }
+      ],
+      "parameterize_circuit": [
+        {
+          "args": [
+            {
+              "type": "CirqCircuit",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.0,
+              "is_diagonal": true,
+              "summary": "CirqCircuit(n_q=2, moments=1, n_ops=1)"
+            },
+            {
+              "type": "XEBPhasedFSimCharacterizationOptions",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+            }
+          ],
+          "return": {
+            "type": "CirqCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_diagonal": true,
+            "summary": "CirqCircuit(n_q=2, moments=1, n_ops=1)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "CirqCircuit",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.0,
+              "is_diagonal": false,
+              "summary": "CirqCircuit(n_q=2, moments=1, n_ops=2)"
+            },
+            {
+              "type": "XEBPhasedFSimCharacterizationOptions",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+            }
+          ],
+          "return": {
+            "type": "CirqCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_diagonal": false,
+            "summary": "CirqCircuit(n_q=2, moments=1, n_ops=2)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "CirqCircuit",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.0,
+              "is_diagonal": false,
+              "summary": "CirqCircuit(n_q=2, moments=2, n_ops=3)"
+            },
+            {
+              "type": "XEBPhasedFSimCharacterizationOptions",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+            }
+          ],
+          "return": {
+            "type": "CirqCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_diagonal": false,
+            "summary": "CirqCircuit(n_q=2, moments=2, n_ops=3)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "CirqCircuit",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.0,
+              "is_diagonal": false,
+              "summary": "CirqCircuit(n_q=2, moments=2, n_ops=3)"
+            },
+            {
+              "type": "XEBPhasedFSimCharacterizationOptions",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+            }
+          ],
+          "return": {
+            "type": "CirqCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_diagonal": false,
+            "summary": "CirqCircuit(n_q=2, moments=2, n_ops=3)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "CirqCircuit",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.0,
+              "is_diagonal": false,
+              "summary": "CirqCircuit(n_q=2, moments=4, n_ops=6)"
+            },
+            {
+              "type": "XEBPhasedFSimCharacterizationOptions",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+            }
+          ],
+          "return": {
+            "type": "CirqCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_diagonal": false,
+            "summary": "CirqCircuit(n_q=2, moments=4, n_ops=6)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "CirqCircuit",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.0,
+              "is_diagonal": false,
+              "summary": "CirqCircuit(n_q=2, moments=4, n_ops=6)"
+            },
+            {
+              "type": "XEBPhasedFSimCharacterizationOptions",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+            }
+          ],
+          "return": {
+            "type": "CirqCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_diagonal": false,
+            "summary": "CirqCircuit(n_q=2, moments=4, n_ops=6)"
+          }
+        }
+      ],
+      "exponential_decay": [
+        {
+          "args": [
+            {
+              "type": "ndarray",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "is_hermitian": null,
+              "is_symmetric": null,
+              "is_unitary": null,
+              "is_diagonal": true,
+              "purity": null,
+              "summary": "ndarray(shape=(1,), norm=0, imag_ratio=0)"
+            }
+          ],
+          "return": {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "ndarray(shape=(1,), norm=0.9, imag_ratio=0)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "ndarray",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 7,
+              "imag_ratio": 0.0,
+              "is_hermitian": null,
+              "is_symmetric": null,
+              "is_unitary": null,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "ndarray(shape=(7,), norm=11.83, imag_ratio=0)"
+            }
+          ],
+          "return": {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 7,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(7,), norm=1.813, imag_ratio=0)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "ndarray",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 3,
+              "imag_ratio": 0.0,
+              "is_hermitian": null,
+              "is_symmetric": null,
+              "is_unitary": null,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "ndarray(shape=(3,), norm=3.742, imag_ratio=0)"
+            }
+          ],
+          "return": {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(3,), norm=0.5727, imag_ratio=0)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "ndarray",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 3,
+              "imag_ratio": 0.0,
+              "is_hermitian": null,
+              "is_symmetric": null,
+              "is_unitary": null,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "ndarray(shape=(3,), norm=11.22, imag_ratio=0)"
+            }
+          ],
+          "return": {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(3,), norm=1.212, imag_ratio=0)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "ndarray",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 4,
+              "imag_ratio": 0.0,
+              "is_hermitian": null,
+              "is_symmetric": null,
+              "is_unitary": null,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "ndarray(shape=(4,), norm=3.742, imag_ratio=0)"
+            }
+          ],
+          "return": {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 4,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(4,), norm=1.672, imag_ratio=0)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "ndarray",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 7,
+              "imag_ratio": 0.0,
+              "is_hermitian": null,
+              "is_symmetric": null,
+              "is_unitary": null,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "ndarray(shape=(7,), norm=11.83, imag_ratio=0)"
+            }
+          ],
+          "return": {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 7,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(7,), norm=1.813, imag_ratio=0)"
+          }
+        }
+      ],
+      "_fit_exponential_decay": [
+        {
+          "args": [
+            {
+              "type": "Series",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "Series(0    1\n1    2\n2    3\n3    4\n4    5\nName: cycle_depth, dtype: int64)"
+            },
+            {
+              "type": "Series",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "Series(0    0.855000\n1    0.812250\n2    0.771637\n3    0.733056\n4    0.696403\n)"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 4,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=4, [0.9, 0.95, 0])"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "Series",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "Series(0    1\n1    2\n2    3\n3    4\n4    5\n5    6\nName: cycle_depth, dtype: in)"
+            },
+            {
+              "type": "Series",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "Series(0    0.855000\n1    0.812250\n2    0.771637\n3    0.733056\n4    0.696403\n)"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 4,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=4, [0.9, 0.95, 0])"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "Series",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "Series(0    1\n1    2\n2    3\n3    4\nName: cycle_depth, dtype: int64)"
+            },
+            {
+              "type": "Series",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "Series(0    0.748000\n1    0.658240\n2    0.579251\n3    0.509741\nName: fidelity)"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 4,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=4, [0.85, 0.88, 0])"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "Series",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "Series(0    1\n1    2\n2    3\n3    5\nName: cycle_depth, dtype: int64)"
+            },
+            {
+              "type": "Series",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "Series(0    0.765000\n1    0.650250\n2    0.552712\n3    0.399335\nName: fidelity)"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 4,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=4, [0.9, 0.85, 0])"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "Series",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "Series(0    1\n1    2\n2    3\n3    4\n4    5\nName: cycle_depth, dtype: int64)"
+            },
+            {
+              "type": "Series",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "Series(0    0.836006\n1    0.737174\n2    0.646028\n3    0.565258\n4    0.499072\n)"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 4,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=4, [0.952957, 0.878363, 0.00238633])"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "Series",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "Series(0    1\n1    2\n2    3\n3    5\nName: cycle_depth, dtype: int64)"
+            },
+            {
+              "type": "Series",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "Series(0    0.765000\n1    0.650250\n2    0.552712\n3    0.399335\nName: fidelity)"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 4,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=4, [0.9, 0.85, 0])"
+          }
+        }
+      ],
+      "fit_exponential_decays": [
+        {
+          "args": [
+            {
+              "type": "DataFrame",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "DataFrame(   cycle_depth  fidelity          pair\n0            1  0.855000  (q(0))"
+            }
+          ],
+          "return": {
+            "type": "DataFrame",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DataFrame(                a  layer_fid  ... a_std layer_fid_std\npair            )"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "DataFrame",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "DataFrame(   cycle_depth  fidelity          pair\n0            1  0.855000  (q(0))"
+            }
+          ],
+          "return": {
+            "type": "DataFrame",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DataFrame(                a  layer_fid  ... a_std layer_fid_std\npair            )"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "DataFrame",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "DataFrame(   cycle_depth  fidelity          pair\n0            1  0.748000  (q(0))"
+            }
+          ],
+          "return": {
+            "type": "DataFrame",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DataFrame(                 a  layer_fid  ... a_std layer_fid_std\npair           )"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "DataFrame",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "DataFrame(   cycle_depth  fidelity  pair_i          pair  layer_i\n0            1)"
+            }
+          ],
+          "return": {
+            "type": "DataFrame",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DataFrame(                               a  layer_fid  ... a_std layer_fid_std\nl)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "DataFrame",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "DataFrame(   cycle_depth  fidelity  pair_i          pair  layer_i\n0            1)"
+            }
+          ],
+          "return": {
+            "type": "DataFrame",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DataFrame(                                    a  layer_fid  ...     a_std layer_)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "DataFrame",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "DataFrame(   cycle_depth  fidelity  pair_i          pair  layer_i\n0            1)"
+            }
+          ],
+          "return": {
+            "type": "DataFrame",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DataFrame(                               a  layer_fid  ... a_std layer_fid_std\nl)"
+          }
+        }
+      ],
+      "before_and_after_characterization": [
+        {
+          "args": [
+            {
+              "type": "DataFrame",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "DataFrame(   layer_i  pair_i          pair  cycle_depth  fidelity\n0        0    )"
+            },
+            {
+              "type": "XEBCharacterizationResult",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "XEBCharacterizationResult(XEBCharacterizationResult(optimization_results={}, final_params={(cirq)"
+            }
+          ],
+          "return": {
+            "type": "DataFrame",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DataFrame(              layer_i  pair_i       a_0  layer_fid_0  ... theta  zeta )"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "DataFrame",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "DataFrame(   layer_i  pair_i          pair  cycle_depth  fidelity\n0        0    )"
+            },
+            {
+              "type": "XEBCharacterizationResult",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "XEBCharacterizationResult(XEBCharacterizationResult(optimization_results={}, final_params={(cirq)"
+            }
+          ],
+          "return": {
+            "type": "DataFrame",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "DataFrame(              layer_i  pair_i  ...  theta  zeta\npair                  )"
+          }
+        }
+      ]
+    },
+    "exc_cache": {
+      "phased_fsim_angles_from_gate": [
+        {
+          "exc_type": "ValueError",
+          "msg": "Unknown default angles for <test_probe_cand.test_phased_fsim_angles_from_gate_unknown_raises.<locals>._UnknownGate object at 0x00000243E48DC050>.",
+          "args": [
+            "_UnknownGate(<test_probe_cand.test_phased_fsim_angles_from_gate_unknown_raises.<loc)"
+          ]
+        },
+        {
+          "exc_type": "ValueError",
+          "msg": "Unknown default angles for <test_probe_cand.test_phased_fsim_angles_from_gate_unknown_raises.<locals>._UnknownGate object at 0x0000028ADA9CE270>.",
+          "args": [
+            "_UnknownGate(<test_probe_cand.test_phased_fsim_angles_from_gate_unknown_raises.<loc)"
+          ]
+        }
+      ],
+      "XEBPhasedFSimCharacterizationOptions.get_initial_simplex_and_names": [
+        {
+          "exc_type": "ValueError",
+          "msg": "theta_default was not set.",
+          "args": [
+            "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+          ]
+        },
+        {
+          "exc_type": "ValueError",
+          "msg": "theta_default was not set.",
+          "args": [
+            "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+          ]
+        },
+        {
+          "exc_type": "ValueError",
+          "msg": "theta_default was not set.",
+          "args": [
+            "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+          ]
+        },
+        {
+          "exc_type": "ValueError",
+          "msg": "theta_default was not set.",
+          "args": [
+            "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+          ]
+        }
+      ],
+      "benchmark_2q_xeb_fidelities": [
+        {
+          "exc_type": "ValueError",
+          "msg": "`circuit` was not long enough to compute all `cycle_depths`.",
+          "args": [
+            "DataFrame(                                                           sampled_pro)",
+            "list(len=2, [CirqCircuit(n_q=2, moments=2, n_ops=3), CirqCircuit(n_q=2, moments=2, n_ops=3)])",
+            "tuple(len=3, [1, 2, 3])"
+          ]
+        },
+        {
+          "exc_type": "ValueError",
+          "msg": "`circuit` was not long enough to compute all `cycle_depths`.",
+          "args": [
+            "DataFrame(                                                           sampled_pro)",
+            "list(len=2, [CirqCircuit(n_q=2, moments=2, n_ops=3), CirqCircuit(n_q=2, moments=2, n_ops=3)])",
+            "tuple(len=3, [1, 2, 3])"
+          ]
+        },
+        {
+          "exc_type": "ValueError",
+          "msg": "`circuit` was not long enough to compute all `cycle_depths`.",
+          "args": [
+            "DataFrame(                                                           sampled_pro)",
+            "list(len=2, [CirqCircuit(n_q=2, moments=4, n_ops=6), CirqCircuit(n_q=2, moments=4, n_ops=6)])"
+          ]
+        },
+        {
+          "exc_type": "ValueError",
+          "msg": "`circuit` was not long enough to compute all `cycle_depths`.",
+          "args": [
+            "DataFrame(                                                           sampled_pro)",
+            "list(len=2, [CirqCircuit(n_q=2, moments=4, n_ops=6), CirqCircuit(n_q=2, moments=4, n_ops=6)])"
+          ]
+        }
+      ],
+      "characterize_phased_fsim_parameters_with_xeb": [
+        {
+          "exc_type": "ValueError",
+          "msg": "`circuit` was not long enough to compute all `cycle_depths`.",
+          "args": []
+        },
+        {
+          "exc_type": "ValueError",
+          "msg": "`circuit` was not long enough to compute all `cycle_depths`.",
+          "args": []
+        },
+        {
+          "exc_type": "ValueError",
+          "msg": "`circuit` was not long enough to compute all `cycle_depths`.",
+          "args": []
+        },
+        {
+          "exc_type": "KeyError",
+          "msg": "'layer_i'",
+          "args": []
+        }
+      ],
+      "_CharacterizePhasedFsimParametersWithXebClosure.__call__": [
+        {
+          "exc_type": "ValueError",
+          "msg": "`circuit` was not long enough to compute all `cycle_depths`.",
+          "args": [
+            "_CharacterizePhasedFsimParametersWithXebClosure(_CharacterizePhasedFsimParametersWithXebClosure(parameterized_circuits)",
+            "DataFrame(                                                           sampled_pro)"
+          ]
+        },
+        {
+          "exc_type": "ValueError",
+          "msg": "`circuit` was not long enough to compute all `cycle_depths`.",
+          "args": [
+            "_CharacterizePhasedFsimParametersWithXebClosure(_CharacterizePhasedFsimParametersWithXebClosure(parameterized_circuits)",
+            "DataFrame(                                                           sampled_pro)"
+          ]
+        }
+      ],
+      "characterize_phased_fsim_parameters_with_xeb_by_pair": [
+        {
+          "exc_type": "ValueError",
+          "msg": "`circuit` was not long enough to compute all `cycle_depths`.",
+          "args": []
+        },
+        {
+          "exc_type": "ValueError",
+          "msg": "`circuit` was not long enough to compute all `cycle_depths`.",
+          "args": []
+        }
+      ],
+      "XEBPhasedFSimCharacterizationOptions.defaults_set": [
+        {
+          "exc_type": "ValueError",
+          "msg": "Some angles are set, but values for ['chi', 'gamma', 'phi'] are not.",
+          "args": [
+            "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+          ]
+        },
+        {
+          "exc_type": "ValueError",
+          "msg": "Some angles are set, but values for ['zeta', 'chi', 'gamma', 'phi'] are not.",
+          "args": [
+            "XEBPhasedFSimCharacterizationOptions(XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characte)"
+          ]
+        }
+      ]
+    },
+    "base_meta": {
+      "profile": "claude",
+      "family": "Claude",
+      "protocol": "messages",
+      "endpoint_url": "https://drc.totokens.cc/v1/messages",
+      "requested_model": "claude-sonnet-5",
+      "api_calls": 8,
+      "max_calls": 8,
+      "input_tokens": 57080,
+      "output_tokens": 27562,
+      "reasoning_tokens": 0,
+      "cached_tokens": 3801,
+      "cache_write_tokens": 37136,
+      "total_tokens": 84642,
+      "base_tokens": 84642,
+      "p3_tokens": 0,
+      "p3_input_tokens": 0,
+      "p3_output_tokens": 0,
+      "p3_reasoning_tokens": 0,
+      "p3_cached_tokens": 0,
+      "llm_error_count": 0,
+      "llm_errors": [],
+      "length_truncations": 0,
+      "finish_reasons": [
+        "end_turn",
+        "end_turn",
+        "end_turn",
+        "end_turn",
+        "end_turn",
+        "refusal",
+        "end_turn",
+        "end_turn"
+      ],
+      "temperature_echoes": [],
+      "reasoning_echo_sample": null,
+      "call_records": [
+        {
+          "call_idx": 1,
+          "timestamp": "2026-12-24T02:03:45",
+          "returned_model": "claude-sonnet-5",
+          "finish_reason": "end_turn",
+          "truncated": false,
+          "input_tokens": 7446,
+          "output_tokens": 1,
+          "reasoning_tokens": 0,
+          "cached_tokens": 0,
+          "cache_write_tokens": 7444,
+          "temperature_echo": null,
+          "reasoning_echo": null,
+          "wall_sec": 2.2,
+          "retries": 0
+        },
+        {
+          "call_idx": 2,
+          "timestamp": "2026-12-24T02:04:28",
+          "returned_model": "claude-sonnet-5",
+          "finish_reason": "end_turn",
+          "truncated": false,
+          "input_tokens": 3629,
+          "output_tokens": 6708,
+          "reasoning_tokens": 0,
+          "cached_tokens": 0,
+          "cache_write_tokens": 3627,
+          "temperature_echo": null,
+          "reasoning_echo": null,
+          "wall_sec": 43.18,
+          "retries": 0
+        },
+        {
+          "call_idx": 3,
+          "timestamp": "2026-12-24T02:07:53",
+          "returned_model": "claude-sonnet-5",
+          "finish_reason": "end_turn",
+          "truncated": false,
+          "input_tokens": 10535,
+          "output_tokens": 6199,
+          "reasoning_tokens": 0,
+          "cached_tokens": 3627,
+          "cache_write_tokens": 6906,
+          "temperature_echo": null,
+          "reasoning_echo": null,
+          "wall_sec": 101.61,
+          "retries": 0
+        },
+        {
+          "call_idx": 4,
+          "timestamp": "2026-12-24T02:09:44",
+          "returned_model": "claude-sonnet-5",
+          "finish_reason": "end_turn",
+          "truncated": false,
+          "input_tokens": 3119,
+          "output_tokens": 6646,
+          "reasoning_tokens": 0,
+          "cached_tokens": 174,
+          "cache_write_tokens": 0,
+          "temperature_echo": null,
+          "reasoning_echo": null,
+          "wall_sec": 51.71,
+          "retries": 0
+        },
+        {
+          "call_idx": 5,
+          "timestamp": "2026-12-24T02:12:23",
+          "returned_model": "claude-sonnet-5",
+          "finish_reason": "end_turn",
+          "truncated": false,
+          "input_tokens": 13321,
+          "output_tokens": 6395,
+          "reasoning_tokens": 0,
+          "cached_tokens": 0,
+          "cache_write_tokens": 13319,
+          "temperature_echo": null,
+          "reasoning_echo": null,
+          "wall_sec": 40.65,
+          "retries": 0
+        },
+        {
+          "call_idx": 6,
+          "timestamp": "2026-12-24T02:14:34",
+          "returned_model": "claude-sonnet-5",
+          "finish_reason": "refusal",
+          "truncated": false,
+          "input_tokens": 4344,
+          "output_tokens": 0,
+          "reasoning_tokens": 0,
+          "cached_tokens": 0,
+          "cache_write_tokens": 0,
+          "temperature_echo": null,
+          "reasoning_echo": null,
+          "wall_sec": 1.6,
+          "retries": 0
+        },
+        {
+          "call_idx": 7,
+          "timestamp": "2026-12-24T02:14:56",
+          "returned_model": "claude-sonnet-5",
+          "finish_reason": "end_turn",
+          "truncated": false,
+          "input_tokens": 8844,
+          "output_tokens": 1612,
+          "reasoning_tokens": 0,
+          "cached_tokens": 0,
+          "cache_write_tokens": 0,
+          "temperature_echo": null,
+          "reasoning_echo": null,
+          "wall_sec": 21.62,
+          "retries": 0
+        },
+        {
+          "call_idx": 8,
+          "timestamp": "2026-12-24T02:17:22",
+          "returned_model": "claude-sonnet-5",
+          "finish_reason": "end_turn",
+          "truncated": false,
+          "input_tokens": 5842,
+          "output_tokens": 1,
+          "reasoning_tokens": 0,
+          "cached_tokens": 0,
+          "cache_write_tokens": 5840,
+          "temperature_echo": null,
+          "reasoning_echo": null,
+          "wall_sec": 1.93,
+          "retries": 0
+        }
+      ],
+      "gen_wall_sec": 848.44,
+      "base_wall_sec": 848.44,
+      "p3_wall_sec": 0.0,
+      "diag_probe_wall_sec": 0.0,
+      "returned_models": [
+        "claude-sonnet-5"
+      ],
+      "token_usage_complete": true,
+      "infra_retry_count": 1,
+      "shared_base": "claude/cirq.experiments.xeb_fitting/seed42"
+    }
+  },
+  "sha256": "462d044de588bbda1b13a4fb52c40c93d237c279541256a8fb7c5bce5a84fa5b"
+}

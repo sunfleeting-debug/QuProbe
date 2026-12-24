@@ -1,0 +1,723 @@
+{
+  "module_import": "cirq.transformers.routing.route_circuit_cqc",
+  "base_code": "# === Segment 0 ===\nfrom types import SimpleNamespace\nimport cirq\nimport networkx as nx\nimport numpy as np\nimport pytest\nfrom cirq.transformers.routing.route_circuit_cqc import RouteCQC, _disjoint_nc2_combinations, mapping_manager, ops\n\ndef _fixed_mapper(mapping):\n    return SimpleNamespace(initial_mapping=lambda _: dict(mapping))\n\ndef _routing_tags(operation):\n    return [tag for tag in operation.tags if isinstance(tag, ops.RoutingSwapTag)]\n\ndef _logical_final_order(logical_qubits, initial_mapping, final_mapping):\n    return [final_mapping[initial_mapping[q]] for q in logical_qubits]\n\ndef test_disjoint_nc2_combinations_returns_only_disjoint_pairs_in_input_order_s0_1():\n    pairs = [(0, 1), (2, 3), (1, 2), (4, 5)]\n    result = _disjoint_nc2_combinations(pairs)\n    assert result == [((0, 1), (2, 3)), ((0, 1), (4, 5)), ((2, 3), (4, 5)), ((1, 2), (4, 5))]\n    assert all((set(first).isdisjoint(second) for first, second in result))\n    assert _disjoint_nc2_combinations([]) == []\n    assert _disjoint_nc2_combinations([(0, 1)]) == []\n\ndef test_route_cqc_equality_and_repr_round_trip_preserve_graph_s0_2():\n    q0, q1, q2 = cirq.LineQubit.range(3)\n    graph = nx.Graph([(q0, q1), (q1, q2)])\n    router = RouteCQC(graph)\n    equal_router = RouteCQC(graph.copy())\n    different_graph = graph.copy()\n    different_graph.add_node(cirq.LineQubit(3))\n    assert router == equal_router\n    assert not router == RouteCQC(different_graph)\n    representation = repr(router)\n    assert representation.startswith('cirq.RouteCQC(nx.Graph(')\n    rebuilt = eval(representation, {'cirq': cirq, 'nx': nx})\n    assert rebuilt == router\n    assert nx.utils.graphs_equal(rebuilt.device_graph, graph)\n\ndef test_get_one_and_two_qubit_ops_as_timesteps_respects_two_qubit_dependencies_s0_3():\n    a, b, c = cirq.LineQubit.range(3)\n    circuit = cirq.Circuit(cirq.Moment([cirq.X(a), cirq.CNOT(b, c)]), cirq.Moment([cirq.CNOT(a, b)]), cirq.Moment([cirq.Y(a), cirq.Z(c)]))\n    two_qubit_ops, single_qubit_ops = RouteCQC._get_one_and_two_qubit_ops_as_timesteps(circuit)\n    assert two_qubit_ops == [[cirq.CNOT(b, c)], [cirq.CNOT(a, b)], []]\n    assert single_qubit_ops == [[cirq.X(a)], [cirq.Z(c)], [cirq.Y(a)]]\n    assert sum(map(len, two_qubit_ops)) == 2\n    assert sum(map(len, single_qubit_ops)) == 3\n\ndef test_multiqubit_measurement_timestep_handling_and_terminal_routing_s0_4():\n    logical = list(cirq.LineQubit.range(3))\n    physical = list(cirq.GridQubit.rect(1, 3))\n    graph = nx.path_graph(physical)\n    mapping = dict(zip(logical, physical))\n    terminal_measurement = cirq.measure(*logical, key='readout')\n    terminal_circuit = cirq.Circuit(terminal_measurement)\n    two_qubit_ops, single_qubit_ops = RouteCQC._get_one_and_two_qubit_ops_as_timesteps(terminal_circuit)\n    assert two_qubit_ops == [[]]\n    assert single_qubit_ops == [[terminal_measurement]]\n    routed, initial_mapping, final_mapping = RouteCQC(graph).route_circuit(terminal_circuit, initial_mapper=_fixed_mapper(mapping))\n    assert list(routed.all_operations()) == [cirq.measure(*physical, key='readout')]\n    assert initial_mapping == mapping\n    assert final_mapping == {q: q for q in physical}\n    default_measurement = cirq.measure(*logical)\n    intermediate = cirq.Circuit(cirq.Moment([default_measurement]), cirq.Moment([cirq.X(logical[0])]))\n    two_qubit_ops, single_qubit_ops = RouteCQC._get_one_and_two_qubit_ops_as_timesteps(intermediate)\n    assert two_qubit_ops == [[]]\n    assert single_qubit_ops == [[cirq.measure(logical[0]), cirq.measure(logical[1]), cirq.measure(logical[2]), cirq.X(logical[0])]]\n\ndef test_intermediate_custom_key_multiqubit_measurement_is_rejected_s0_5():\n    qubits = cirq.LineQubit.range(3)\n    circuit = cirq.Circuit(cirq.Moment([cirq.measure(*qubits, key='custom')]), cirq.Moment([cirq.X(qubits[0])]))\n    with pytest.raises(ValueError, match='Intermediate measurements on three or more qubits with a custom key'):\n        RouteCQC._get_one_and_two_qubit_ops_as_timesteps(circuit)\n\ndef test_route_circuit_rejects_nonmeasurement_operations_over_two_qubits_s0_6():\n    logical = cirq.LineQubit.range(3)\n    physical = cirq.GridQubit.rect(1, 3)\n    graph = nx.path_graph(physical)\n    circuit = cirq.Circuit(cirq.CCX(*logical))\n    with pytest.raises(ValueError, match='Input circuit must only have ops that act on 1 or 2 qubits'):\n        RouteCQC(graph).route_circuit(circuit, initial_mapper=_fixed_mapper(dict(zip(logical, physical))))\n\ndef test_routing_inserts_expected_lookahead_swap_and_preserves_complex_state_s0_7():\n    logical = cirq.NamedQubit.range(3, prefix='l')\n    physical = cirq.LineQubit.range(3)\n    graph = nx.path_graph(physical)\n    mapping = dict(zip(logical, physical))\n    circuit = cirq.Circuit(cirq.rx(0.37)(logical[0]), cirq.ry(-0.29)(logical[1]), cirq.XPowGate(exponent=0.31, global_shift=-0.5)(logical[2]), cirq.CNOT(logical[0], logical[2]), cirq.CZ(logical[1], logical[2]), cirq.rz(0.23)(logical[0]))\n    router = RouteCQC(graph)\n    routed, initial_mapping, final_mapping = router.route_circuit(circuit, initial_mapper=_fixed_mapper(mapping), lookahead_radius=8, tag_inserted_swaps=True)\n    tagged_swaps = [op for op in routed.all_operations() if op.untagged.gate == cirq.SWAP and _routing_tags(op)]\n    assert len(tagged_swaps) == 1\n    assert len(_routing_tags(tagged_swaps[0])) == 1\n    assert initial_mapping == mapping\n    assert final_mapping == {physical[0]: physical[0], physical[1]: physical[2], physical[2]: physical[1]}\n    assert all((graph.has_edge(*op.qubits) for op in routed.all_operations() if cirq.num_qubits(op) == 2))\n    expected_state = cirq.final_state_vector(circuit, qubit_order=logical, dtype=np.complex128)\n    actual_state = cirq.final_state_vector(routed, qubit_order=_logical_final_order(logical, initial_mapping, final_mapping), dtype=np.complex128)\n    assert np.isclose(np.vdot(actual_state, actual_state).real, 1.0, atol=1e-12)\n    cirq.testing.assert_allclose_up_to_global_phase(actual_state, expected_state, atol=1e-08)\n    called_result = router(circuit, initial_mapper=_fixed_mapper(mapping), lookahead_radius=8, tag_inserted_swaps=True)\n    assert called_result == routed\n\ndef test_public_routing_on_directed_graph_decomposes_inserted_swap_s0_8():\n    logical = cirq.NamedQubit.range(3, prefix='l')\n    physical = cirq.LineQubit.range(3)\n    graph = nx.DiGraph([(physical[0], physical[1]), (physical[1], physical[2])])\n    mapping = dict(zip(logical, physical))\n    circuit = cirq.Circuit(cirq.ry(0.43)(logical[0]), cirq.rx(-0.17)(logical[2]), cirq.CNOT(logical[0], logical[2]))\n    routed, initial_mapping, final_mapping = RouteCQC(graph).route_circuit(circuit, initial_mapper=_fixed_mapper(mapping), tag_inserted_swaps=True)\n    operations = list(routed.all_operations())\n    assert sum((op.untagged.gate == cirq.SWAP for op in operations)) == 0\n    assert sum((op.untagged.gate == cirq.CNOT for op in operations)) == 4\n    tagged_decomposition_ops = [op for op in operations if _routing_tags(op)]\n    assert len(tagged_decomposition_ops) == 7\n    assert all((len(_routing_tags(op)) == 1 for op in tagged_decomposition_ops))\n    assert all((graph.has_edge(*op.qubits) for op in operations if op.untagged.gate == cirq.CNOT))\n    assert initial_mapping == mapping\n    assert set(final_mapping) == set(physical)\n    assert set(final_mapping.values()) == set(physical)\n    expected_state = cirq.final_state_vector(circuit, qubit_order=logical, dtype=np.complex128)\n    actual_state = cirq.final_state_vector(routed, qubit_order=_logical_final_order(logical, initial_mapping, final_mapping), dtype=np.complex128)\n    cirq.testing.assert_allclose_up_to_global_phase(actual_state, expected_state, atol=1e-08)\n\ndef test_directional_swap_decomposition_handles_forward_and_reverse_edges_s0_9():\n    q0, q1 = cirq.LineQubit.range(2)\n    routing_tag = ops.RoutingSwapTag()\n    tagged_swap = cirq.SWAP(q0, q1).with_tags('inserted', routing_tag)\n    for ctrl, target in ((q0, q1), (q1, q0)):\n        graph = nx.DiGraph([(ctrl, target)])\n        result = RouteCQC(graph)._replace_swaps_with_directional_decomposition(cirq.Circuit(tagged_swap), {tagged_swap})\n        expected_untagged = [cirq.CNOT(ctrl, target), cirq.H(ctrl), cirq.H(target), cirq.CNOT(ctrl, target), cirq.H(ctrl), cirq.H(target), cirq.CNOT(ctrl, target)]\n        expected = [op.with_tags('inserted', routing_tag) for op in expected_untagged]\n        assert list(result.all_operations()) == expected\n        assert all((op.tags == tagged_swap.tags for op in result.all_operations()))\n        assert np.allclose(cirq.unitary(result), cirq.unitary(cirq.Circuit(cirq.SWAP(q0, q1))), atol=1e-08)\n\ndef test_directional_swap_replacement_leaves_nonrouting_and_bidirectional_swaps_s0_10():\n    q0, q1, q2 = cirq.LineQubit.range(3)\n    graph = nx.DiGraph([(q0, q1), (q1, q0)])\n    bidirectional_swap = cirq.SWAP(q0, q1).with_tags('routing')\n    no_edge_swap = cirq.SWAP(q1, q2).with_tags('routing')\n    nonrouting_swap = cirq.SWAP(q0, q1).with_tags('user')\n    circuit = cirq.Circuit(bidirectional_swap, no_edge_swap, nonrouting_swap)\n    result = RouteCQC(graph)._replace_swaps_with_directional_decomposition(circuit, {bidirectional_swap, no_edge_swap})\n    assert list(result.all_operations()) == [bidirectional_swap, no_edge_swap, nonrouting_swap]\n\ndef test_initial_candidate_swaps_uses_undirected_view_of_directed_device_s0_11():\n    logical = cirq.NamedQubit.range(3, prefix='l')\n    physical = cirq.LineQubit.range(3)\n    graph = nx.DiGraph([(physical[0], physical[1]), (physical[2], physical[1])])\n    mm = mapping_manager.MappingManager(graph, dict(zip(logical, physical)))\n    i0, i1, i2 = [mm.logical_qid_to_int[q] for q in logical]\n    candidates = RouteCQC._initial_candidate_swaps(mm, [(i0, i2)])\n    assert {frozenset(swap) for swap in candidates} == {frozenset((i0, i1)), frozenset((i1, i2))}\n    assert len(candidates) == 2\n\ndef test_brute_force_strategy_moves_furthest_pair_along_shortest_path_s0_12():\n    logical = cirq.NamedQubit.range(4, prefix='l')\n    physical = cirq.LineQubit.range(4)\n    mm = mapping_manager.MappingManager(nx.path_graph(physical), dict(zip(logical, physical)))\n    i0, i1, i2, i3 = [mm.logical_qid_to_int[q] for q in logical]\n    swaps = RouteCQC._brute_force_strategy(mm, [[(i0, i2), (i0, i3)]], timestep=0)\n    assert swaps == ((i0, i1), (i0, i2))\n    assert len(swaps) == mm.dist_on_device(i0, i3, undirected=True) - 1\n    for swap in swaps:\n        mm.apply_swap(*swap)\n    assert mm.dist_on_device(i0, i3, undirected=True) == 1\n\ndef test_route_falls_back_to_brute_force_and_tags_inserted_swap_s0_13(monkeypatch):\n    logical = cirq.NamedQubit.range(3, prefix='l')\n    physical = cirq.LineQubit.range(3)\n    mm = mapping_manager.MappingManager(nx.path_graph(physical), dict(zip(logical, physical)))\n\n    def no_choice(cls, manager, two_qubit_ops_ints, timestep, lookahead_radius):\n        return None\n    monkeypatch.setattr(RouteCQC, '_choose_single_swap', classmethod(no_choice))\n    monkeypatch.setattr(RouteCQC, '_choose_pair_of_swaps', classmethod(no_choice))\n    routed_ops, inserted_swaps = RouteCQC._route(mm, two_qubit_ops=[[cirq.CNOT(logical[0], logical[2])]], single_qubit_ops=[[cirq.X(logical[1])]], lookahead_radius=1, tag_inserted_swaps=True)\n    assert len(routed_ops) == 1\n    assert len(routed_ops[0]) == 3\n    assert routed_ops[0][0] == cirq.X(physical[1])\n    inserted_swap = routed_ops[0][1]\n    assert inserted_swap.untagged == cirq.SWAP(physical[0], physical[1])\n    assert len(_routing_tags(inserted_swap)) == 1\n    assert inserted_swaps == {inserted_swap}\n    assert routed_ops[0][2] == cirq.CNOT(physical[1], physical[2])\n    logical_zero_int = mm.logical_qid_to_int[logical[0]]\n    final_physical_int = mm.logical_to_physical[logical_zero_int]\n    assert mm.int_to_physical_qid[final_physical_int] == physical[1]\n\n# === Segment 1 ===\nfrom types import SimpleNamespace\nimport cirq\nimport networkx as nx\nimport numpy as np\nimport pytest\nfrom cirq.transformers.routing.route_circuit_cqc import RouteCQC, mapping_manager\n\ndef _fixed_mapper_s1(mapping):\n    return SimpleNamespace(initial_mapping=lambda _: dict(mapping))\n\ndef _logical_final_order_s1(logical_qubits, initial_mapping, final_mapping):\n    return [final_mapping[initial_mapping[q]] for q in logical_qubits]\n\ndef test_deep_context_unrolls_three_qubit_circuit_operation_before_routing_s1_1():\n    logical = cirq.NamedQubit.range(3, prefix='l')\n    physical = cirq.LineQubit.range(3)\n    graph = nx.path_graph(physical)\n    mapping = dict(zip(logical, physical))\n    inner = cirq.FrozenCircuit(cirq.CNOT(logical[0], logical[1]), cirq.CNOT(logical[1], logical[2]))\n    circuit = cirq.Circuit(cirq.CircuitOperation(inner))\n    router = RouteCQC(graph)\n    for deep in (False, True):\n        with pytest.raises(ValueError, match='Input circuit must only have ops that act on 1 or 2 qubits\\\\.'):\n            router.route_circuit(circuit, initial_mapper=_fixed_mapper_s1(mapping), context=cirq.TransformerContext(deep=deep))\n    explicitly_unrolled = cirq.Circuit(inner.all_operations())\n    routed, initial_mapping, final_mapping = router.route_circuit(explicitly_unrolled, initial_mapper=_fixed_mapper_s1(mapping), context=cirq.TransformerContext(deep=True))\n    assert list(routed.all_operations()) == [cirq.CNOT(physical[0], physical[1]), cirq.CNOT(physical[1], physical[2])]\n    assert initial_mapping == mapping\n    assert final_mapping == {q: q for q in physical}\n\ndef test_default_line_mapper_routes_embeddable_line_without_swaps_and_preserves_state_s1_2():\n    logical = cirq.NamedQubit.range(3, prefix='l')\n    physical = cirq.LineQubit.range(3)\n    graph = nx.path_graph(physical)\n    circuit = cirq.Circuit(cirq.H(logical[0]), cirq.rx(0.21)(logical[1]), cirq.CNOT(logical[0], logical[1]), cirq.CNOT(logical[1], logical[2]))\n    routed, initial_mapping, final_mapping = RouteCQC(graph).route_circuit(circuit)\n    assert set(initial_mapping) == set(logical)\n    assert set(initial_mapping.values()) == set(physical)\n    assert len(set(initial_mapping.values())) == len(logical)\n    assert final_mapping == {physical[0]: physical[1], physical[1]: physical[0], physical[2]: physical[2]}\n    swap_operations = [op for op in routed.all_operations() if op.untagged.gate == cirq.SWAP]\n    assert len(swap_operations) == 1\n    assert frozenset(swap_operations[0].qubits) == frozenset(physical[:2])\n    assert all((graph.has_edge(*op.qubits) for op in routed.all_operations() if cirq.num_qubits(op) == 2))\n    expected_state = cirq.final_state_vector(circuit, qubit_order=logical, dtype=np.complex128)\n    actual_state = cirq.final_state_vector(routed, qubit_order=_logical_final_order_s1(logical, initial_mapping, final_mapping), dtype=np.complex128)\n    assert np.isclose(np.linalg.norm(actual_state), 1.0, atol=1e-12)\n    cirq.testing.assert_allclose_up_to_global_phase(actual_state, expected_state, atol=1e-08)\n\ndef test_cost_returns_lexicographic_distance_metrics_and_restores_mapping_s1_3():\n    logical = cirq.NamedQubit.range(3, prefix='l')\n    physical = cirq.LineQubit.range(3)\n    graph = nx.path_graph(physical)\n    mm = mapping_manager.MappingManager(graph, dict(zip(logical, physical)))\n    i0, i1, i2 = [mm.logical_qid_to_int[q] for q in logical]\n    original_logical_to_physical = np.array(mm.logical_to_physical, copy=True)\n    original_physical_to_logical = np.array(mm.physical_to_logical, copy=True)\n    timestep_ops = [(i0, i2), (i0, i1)]\n    unchanged_cost = RouteCQC._cost(mm, (), timestep_ops)\n    swap_cost = RouteCQC._cost(mm, ((i0, i1),), timestep_ops)\n    assert unchanged_cost == (2, 3)\n    assert swap_cost == (1, 2)\n    np.testing.assert_array_equal(mm.logical_to_physical, original_logical_to_physical)\n    np.testing.assert_array_equal(mm.physical_to_logical, original_physical_to_logical)\n\ndef test_choose_optimal_swap_resolves_with_lookahead_and_reports_unresolved_tie_s1_4():\n    logical = cirq.NamedQubit.range(3, prefix='l')\n    physical = cirq.LineQubit.range(3)\n    mm = mapping_manager.MappingManager(nx.path_graph(physical), dict(zip(logical, physical)))\n    i0, i1, i2 = [mm.logical_qid_to_int[q] for q in logical]\n    swap_left = ((i0, i1),)\n    swap_right = ((i1, i2),)\n    original_logical_to_physical = np.array(mm.logical_to_physical, copy=True)\n    original_physical_to_logical = np.array(mm.physical_to_logical, copy=True)\n    unresolved = RouteCQC._choose_optimal_swap(mm, [[(i0, i2)], [(i0, i2)]], timestep=0, lookahead_radius=1, sigma=[swap_left, swap_right])\n    assert unresolved is None\n    resolved = RouteCQC._choose_optimal_swap(mm, [[(i0, i2)], [(i1, i2)]], timestep=0, lookahead_radius=2, sigma=[swap_left, swap_right])\n    assert resolved == swap_right\n    end_of_circuit_tie = RouteCQC._choose_optimal_swap(mm, [[(i0, i2)]], timestep=0, lookahead_radius=2, sigma=[swap_left, swap_right])\n    assert end_of_circuit_tie == swap_left\n    np.testing.assert_array_equal(mm.logical_to_physical, original_logical_to_physical)\n    np.testing.assert_array_equal(mm.physical_to_logical, original_physical_to_logical)\n\ndef test_choose_single_and_pair_of_swaps_use_candidate_costs_s1_5():\n    logical3 = cirq.NamedQubit.range(3, prefix='a')\n    physical3 = cirq.LineQubit.range(3)\n    mm3 = mapping_manager.MappingManager(nx.path_graph(physical3), dict(zip(logical3, physical3)))\n    a0, a1, a2 = [mm3.logical_qid_to_int[q] for q in logical3]\n    chosen_single = RouteCQC._choose_single_swap(mm3, [[(a0, a2)], [(a1, a2)]], timestep=0, lookahead_radius=2)\n    assert len(chosen_single) == 1\n    assert frozenset(chosen_single[0]) == frozenset((a1, a2))\n    logical4 = cirq.NamedQubit.range(4, prefix='b')\n    physical4 = cirq.LineQubit.range(4)\n    mm4 = mapping_manager.MappingManager(nx.path_graph(physical4), dict(zip(logical4, physical4)))\n    b0, b1, b2, b3 = [mm4.logical_qid_to_int[q] for q in logical4]\n    chosen_pair = RouteCQC._choose_pair_of_swaps(mm4, [[(b0, b2), (b1, b3)]], timestep=0, lookahead_radius=1)\n    assert len(chosen_pair) == 2\n    assert {frozenset(swap) for swap in chosen_pair} == {frozenset((b0, b1)), frozenset((b2, b3))}\n    assert set(chosen_pair[0]).isdisjoint(chosen_pair[1])\n",
+  "base_test_names": [
+    "test_brute_force_strategy_moves_furthest_pair_along_shortest_path_s0_12",
+    "test_choose_optimal_swap_resolves_with_lookahead_and_reports_unresolved_tie_s1_4",
+    "test_choose_single_and_pair_of_swaps_use_candidate_costs_s1_5",
+    "test_cost_returns_lexicographic_distance_metrics_and_restores_mapping_s1_3",
+    "test_deep_context_unrolls_three_qubit_circuit_operation_before_routing_s1_1",
+    "test_default_line_mapper_routes_embeddable_line_without_swaps_and_preserves_state_s1_2",
+    "test_directional_swap_decomposition_handles_forward_and_reverse_edges_s0_9",
+    "test_directional_swap_replacement_leaves_nonrouting_and_bidirectional_swaps_s0_10",
+    "test_disjoint_nc2_combinations_returns_only_disjoint_pairs_in_input_order_s0_1",
+    "test_get_one_and_two_qubit_ops_as_timesteps_respects_two_qubit_dependencies_s0_3",
+    "test_initial_candidate_swaps_uses_undirected_view_of_directed_device_s0_11",
+    "test_intermediate_custom_key_multiqubit_measurement_is_rejected_s0_5",
+    "test_multiqubit_measurement_timestep_handling_and_terminal_routing_s0_4",
+    "test_public_routing_on_directed_graph_decomposes_inserted_swap_s0_8",
+    "test_route_circuit_rejects_nonmeasurement_operations_over_two_qubits_s0_6",
+    "test_route_cqc_equality_and_repr_round_trip_preserve_graph_s0_2",
+    "test_route_falls_back_to_brute_force_and_tags_inserted_swap_s0_13",
+    "test_routing_inserts_expected_lookahead_swap_and_preserves_complex_state_s0_7"
+  ],
+  "accepted_snippets": [
+    "from types import SimpleNamespace\n\nimport cirq\n\nimport networkx as nx\n\nimport numpy as np\n\nimport pytest\n\nfrom cirq.transformers.routing.route_circuit_cqc import (\n    RouteCQC,\n    _disjoint_nc2_combinations,\n    mapping_manager,\n    ops,\n)\n\ndef _fixed_mapper(mapping):\n    return SimpleNamespace(initial_mapping=lambda _: dict(mapping))\n\ndef _routing_tags(operation):\n    return [tag for tag in operation.tags if isinstance(tag, ops.RoutingSwapTag)]\n\ndef _logical_final_order(logical_qubits, initial_mapping, final_mapping):\n    return [final_mapping[initial_mapping[q]] for q in logical_qubits]\n\ndef test_disjoint_nc2_combinations_returns_only_disjoint_pairs_in_input_order():\n    pairs = [(0, 1), (2, 3), (1, 2), (4, 5)]\n    result = _disjoint_nc2_combinations(pairs)\n    assert result == [\n        ((0, 1), (2, 3)),\n        ((0, 1), (4, 5)),\n        ((2, 3), (4, 5)),\n        ((1, 2), (4, 5)),\n    ]\n    assert all(set(first).isdisjoint(second) for first, second in result)\n    assert _disjoint_nc2_combinations([]) == []\n    assert _disjoint_nc2_combinations([(0, 1)]) == []\n\ndef test_route_cqc_equality_and_repr_round_trip_preserve_graph():\n    q0, q1, q2 = cirq.LineQubit.range(3)\n    graph = nx.Graph([(q0, q1), (q1, q2)])\n    router = RouteCQC(graph)\n    equal_router = RouteCQC(graph.copy())\n    different_graph = graph.copy()\n    different_graph.add_node(cirq.LineQubit(3))\n    assert router == equal_router\n    assert not (router == RouteCQC(different_graph))\n    representation = repr(router)\n    assert representation.startswith(\"cirq.RouteCQC(nx.Graph(\")\n    rebuilt = eval(representation, {\"cirq\": cirq, \"nx\": nx})\n    assert rebuilt == router\n    assert nx.utils.graphs_equal(rebuilt.device_graph, graph)\n\ndef test_get_one_and_two_qubit_ops_as_timesteps_respects_two_qubit_dependencies():\n    a, b, c = cirq.LineQubit.range(3)\n    circuit = cirq.Circuit(\n        cirq.Moment([cirq.X(a), cirq.CNOT(b, c)]),\n        cirq.Moment([cirq.CNOT(a, b)]),\n        cirq.Moment([cirq.Y(a), cirq.Z(c)]),\n    )\n    two_qubit_ops, single_qubit_ops = RouteCQC._get_one_and_two_qubit_ops_as_timesteps(\n        circuit\n    )\n    assert two_qubit_ops == [[cirq.CNOT(b, c)], [cirq.CNOT(a, b)], []]\n    assert single_qubit_ops == [[cirq.X(a)], [cirq.Z(c)], [cirq.Y(a)]]\n    assert sum(map(len, two_qubit_ops)) == 2\n    assert sum(map(len, single_qubit_ops)) == 3\n\ndef test_multiqubit_measurement_timestep_handling_and_terminal_routing():\n    logical = list(cirq.LineQubit.range(3))\n    physical = list(cirq.GridQubit.rect(1, 3))\n    graph = nx.path_graph(physical)\n    mapping = dict(zip(logical, physical))\n    terminal_measurement = cirq.measure(*logical, key=\"readout\")\n    terminal_circuit = cirq.Circuit(terminal_measurement)\n    two_qubit_ops, single_qubit_ops = RouteCQC._get_one_and_two_qubit_ops_as_timesteps(\n        terminal_circuit\n    )\n    assert two_qubit_ops == [[]]\n    assert single_qubit_ops == [[terminal_measurement]]\n    routed, initial_mapping, final_mapping = RouteCQC(graph).route_circuit(\n        terminal_circuit, initial_mapper=_fixed_mapper(mapping)\n    )\n    assert list(routed.all_operations()) == [\n        cirq.measure(*physical, key=\"readout\")\n    ]\n    assert initial_mapping == mapping\n    assert final_mapping == {q: q for q in physical}\n    default_measurement = cirq.measure(*logical)\n    intermediate = cirq.Circuit(\n        cirq.Moment([default_measurement]),\n        cirq.Moment([cirq.X(logical[0])]),\n    )\n    two_qubit_ops, single_qubit_ops = RouteCQC._get_one_and_two_qubit_ops_as_timesteps(\n        intermediate\n    )\n    assert two_qubit_ops == [[]]\n    assert single_qubit_ops == [\n        [\n            cirq.measure(logical[0]),\n            cirq.measure(logical[1]),\n            cirq.measure(logical[2]),\n            cirq.X(logical[0]),\n        ]\n    ]\n\ndef test_intermediate_custom_key_multiqubit_measurement_is_rejected():\n    qubits = cirq.LineQubit.range(3)\n    circuit = cirq.Circuit(\n        cirq.Moment([cirq.measure(*qubits, key=\"custom\")]),\n        cirq.Moment([cirq.X(qubits[0])]),\n    )\n    with pytest.raises(\n        ValueError,\n        match=\"Intermediate measurements on three or more qubits with a custom key\",\n    ):\n        RouteCQC._get_one_and_two_qubit_ops_as_timesteps(circuit)\n\ndef test_route_circuit_rejects_nonmeasurement_operations_over_two_qubits():\n    logical = cirq.LineQubit.range(3)\n    physical = cirq.GridQubit.rect(1, 3)\n    graph = nx.path_graph(physical)\n    circuit = cirq.Circuit(cirq.CCX(*logical))\n    with pytest.raises(\n        ValueError, match=\"Input circuit must only have ops that act on 1 or 2 qubits\"\n    ):\n        RouteCQC(graph).route_circuit(\n            circuit,\n            initial_mapper=_fixed_mapper(dict(zip(logical, physical))),\n        )\n\ndef test_routing_inserts_expected_lookahead_swap_and_preserves_complex_state():\n    logical = cirq.NamedQubit.range(3, prefix=\"l\")\n    physical = cirq.LineQubit.range(3)\n    graph = nx.path_graph(physical)\n    mapping = dict(zip(logical, physical))\n    circuit = cirq.Circuit(\n        cirq.rx(0.37)(logical[0]),\n        cirq.ry(-0.29)(logical[1]),\n        cirq.XPowGate(exponent=0.31, global_shift=-0.5)(logical[2]),\n        cirq.CNOT(logical[0], logical[2]),\n        cirq.CZ(logical[1], logical[2]),\n        cirq.rz(0.23)(logical[0]),\n    )\n    router = RouteCQC(graph)\n    routed, initial_mapping, final_mapping = router.route_circuit(\n        circuit,\n        initial_mapper=_fixed_mapper(mapping),\n        lookahead_radius=8,\n        tag_inserted_swaps=True,\n    )\n    tagged_swaps = [\n        op\n        for op in routed.all_operations()\n        if op.untagged.gate == cirq.SWAP and _routing_tags(op)\n    ]\n    assert len(tagged_swaps) == 1\n    assert len(_routing_tags(tagged_swaps[0])) == 1\n    assert initial_mapping == mapping\n    assert final_mapping == {\n        physical[0]: physical[0],\n        physical[1]: physical[2],\n        physical[2]: physical[1],\n    }\n    assert all(\n        graph.has_edge(*op.qubits)\n        for op in routed.all_operations()\n        if cirq.num_qubits(op) == 2\n    )\n    expected_state = cirq.final_state_vector(\n        circuit, qubit_order=logical, dtype=np.complex128\n    )\n    actual_state = cirq.final_state_vector(\n        routed,\n        qubit_order=_logical_final_order(\n            logical, initial_mapping, final_mapping\n        ),\n        dtype=np.complex128,\n    )\n    assert np.isclose(np.vdot(actual_state, actual_state).real, 1.0, atol=1e-12)\n    cirq.testing.assert_allclose_up_to_global_phase(\n        actual_state, expected_state, atol=1e-8\n    )\n    called_result = router(\n        circuit,\n        initial_mapper=_fixed_mapper(mapping),\n        lookahead_radius=8,\n        tag_inserted_swaps=True,\n    )\n    assert called_result == routed\n\ndef test_public_routing_on_directed_graph_decomposes_inserted_swap():\n    logical = cirq.NamedQubit.range(3, prefix=\"l\")\n    physical = cirq.LineQubit.range(3)\n    graph = nx.DiGraph(\n        [(physical[0], physical[1]), (physical[1], physical[2])]\n    )\n    mapping = dict(zip(logical, physical))\n    circuit = cirq.Circuit(\n        cirq.ry(0.43)(logical[0]),\n        cirq.rx(-0.17)(logical[2]),\n        cirq.CNOT(logical[0], logical[2]),\n    )\n    routed, initial_mapping, final_mapping = RouteCQC(graph).route_circuit(\n        circuit,\n        initial_mapper=_fixed_mapper(mapping),\n        tag_inserted_swaps=True,\n    )\n    operations = list(routed.all_operations())\n    assert sum(op.untagged.gate == cirq.SWAP for op in operations) == 0\n    assert sum(op.untagged.gate == cirq.CNOT for op in operations) == 4\n    tagged_decomposition_ops = [op for op in operations if _routing_tags(op)]\n    assert len(tagged_decomposition_ops) == 7\n    assert all(len(_routing_tags(op)) == 1 for op in tagged_decomposition_ops)\n    assert all(\n        graph.has_edge(*op.qubits)\n        for op in operations\n        if op.untagged.gate == cirq.CNOT\n    )\n    assert initial_mapping == mapping\n    assert set(final_mapping) == set(physical)\n    assert set(final_mapping.values()) == set(physical)\n    expected_state = cirq.final_state_vector(\n        circuit, qubit_order=logical, dtype=np.complex128\n    )\n    actual_state = cirq.final_state_vector(\n        routed,\n        qubit_order=_logical_final_order(\n            logical, initial_mapping, final_mapping\n        ),\n        dtype=np.complex128,\n    )\n    cirq.testing.assert_allclose_up_to_global_phase(\n        actual_state, expected_state, atol=1e-8\n    )\n\ndef test_directional_swap_decomposition_handles_forward_and_reverse_edges():\n    q0, q1 = cirq.LineQubit.range(2)\n    routing_tag = ops.RoutingSwapTag()\n    tagged_swap = cirq.SWAP(q0, q1).with_tags(\"inserted\", routing_tag)\n    for ctrl, target in ((q0, q1), (q1, q0)):\n        graph = nx.DiGraph([(ctrl, target)])\n        result = RouteCQC(graph)._replace_swaps_with_directional_decomposition(\n            cirq.Circuit(tagged_swap), {tagged_swap}\n        )\n        expected_untagged = [\n            cirq.CNOT(ctrl, target),\n            cirq.H(ctrl),\n            cirq.H(target),\n            cirq.CNOT(ctrl, target),\n            cirq.H(ctrl),\n            cirq.H(target),\n            cirq.CNOT(ctrl, target),\n        ]\n        expected = [\n            op.with_tags(\"inserted\", routing_tag) for op in expected_untagged\n        ]\n        assert list(result.all_operations()) == expected\n        assert all(op.tags == tagged_swap.tags for op in result.all_operations())\n        assert np.allclose(\n            cirq.unitary(result),\n            cirq.unitary(cirq.Circuit(cirq.SWAP(q0, q1))),\n            atol=1e-8,\n        )\n\ndef test_directional_swap_replacement_leaves_nonrouting_and_bidirectional_swaps():\n    q0, q1, q2 = cirq.LineQubit.range(3)\n    graph = nx.DiGraph([(q0, q1), (q1, q0)])\n    bidirectional_swap = cirq.SWAP(q0, q1).with_tags(\"routing\")\n    no_edge_swap = cirq.SWAP(q1, q2).with_tags(\"routing\")\n    nonrouting_swap = cirq.SWAP(q0, q1).with_tags(\"user\")\n    circuit = cirq.Circuit(\n        bidirectional_swap,\n        no_edge_swap,\n        nonrouting_swap,\n    )\n    result = RouteCQC(graph)._replace_swaps_with_directional_decomposition(\n        circuit, {bidirectional_swap, no_edge_swap}\n    )\n    assert list(result.all_operations()) == [\n        bidirectional_swap,\n        no_edge_swap,\n        nonrouting_swap,\n    ]\n\ndef test_initial_candidate_swaps_uses_undirected_view_of_directed_device():\n    logical = cirq.NamedQubit.range(3, prefix=\"l\")\n    physical = cirq.LineQubit.range(3)\n    graph = nx.DiGraph(\n        [(physical[0], physical[1]), (physical[2], physical[1])]\n    )\n    mm = mapping_manager.MappingManager(graph, dict(zip(logical, physical)))\n    i0, i1, i2 = [mm.logical_qid_to_int[q] for q in logical]\n    candidates = RouteCQC._initial_candidate_swaps(mm, [(i0, i2)])\n    assert {frozenset(swap) for swap in candidates} == {\n        frozenset((i0, i1)),\n        frozenset((i1, i2)),\n    }\n    assert len(candidates) == 2\n\ndef test_brute_force_strategy_moves_furthest_pair_along_shortest_path():\n    logical = cirq.NamedQubit.range(4, prefix=\"l\")\n    physical = cirq.LineQubit.range(4)\n    mm = mapping_manager.MappingManager(\n        nx.path_graph(physical), dict(zip(logical, physical))\n    )\n    i0, i1, i2, i3 = [mm.logical_qid_to_int[q] for q in logical]\n    swaps = RouteCQC._brute_force_strategy(\n        mm,\n        [[(i0, i2), (i0, i3)]],\n        timestep=0,\n    )\n    assert swaps == ((i0, i1), (i0, i2))\n    assert len(swaps) == mm.dist_on_device(i0, i3, undirected=True) - 1\n    for swap in swaps:\n        mm.apply_swap(*swap)\n    assert mm.dist_on_device(i0, i3, undirected=True) == 1\n\ndef test_route_falls_back_to_brute_force_and_tags_inserted_swap(monkeypatch):\n    logical = cirq.NamedQubit.range(3, prefix=\"l\")\n    physical = cirq.LineQubit.range(3)\n    mm = mapping_manager.MappingManager(\n        nx.path_graph(physical), dict(zip(logical, physical))\n    )\n    def no_choice(\n        cls, manager, two_qubit_ops_ints, timestep, lookahead_radius\n    ):\n        return None\n    monkeypatch.setattr(\n        RouteCQC, \"_choose_single_swap\", classmethod(no_choice)\n    )\n    monkeypatch.setattr(\n        RouteCQC, \"_choose_pair_of_swaps\", classmethod(no_choice)\n    )\n    routed_ops, inserted_swaps = RouteCQC._route(\n        mm,\n        two_qubit_ops=[[cirq.CNOT(logical[0], logical[2])]],\n        single_qubit_ops=[[cirq.X(logical[1])]],\n        lookahead_radius=1,\n        tag_inserted_swaps=True,\n    )\n    assert len(routed_ops) == 1\n    assert len(routed_ops[0]) == 3\n    assert routed_ops[0][0] == cirq.X(physical[1])\n    inserted_swap = routed_ops[0][1]\n    assert inserted_swap.untagged == cirq.SWAP(physical[0], physical[1])\n    assert len(_routing_tags(inserted_swap)) == 1\n    assert inserted_swaps == {inserted_swap}\n    assert routed_ops[0][2] == cirq.CNOT(physical[1], physical[2])\n    logical_zero_int = mm.logical_qid_to_int[logical[0]]\n    final_physical_int = mm.logical_to_physical[logical_zero_int]\n    assert mm.int_to_physical_qid[final_physical_int] == physical[1]",
+    "from types import SimpleNamespace\nimport cirq\nimport networkx as nx\nimport numpy as np\nimport pytest\nfrom cirq.transformers.routing.route_circuit_cqc import RouteCQC, mapping_manager\ndef _fixed_mapper(mapping):\n    return SimpleNamespace(initial_mapping=lambda _: dict(mapping))\ndef _logical_final_order(logical_qubits, initial_mapping, final_mapping):\n    return [final_mapping[initial_mapping[q]] for q in logical_qubits]\ndef test_deep_context_unrolls_three_qubit_circuit_operation_before_routing():\n    logical = cirq.NamedQubit.range(3, prefix=\"l\")\n    physical = cirq.LineQubit.range(3)\n    graph = nx.path_graph(physical)\n    mapping = dict(zip(logical, physical))\n    inner = cirq.FrozenCircuit(\n        cirq.CNOT(logical[0], logical[1]),\n        cirq.CNOT(logical[1], logical[2]),\n    )\n    circuit = cirq.Circuit(cirq.CircuitOperation(inner))\n    router = RouteCQC(graph)\n    for deep in (False, True):\n        with pytest.raises(\n            ValueError,\n            match=r\"Input circuit must only have ops that act on 1 or 2 qubits\\.\",\n        ):\n            router.route_circuit(\n                circuit,\n                initial_mapper=_fixed_mapper(mapping),\n                context=cirq.TransformerContext(deep=deep),\n            )\n    explicitly_unrolled = cirq.Circuit(inner.all_operations())\n    routed, initial_mapping, final_mapping = router.route_circuit(\n        explicitly_unrolled,\n        initial_mapper=_fixed_mapper(mapping),\n        context=cirq.TransformerContext(deep=True),\n    )\n    assert list(routed.all_operations()) == [\n        cirq.CNOT(physical[0], physical[1]),\n        cirq.CNOT(physical[1], physical[2]),\n    ]\n    assert initial_mapping == mapping\n    assert final_mapping == {q: q for q in physical}\ndef test_default_line_mapper_routes_embeddable_line_without_swaps_and_preserves_state():\n    logical = cirq.NamedQubit.range(3, prefix=\"l\")\n    physical = cirq.LineQubit.range(3)\n    graph = nx.path_graph(physical)\n    circuit = cirq.Circuit(\n        cirq.H(logical[0]),\n        cirq.rx(0.21)(logical[1]),\n        cirq.CNOT(logical[0], logical[1]),\n        cirq.CNOT(logical[1], logical[2]),\n    )\n    routed, initial_mapping, final_mapping = RouteCQC(graph).route_circuit(circuit)\n    assert set(initial_mapping) == set(logical)\n    assert set(initial_mapping.values()) == set(physical)\n    assert len(set(initial_mapping.values())) == len(logical)\n    assert final_mapping == {\n        physical[0]: physical[1],\n        physical[1]: physical[0],\n        physical[2]: physical[2],\n    }\n    swap_operations = [\n        op for op in routed.all_operations() if op.untagged.gate == cirq.SWAP\n    ]\n    assert len(swap_operations) == 1\n    assert frozenset(swap_operations[0].qubits) == frozenset(physical[:2])\n    assert all(\n        graph.has_edge(*op.qubits)\n        for op in routed.all_operations()\n        if cirq.num_qubits(op) == 2\n    )\n    expected_state = cirq.final_state_vector(\n        circuit, qubit_order=logical, dtype=np.complex128\n    )\n    actual_state = cirq.final_state_vector(\n        routed,\n        qubit_order=_logical_final_order(logical, initial_mapping, final_mapping),\n        dtype=np.complex128,\n    )\n    assert np.isclose(np.linalg.norm(actual_state), 1.0, atol=1e-12)\n    cirq.testing.assert_allclose_up_to_global_phase(\n        actual_state, expected_state, atol=1e-8\n    )\ndef test_cost_returns_lexicographic_distance_metrics_and_restores_mapping():\n    logical = cirq.NamedQubit.range(3, prefix=\"l\")\n    physical = cirq.LineQubit.range(3)\n    graph = nx.path_graph(physical)\n    mm = mapping_manager.MappingManager(graph, dict(zip(logical, physical)))\n    i0, i1, i2 = [mm.logical_qid_to_int[q] for q in logical]\n    original_logical_to_physical = np.array(mm.logical_to_physical, copy=True)\n    original_physical_to_logical = np.array(mm.physical_to_logical, copy=True)\n    timestep_ops = [(i0, i2), (i0, i1)]\n    unchanged_cost = RouteCQC._cost(mm, (), timestep_ops)\n    swap_cost = RouteCQC._cost(mm, ((i0, i1),), timestep_ops)\n    assert unchanged_cost == (2, 3)\n    assert swap_cost == (1, 2)\n    np.testing.assert_array_equal(\n        mm.logical_to_physical, original_logical_to_physical\n    )\n    np.testing.assert_array_equal(\n        mm.physical_to_logical, original_physical_to_logical\n    )\ndef test_choose_optimal_swap_resolves_with_lookahead_and_reports_unresolved_tie():\n    logical = cirq.NamedQubit.range(3, prefix=\"l\")\n    physical = cirq.LineQubit.range(3)\n    mm = mapping_manager.MappingManager(\n        nx.path_graph(physical), dict(zip(logical, physical))\n    )\n    i0, i1, i2 = [mm.logical_qid_to_int[q] for q in logical]\n    swap_left = ((i0, i1),)\n    swap_right = ((i1, i2),)\n    original_logical_to_physical = np.array(mm.logical_to_physical, copy=True)\n    original_physical_to_logical = np.array(mm.physical_to_logical, copy=True)\n    unresolved = RouteCQC._choose_optimal_swap(\n        mm,\n        [[(i0, i2)], [(i0, i2)]],\n        timestep=0,\n        lookahead_radius=1,\n        sigma=[swap_left, swap_right],\n    )\n    assert unresolved is None\n    resolved = RouteCQC._choose_optimal_swap(\n        mm,\n        [[(i0, i2)], [(i1, i2)]],\n        timestep=0,\n        lookahead_radius=2,\n        sigma=[swap_left, swap_right],\n    )\n    assert resolved == swap_right\n    end_of_circuit_tie = RouteCQC._choose_optimal_swap(\n        mm,\n        [[(i0, i2)]],\n        timestep=0,\n        lookahead_radius=2,\n        sigma=[swap_left, swap_right],\n    )\n    assert end_of_circuit_tie == swap_left\n    np.testing.assert_array_equal(\n        mm.logical_to_physical, original_logical_to_physical\n    )\n    np.testing.assert_array_equal(\n        mm.physical_to_logical, original_physical_to_logical\n    )\ndef test_choose_single_and_pair_of_swaps_use_candidate_costs():\n    logical3 = cirq.NamedQubit.range(3, prefix=\"a\")\n    physical3 = cirq.LineQubit.range(3)\n    mm3 = mapping_manager.MappingManager(\n        nx.path_graph(physical3), dict(zip(logical3, physical3))\n    )\n    a0, a1, a2 = [mm3.logical_qid_to_int[q] for q in logical3]\n    chosen_single = RouteCQC._choose_single_swap(\n        mm3,\n        [[(a0, a2)], [(a1, a2)]],\n        timestep=0,\n        lookahead_radius=2,\n    )\n    assert len(chosen_single) == 1\n    assert frozenset(chosen_single[0]) == frozenset((a1, a2))\n    logical4 = cirq.NamedQubit.range(4, prefix=\"b\")\n    physical4 = cirq.LineQubit.range(4)\n    mm4 = mapping_manager.MappingManager(\n        nx.path_graph(physical4), dict(zip(logical4, physical4))\n    )\n    b0, b1, b2, b3 = [mm4.logical_qid_to_int[q] for q in logical4]\n    chosen_pair = RouteCQC._choose_pair_of_swaps(\n        mm4,\n        [[(b0, b2), (b1, b3)]],\n        timestep=0,\n        lookahead_radius=1,\n    )\n    assert len(chosen_pair) == 2\n    assert {frozenset(swap) for swap in chosen_pair} == {\n        frozenset((b0, b1)),\n        frozenset((b2, b3)),\n    }\n    assert set(chosen_pair[0]).isdisjoint(chosen_pair[1])"
+  ],
+  "covered_lines": [
+    17,
+    19,
+    20,
+    21,
+    23,
+    25,
+    26,
+    27,
+    29,
+    32,
+    35,
+    55,
+    61,
+    107,
+    115,
+    117,
+    150,
+    157,
+    159,
+    210,
+    211,
+    212,
+    216,
+    219,
+    220,
+    221,
+    225,
+    228,
+    231,
+    242,
+    243,
+    244,
+    248,
+    251,
+    261,
+    274,
+    275,
+    277,
+    278,
+    279,
+    280,
+    281,
+    284,
+    285,
+    286,
+    287,
+    288,
+    289,
+    290,
+    292,
+    296,
+    297,
+    299,
+    300,
+    301,
+    303,
+    325,
+    328,
+    329,
+    331,
+    332,
+    333,
+    335,
+    337,
+    339,
+    349,
+    352,
+    354,
+    357,
+    384,
+    391,
+    393,
+    394,
+    395,
+    396,
+    397,
+    398,
+    400,
+    401,
+    402,
+    403,
+    404,
+    406,
+    408,
+    410,
+    412,
+    416,
+    418,
+    419,
+    420,
+    421,
+    422,
+    423,
+    425,
+    426,
+    428,
+    430,
+    431,
+    434,
+    435,
+    436,
+    437,
+    438,
+    440,
+    443,
+    455,
+    458,
+    459,
+    462,
+    470,
+    473,
+    478,
+    486,
+    489,
+    492,
+    508,
+    509,
+    510,
+    512,
+    513,
+    514,
+    515,
+    516,
+    518,
+    525,
+    529,
+    532,
+    537,
+    538,
+    543,
+    554,
+    555,
+    556,
+    557,
+    559,
+    560,
+    561,
+    562,
+    563,
+    564,
+    566,
+    567,
+    569,
+    570
+  ],
+  "fp_cache": {
+    "_disjoint_nc2_combinations": [
+      {
+        "args": [
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 4,
+            "imag_ratio": 0.0,
+            "summary": "list(len=4, [tuple(len=2, [0, 1]), tuple(len=2, [2, 3]), tuple(len=2, [1, 2])])"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 4,
+          "imag_ratio": 0.0,
+          "summary": "list(len=4, [tuple(len=2, [tuple(len=2, [0, 1]), tuple(len=2, [2, 3])]), tuple(len=2, [tuple(len=2, [0, 1]), tuple(len=2, [4, 5])]), tuple(len=2, [tuple(len=2, "
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "list(len=0, [])"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "list(len=0, [])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "list(len=1, [tuple(len=2, [0, 1])])"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "list(len=0, [])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "summary": "list(len=3, [tuple(len=2, [int64(np.int64(0)), int64(np.int64(1))]), tuple(len=2, [int64(np.int64(2)), int64(np.int64(1))]), tuple(len=2, [int64(np.int64(2)), i"
+          }
+        ],
+        "return": {
+          "type": "list",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "summary": "list(len=1, [tuple(len=2, [tuple(len=2, [int64(np.int64(0)), int64(np.int64(1))]), tuple(len=2, [int64(np.int64(2)), int64(np.int64(3))])])])"
+        }
+      }
+    ],
+    "RouteCQC.route_circuit": [
+      {
+        "args": [
+          {
+            "type": "RouteCQC",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "RouteCQC(cirq.RouteCQC(nx.Graph({cirq.GridQubit(0, 0): {cirq.GridQubit(0, 1): {)"
+          },
+          {
+            "type": "CirqCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "is_diagonal": true,
+            "summary": "CirqCircuit(n_q=3, moments=1, n_ops=1)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=3, [CirqCircuit(n_q=3, moments=1, n_ops=1), dict(len=3, keys=[cirq.LineQubit(0), cirq.LineQubit(1), cirq.LineQubit(2)]), dict(len=3, keys=[cirq.GridQu"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "RouteCQC",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "RouteCQC(cirq.RouteCQC(nx.Graph({cirq.LineQubit(0): {cirq.LineQubit(1): {}}, ci)"
+          },
+          {
+            "type": "CirqCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "is_diagonal": false,
+            "summary": "CirqCircuit(n_q=3, moments=3, n_ops=4)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=3, [CirqCircuit(n_q=3, moments=4, n_ops=5), dict(len=3, keys=[cirq.NamedQubit('l2'), cirq.NamedQubit('l1'), cirq.NamedQubit('l0')]), dict(len=3, keys="
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "RouteCQC",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "RouteCQC(cirq.RouteCQC(nx.Graph({cirq.LineQubit(0): {cirq.LineQubit(1): {}}, ci)"
+          },
+          {
+            "type": "CirqCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "is_diagonal": false,
+            "summary": "CirqCircuit(n_q=3, moments=3, n_ops=6)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=3, [CirqCircuit(n_q=3, moments=4, n_ops=7), dict(len=3, keys=[cirq.NamedQubit('l0'), cirq.NamedQubit('l1'), cirq.NamedQubit('l2')]), dict(len=3, keys="
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "RouteCQC",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "RouteCQC(cirq.RouteCQC(nx.Graph({cirq.LineQubit(0): {cirq.LineQubit(1): {}}, ci)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=3, [CirqCircuit(n_q=3, moments=4, n_ops=7), dict(len=3, keys=[cirq.NamedQubit('l0'), cirq.NamedQubit('l1'), cirq.NamedQubit('l2')]), dict(len=3, keys="
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "RouteCQC",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "RouteCQC(cirq.RouteCQC(nx.Graph({cirq.LineQubit(0): {cirq.LineQubit(1): {}}, ci)"
+          },
+          {
+            "type": "CirqCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "is_diagonal": false,
+            "summary": "CirqCircuit(n_q=3, moments=2, n_ops=2)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=3, [CirqCircuit(n_q=3, moments=2, n_ops=2), dict(len=3, keys=[cirq.NamedQubit('l0'), cirq.NamedQubit('l1'), cirq.NamedQubit('l2')]), dict(len=3, keys="
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "RouteCQC",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "RouteCQC(cirq.RouteCQC(nx.Graph({cirq.LineQubit(0): {cirq.LineQubit(1): {}}, ci)"
+          },
+          {
+            "type": "CirqCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "is_diagonal": false,
+            "summary": "CirqCircuit(n_q=3, moments=3, n_ops=4)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=3, [CirqCircuit(n_q=3, moments=4, n_ops=5), dict(len=3, keys=[cirq.NamedQubit('l2'), cirq.NamedQubit('l1'), cirq.NamedQubit('l0')]), dict(len=3, keys="
+        }
+      }
+    ],
+    "RouteCQC.__call__": [
+      {
+        "args": [
+          {
+            "type": "RouteCQC",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "RouteCQC(cirq.RouteCQC(nx.Graph({cirq.LineQubit(0): {cirq.LineQubit(1): {}}, ci)"
+          },
+          {
+            "type": "CirqCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "is_diagonal": false,
+            "summary": "CirqCircuit(n_q=3, moments=3, n_ops=6)"
+          }
+        ],
+        "return": {
+          "type": "CirqCircuit",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "is_diagonal": false,
+          "summary": "CirqCircuit(n_q=3, moments=4, n_ops=7)"
+        }
+      }
+    ],
+    "RouteCQC._replace_swaps_with_directional_decomposition": [
+      {
+        "args": [
+          {
+            "type": "RouteCQC",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "RouteCQC(cirq.RouteCQC(nx.Graph({cirq.LineQubit(0): {cirq.LineQubit(1): {}}, ci)"
+          },
+          {
+            "type": "CirqCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "is_diagonal": false,
+            "summary": "CirqCircuit(n_q=3, moments=3, n_ops=4)"
+          },
+          {
+            "type": "set",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "set({cirq.TaggedOperation(cirq.SWAP(cirq.LineQubit(0), cirq.LineQubit(1)),)"
+          }
+        ],
+        "return": {
+          "type": "CirqCircuit",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "is_diagonal": false,
+          "summary": "CirqCircuit(n_q=3, moments=7, n_ops=10)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "RouteCQC",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "RouteCQC(cirq.RouteCQC(nx.Graph({cirq.LineQubit(0): {cirq.LineQubit(1): {}}, ci)"
+          },
+          {
+            "type": "CirqCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_diagonal": true,
+            "summary": "CirqCircuit(n_q=2, moments=1, n_ops=1)"
+          },
+          {
+            "type": "set",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "set({cirq.TaggedOperation(cirq.SWAP(cirq.LineQubit(0), cirq.LineQubit(1)),)"
+          }
+        ],
+        "return": {
+          "type": "CirqCircuit",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "is_diagonal": false,
+          "summary": "CirqCircuit(n_q=2, moments=5, n_ops=7)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "RouteCQC",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "RouteCQC(cirq.RouteCQC(nx.Graph({cirq.LineQubit(1): {cirq.LineQubit(0): {}}, ci)"
+          },
+          {
+            "type": "CirqCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_diagonal": true,
+            "summary": "CirqCircuit(n_q=2, moments=1, n_ops=1)"
+          },
+          {
+            "type": "set",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "set({cirq.TaggedOperation(cirq.SWAP(cirq.LineQubit(0), cirq.LineQubit(1)),)"
+          }
+        ],
+        "return": {
+          "type": "CirqCircuit",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "is_diagonal": false,
+          "summary": "CirqCircuit(n_q=2, moments=5, n_ops=7)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "RouteCQC",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "RouteCQC(cirq.RouteCQC(nx.Graph({cirq.LineQubit(0): {cirq.LineQubit(1): {}}, ci)"
+          },
+          {
+            "type": "CirqCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "is_diagonal": false,
+            "summary": "CirqCircuit(n_q=3, moments=3, n_ops=3)"
+          },
+          {
+            "type": "set",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "set({cirq.TaggedOperation(cirq.SWAP(cirq.LineQubit(1), cirq.LineQubit(2)),)"
+          }
+        ],
+        "return": {
+          "type": "CirqCircuit",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "is_diagonal": false,
+          "summary": "CirqCircuit(n_q=3, moments=3, n_ops=3)"
+        }
+      }
+    ]
+  },
+  "exc_cache": {
+    "RouteCQC.route_circuit": [
+      {
+        "exc_type": "ValueError",
+        "msg": "Input circuit must only have ops that act on 1 or 2 qubits.",
+        "args": [
+          "RouteCQC(cirq.RouteCQC(nx.Graph({cirq.GridQubit(0, 0): {cirq.GridQubit(0, 1): {)",
+          "CirqCircuit(n_q=3, moments=1, n_ops=1)"
+        ]
+      },
+      {
+        "exc_type": "ValueError",
+        "msg": "Input circuit must only have ops that act on 1 or 2 qubits.",
+        "args": [
+          "RouteCQC(cirq.RouteCQC(nx.Graph({cirq.LineQubit(0): {cirq.LineQubit(1): {}}, ci)",
+          "CirqCircuit(n_q=3, moments=1, n_ops=1)"
+        ]
+      },
+      {
+        "exc_type": "ValueError",
+        "msg": "Input circuit must only have ops that act on 1 or 2 qubits.",
+        "args": [
+          "RouteCQC(cirq.RouteCQC(nx.Graph({cirq.LineQubit(0): {cirq.LineQubit(1): {}}, ci)",
+          "CirqCircuit(n_q=3, moments=1, n_ops=1)"
+        ]
+      },
+      {
+        "exc_type": "ValueError",
+        "msg": "Input circuit must only have ops that act on 1 or 2 qubits.",
+        "args": [
+          "RouteCQC(cirq.RouteCQC(nx.Graph({cirq.LineQubit(0): {cirq.LineQubit(1): {}}, ci)",
+          "CirqCircuit(n_q=3, moments=1, n_ops=1)"
+        ]
+      }
+    ]
+  },
+  "base_meta": {
+    "profile": "claude",
+    "family": "Claude",
+    "protocol": "messages",
+    "endpoint_url": "https://drc.totokens.cc/v1/messages",
+    "requested_model": "claude-sonnet-5",
+    "api_calls": 2,
+    "max_calls": 8,
+    "input_tokens": 37647,
+    "output_tokens": 36782,
+    "reasoning_tokens": 0,
+    "cached_tokens": 0,
+    "cache_write_tokens": 37635,
+    "total_tokens": 74429,
+    "base_tokens": 74429,
+    "p3_tokens": 0,
+    "p3_input_tokens": 0,
+    "p3_output_tokens": 0,
+    "p3_reasoning_tokens": 0,
+    "p3_cached_tokens": 0,
+    "llm_error_count": 0,
+    "llm_errors": [],
+    "length_truncations": 0,
+    "finish_reasons": [
+      "end_turn",
+      "end_turn"
+    ],
+    "temperature_echoes": [],
+    "reasoning_echo_sample": null,
+    "call_records": [
+      {
+        "call_idx": 1,
+        "timestamp": "2026-12-24T04:56:28",
+        "returned_model": "claude-sonnet-5",
+        "finish_reason": "end_turn",
+        "truncated": false,
+        "input_tokens": 23827,
+        "output_tokens": 24480,
+        "reasoning_tokens": 0,
+        "cached_tokens": 0,
+        "cache_write_tokens": 23821,
+        "temperature_echo": null,
+        "reasoning_echo": null,
+        "wall_sec": 153.16,
+        "retries": 0
+      },
+      {
+        "call_idx": 2,
+        "timestamp": "2026-12-24T05:00:35",
+        "returned_model": "claude-sonnet-5",
+        "finish_reason": "end_turn",
+        "truncated": false,
+        "input_tokens": 13820,
+        "output_tokens": 12302,
+        "reasoning_tokens": 0,
+        "cached_tokens": 0,
+        "cache_write_tokens": 13814,
+        "temperature_echo": null,
+        "reasoning_echo": null,
+        "wall_sec": 184.29,
+        "retries": 0
+      }
+    ],
+    "gen_wall_sec": 448.65,
+    "base_wall_sec": 448.65,
+    "p3_wall_sec": 0.0,
+    "diag_probe_wall_sec": 0.0,
+    "returned_models": [
+      "claude-sonnet-5"
+    ],
+    "token_usage_complete": true,
+    "infra_retry_count": 0,
+    "shared_base": "claude/cirq.transformers.routing.route_circuit_cqc/seed42"
+  },
+  "base_cov_pct": 99.31,
+  "generation_sha256": "a0b0ab7e60845de50b1ccf3a6d171a3242d3dbc7d3887ed85992c93b60751d75"
+}

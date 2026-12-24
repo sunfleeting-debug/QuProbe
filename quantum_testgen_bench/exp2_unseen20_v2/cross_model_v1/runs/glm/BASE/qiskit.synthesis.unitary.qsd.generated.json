@@ -1,0 +1,1831 @@
+{
+  "schema": 1,
+  "generation_id": "dcd80b9ef0324122906e4f9692db7439",
+  "method": "BASE",
+  "module_import": "qiskit.synthesis.unitary.qsd",
+  "freeze_id": "dde502c5a94d0fb2e5a0750bb0c9af7d5478e8c1a0428aaf447e6405bbdf0f44",
+  "base_id": null,
+  "codes": {
+    "BASE": "from __future__ import annotations\n\n# === Segment 0 ===\nimport warnings\nimport numpy as np\nimport pytest\nimport scipy.linalg\nfrom qiskit.circuit import QuantumCircuit\nfrom qiskit.circuit.library import CXGate, UnitaryGate\nfrom qiskit.quantum_info import Operator\nfrom qiskit.synthesis.one_qubit import OneQubitEulerDecomposer\nfrom qiskit.synthesis.two_qubit import TwoQubitBasisDecomposer\nfrom qiskit.synthesis.unitary.qsd import _apply_a2, _block_zxz_decomp, _closest_unitary, _demultiplex, _extract_multiplex_blocks, _get_ucrz, _off_diagonals_are_zero, qs_decomposition\n\ndef _random_unitary(rng, dim):\n    \"\"\"Return a deterministic Haar-random-ish unitary.\"\"\"\n    matrix = rng.normal(size=(dim, dim)) + 1j * rng.normal(size=(dim, dim))\n    q, r = np.linalg.qr(matrix)\n    return q * (np.diag(r) / np.abs(np.diag(r)))\n\ndef _assert_same_unitary(actual, expected, atol=2e-07):\n    \"\"\"Assert equality up to the physically irrelevant global phase.\"\"\"\n    actual = np.asarray(actual, dtype=complex)\n    expected = np.asarray(expected, dtype=complex)\n    assert actual.shape == expected.shape\n    overlap = np.vdot(expected.ravel(), actual.ravel())\n    assert abs(overlap) > 1e-12\n    phase = overlap / abs(overlap)\n    np.testing.assert_allclose(actual * phase, expected, atol=atol, rtol=atol)\n\ndef test_qs_decomposition_identity_on_three_qubits_s0_1():\n    identity = np.eye(8, dtype=complex)\n    circuit = qs_decomposition(identity)\n    assert circuit.num_qubits == 3\n    _assert_same_unitary(Operator(circuit).data, identity, atol=1e-12)\n\ndef test_qs_decomposition_one_qubit_complex_unitary_s0_2():\n    rng = np.random.default_rng(42)\n    unitary = _random_unitary(rng, 2)\n    circuit = qs_decomposition(unitary)\n    assert circuit.num_qubits == 1\n    _assert_same_unitary(Operator(circuit).data, unitary)\n\ndef test_qs_decomposition_two_qubit_complex_unitary_s0_3():\n    rng = np.random.default_rng(42)\n    unitary = _random_unitary(rng, 4)\n    circuit = qs_decomposition(unitary)\n    assert circuit.num_qubits == 2\n    _assert_same_unitary(Operator(circuit).data, unitary)\n\n@pytest.mark.parametrize(('opt_a1', 'opt_a2'), [(None, None), (True, True), (False, True), (True, False)])\ndef test_qs_decomposition_three_qubit_options_preserve_unitary_s0_4(opt_a1, opt_a2):\n    rng = np.random.default_rng(42)\n    unitary = _random_unitary(rng, 8)\n    with warnings.catch_warnings():\n        warnings.simplefilter('ignore', DeprecationWarning)\n        circuit = qs_decomposition(unitary, opt_a1=opt_a1, opt_a2=opt_a2)\n    assert circuit.num_qubits == 3\n    _assert_same_unitary(Operator(circuit).data, unitary, atol=5e-07)\n\ndef test_qs_decomposition_with_supported_decomposers_s0_5():\n    rng = np.random.default_rng(42)\n    one_qubit_unitary = _random_unitary(rng, 2)\n    two_qubit_unitary = _random_unitary(rng, 4)\n    one_qubit_circuit = qs_decomposition(one_qubit_unitary, decomposer_1q=OneQubitEulerDecomposer())\n    two_qubit_circuit = qs_decomposition(two_qubit_unitary, decomposer_2q=TwoQubitBasisDecomposer(CXGate()))\n    _assert_same_unitary(Operator(one_qubit_circuit).data, one_qubit_unitary)\n    _assert_same_unitary(Operator(two_qubit_circuit).data, two_qubit_unitary)\n\ndef test_qs_decomposition_arbitrary_one_qubit_callable_warns_and_is_used_s0_6():\n    rng = np.random.default_rng(42)\n    unitary = _random_unitary(rng, 2)\n    received = []\n\n    def arbitrary_decomposer(matrix):\n        received.append(np.array(matrix, copy=True))\n        circuit = QuantumCircuit(1)\n        circuit.append(UnitaryGate(matrix), [0])\n        return circuit\n    with pytest.warns(DeprecationWarning, match='decomposer_1q'):\n        circuit = qs_decomposition(unitary, decomposer_1q=arbitrary_decomposer)\n    assert len(received) == 1\n    np.testing.assert_allclose(received[0], unitary, atol=1e-15)\n    _assert_same_unitary(Operator(circuit).data, unitary, atol=1e-12)\n\ndef test_qs_decomposition_arbitrary_two_qubit_callable_receives_closest_unitary_s0_7():\n    rng = np.random.default_rng(42)\n    matrix = _random_unitary(rng, 4)\n    matrix = matrix + 0.025 * (rng.normal(size=(4, 4)) + 1j * rng.normal(size=(4, 4)))\n    expected = _closest_unitary(matrix)\n    received = []\n\n    def arbitrary_decomposer(received_matrix):\n        received.append(np.array(received_matrix, copy=True))\n        circuit = QuantumCircuit(2)\n        circuit.append(UnitaryGate(received_matrix), [0, 1])\n        return circuit\n    with pytest.warns(DeprecationWarning, match='decomposer_2q'):\n        circuit = qs_decomposition(matrix, decomposer_2q=arbitrary_decomposer)\n    assert len(received) == 1\n    np.testing.assert_allclose(received[0], expected, atol=1e-15)\n    _assert_same_unitary(received[0], expected, atol=1e-12)\n    _assert_same_unitary(Operator(circuit).data, expected, atol=1e-12)\n\ndef test_qs_decomposition_deprecated_optimization_arguments_warn_s0_8():\n    unitary = np.array([[0.0, 1.0], [1.0, 0.0]], dtype=complex)\n    with pytest.warns(DeprecationWarning, match='opt_a1'):\n        circuit = qs_decomposition(unitary, opt_a1=False)\n    _assert_same_unitary(Operator(circuit).data, unitary, atol=1e-12)\n\ndef test_closest_unitary_is_svd_polar_projection_s0_9():\n    rng = np.random.default_rng(42)\n    matrix = _random_unitary(rng, 4)\n    matrix += 0.1 * (rng.normal(size=(4, 4)) + 1j * rng.normal(size=(4, 4)))\n    result = _closest_unitary(matrix)\n    left, _, right_h = scipy.linalg.svd(matrix)\n    expected = left @ right_h\n    np.testing.assert_allclose(result, expected, atol=1e-13)\n    np.testing.assert_allclose(result.conj().T @ result, np.eye(4), atol=1e-12)\n    assert np.linalg.norm(matrix - result) <= np.linalg.norm(matrix - expected) + 1e-12\n\ndef test_block_zxz_decomposition_has_unitary_blocks_and_expected_b_s0_10():\n    rng = np.random.default_rng(42)\n    unitary = _random_unitary(rng, 8)\n    a1, a2, b, c = _block_zxz_decomp(unitary)\n    half = 4\n    np.testing.assert_allclose(a1.conj().T @ a1, np.eye(half), atol=2e-12)\n    np.testing.assert_allclose(a2.conj().T @ a2, np.eye(half), atol=2e-12)\n    np.testing.assert_allclose(c.conj().T @ c, np.eye(half), atol=2e-12)\n    np.testing.assert_allclose(b, 2 * (a1.conj().T @ unitary[:half, :half]) - np.eye(half), atol=1e-12)\n\ndef test_off_diagonals_are_zero_respects_absolute_tolerance_s0_11():\n    zeros = np.zeros((2, 2), dtype=complex)\n    tiny = np.full((2, 2), 5e-13, dtype=complex)\n    large = np.full((2, 2), 2e-12, dtype=complex)\n    assert _off_diagonals_are_zero(zeros, zeros)\n    assert _off_diagonals_are_zero(tiny, -tiny)\n    assert not _off_diagonals_are_zero(large, zeros)\n    assert not _off_diagonals_are_zero(zeros, large)\n\ndef test_apply_a2_without_qsd2q_preserves_circuit_s0_12():\n    circuit = QuantumCircuit(2)\n    circuit.h(0)\n    circuit.cx(0, 1)\n    expected = Operator(circuit).data\n    result = _apply_a2(circuit)\n    _assert_same_unitary(Operator(result).data, expected, atol=1e-10)\n\ndef test_apply_a2_with_single_qsd2q_removes_custom_gate_s0_13():\n    rng = np.random.default_rng(42)\n    unitary = _random_unitary(rng, 4)\n    gate = UnitaryGate(unitary)\n    gate.name = 'qsd2q'\n    circuit = QuantumCircuit(2)\n    circuit.append(gate, [0, 1])\n    result = _apply_a2(circuit)\n    assert all((instruction.operation.name != 'qsd2q' for instruction in result.data))\n    _assert_same_unitary(Operator(result).data, unitary, atol=1e-09)\n\n# === Segment 1 ===\nimport warnings\nimport numpy as np\nimport pytest\nimport scipy.linalg\nfrom qiskit.circuit import QuantumCircuit\nfrom qiskit.circuit.library import CXGate, UnitaryGate\nfrom qiskit.quantum_info import Operator\nfrom qiskit.synthesis.one_qubit import OneQubitEulerDecomposer\nfrom qiskit.synthesis.two_qubit import TwoQubitBasisDecomposer\nfrom qiskit.synthesis.unitary.qsd import _apply_a2, _block_zxz_decomp, _closest_unitary, _demultiplex, _extract_multiplex_blocks, _get_ucrz, _off_diagonals_are_zero, qs_decomposition\n\ndef _random_unitary_s1(rng, dim):\n    \"\"\"Return a deterministic Haar-random-ish unitary.\"\"\"\n    matrix = rng.normal(size=(dim, dim)) + 1j * rng.normal(size=(dim, dim))\n    q, r = np.linalg.qr(matrix)\n    return q * (np.diag(r) / np.abs(np.diag(r)))\n\ndef _assert_same_unitary_s1(actual, expected, atol=2e-07):\n    \"\"\"Assert equality up to the physically irrelevant global phase.\"\"\"\n    actual = np.asarray(actual, dtype=complex)\n    expected = np.asarray(expected, dtype=complex)\n    assert actual.shape == expected.shape\n    overlap = np.vdot(expected.ravel(), actual.ravel())\n    assert abs(overlap) > 1e-12\n    phase = overlap / abs(overlap)\n    np.testing.assert_allclose(actual * phase, expected, atol=atol, rtol=atol)\n\ndef _controlled_multiplex_matrix(block, control):\n    \"\"\"Return a matrix multiplexed by a little-endian control qubit.\"\"\"\n    num_qubits = 3\n    dim = 2 ** num_qubits\n    remaining = [qubit for qubit in range(num_qubits) if qubit != control]\n    full = np.zeros((dim, dim), dtype=complex)\n    for branch in (0, 1):\n        basis = []\n        for compact_index in range(block.shape[0]):\n            index = branch << control\n            for compact_bit, qubit in enumerate(remaining):\n                index |= (compact_index >> compact_bit & 1) << qubit\n            basis.append(index)\n        full[np.ix_(basis, basis)] = block\n    return full\n\ndef _reconstruct_multiplex_blocks(um00, um11, um01, um10, control):\n    \"\"\"Reconstruct a matrix from blocks extracted for a control qubit.\"\"\"\n    num_qubits = 3\n    block_dim = 2 ** (num_qubits - 1)\n    blocks = np.stack([um00, um01, um10, um11], axis=0)\n    blocks = blocks.reshape(2, 2, block_dim, block_dim)\n    blocks = np.transpose(blocks, (0, 2, 1, 3))\n    before = 2 ** control\n    after = 2 ** (num_qubits - control - 1)\n    blocks = blocks.reshape(2, before, after, 2, before, after)\n    blocks = np.moveaxis(blocks, 0, control)\n    blocks = np.moveaxis(blocks, 3, control + 3)\n    return blocks.reshape(2 ** num_qubits, 2 ** num_qubits)\n\n@pytest.mark.parametrize('control', [0, 1, 2])\ndef test_extract_multiplex_blocks_reconstructs_arbitrary_matrix_s1_1(control):\n    rng = np.random.default_rng(42)\n    full = _random_unitary_s1(rng, 8)\n    um00, um11, um01, um10 = _extract_multiplex_blocks(full, control)\n    reconstructed = _reconstruct_multiplex_blocks(um00, um11, um01, um10, control)\n    np.testing.assert_allclose(reconstructed, full, atol=1e-13)\n\n# === Segment 2 ===\nimport numpy as np\nimport pytest\nfrom qiskit.quantum_info import Operator\nfrom qiskit.synthesis.unitary.qsd import _demultiplex, _extract_multiplex_blocks, _get_ucrz\n\ndef _random_unitary_s2(rng, dim):\n    \"\"\"Return a deterministic Haar-random-ish unitary.\"\"\"\n    matrix = rng.normal(size=(dim, dim)) + 1j * rng.normal(size=(dim, dim))\n    q, r = np.linalg.qr(matrix)\n    return q * (np.diag(r) / np.abs(np.diag(r)))\n\ndef _controlled_multiplex_matrix_for_control_axis(block, control):\n    \"\"\"Construct a multiplexed matrix using the control-axis convention of qsd.\"\"\"\n    num_qubits = 3\n    remaining = [axis for axis in range(num_qubits) if axis != control]\n\n    def basis_indices(branch, compact_index):\n        indices = []\n        for compact_axis, matrix_axis in enumerate(remaining):\n            bit = compact_index >> len(remaining) - compact_axis - 1 & 1\n            indices.append((matrix_axis, bit))\n        indices.append((control, branch))\n        matrix_index = 0\n        for matrix_axis, bit in indices:\n            matrix_index |= bit << num_qubits - matrix_axis - 1\n        return matrix_index\n    full = np.zeros((2 ** num_qubits, 2 ** num_qubits), dtype=complex)\n    rows = [basis_indices(0, index) for index in range(block.shape[0])]\n    cols = [basis_indices(1, index) for index in range(block.shape[0])]\n    full[np.ix_(rows, cols)] = 0\n    full[np.ix_(rows, rows)] = block\n    full[np.ix_(cols, cols)] = block\n    return full\n\n@pytest.mark.parametrize('control', [0, 1, 2])\ndef test_extract_multiplex_blocks_for_controlled_unitary_s2_1(control):\n    rng = np.random.default_rng(42)\n    controlled_block = _random_unitary_s2(rng, 4)\n    full = _controlled_multiplex_matrix_for_control_axis(controlled_block, control)\n    um00, um11, um01, um10 = _extract_multiplex_blocks(full, control)\n    np.testing.assert_allclose(um00, controlled_block, atol=1e-14)\n    np.testing.assert_allclose(um11, controlled_block, atol=1e-14)\n    np.testing.assert_allclose(um01, 0, atol=1e-14)\n    np.testing.assert_allclose(um10, 0, atol=1e-14)\n    reconstructed = _controlled_multiplex_matrix_for_control_axis(um00, control)\n    reconstructed_branch = _controlled_multiplex_matrix_for_control_axis(um11, control)\n    np.testing.assert_allclose(reconstructed, full, atol=1e-13)\n    np.testing.assert_allclose(reconstructed_branch, full, atol=1e-13)\n\ndef test_get_ucrz_is_unitary_and_controls_are_selected_correctly_s2_2():\n    angles = np.array([0.13, -0.27, 0.41, -0.59])\n    circuit = _get_ucrz(3, angles)\n    matrix = Operator(circuit).data\n    np.testing.assert_allclose(matrix.conj().T @ matrix, np.eye(8), atol=1e-12)\n    assert circuit.count_ops()['rz'] == len(angles)\n    assert circuit.count_ops()['cx'] == 3\n    all_controls_circuit = _get_ucrz(3, angles, _vw_type='all')\n    all_controls_matrix = Operator(all_controls_circuit).data\n    assert all_controls_circuit.count_ops()['cx'] == 4\n    np.testing.assert_allclose(all_controls_matrix.conj().T @ all_controls_matrix, np.eye(8), atol=1e-12)\n\n@pytest.mark.parametrize('vw_type', ['only_w', 'only_v', 'all'])\ndef test_demultiplex_produces_unitary_circuit_and_matrices_s2_3(vw_type):\n    rng = np.random.default_rng(42)\n    um0 = _random_unitary_s2(rng, 2)\n    um1 = _random_unitary_s2(rng, 2)\n    circuit, vmat, wmat = _demultiplex(um0, um1, opt_a1=True, opt_a2=True, _vw_type=vw_type)\n    matrix = Operator(circuit).data\n    assert circuit.num_qubits == 2\n    assert vmat.shape == (2, 2)\n    assert wmat.shape == (2, 2)\n    np.testing.assert_allclose(matrix.conj().T @ matrix, np.eye(4), atol=2e-12)\n    np.testing.assert_allclose(vmat.conj().T @ vmat, np.eye(2), atol=2e-12)\n    np.testing.assert_allclose(wmat.conj().T @ wmat, np.eye(2), atol=2e-12)\n\n# === Segment 3 ===\nimport numpy as np\nimport pytest\nfrom qiskit.circuit import QuantumCircuit\nfrom qiskit.circuit.library import UnitaryGate\nfrom qiskit.exceptions import QiskitError\nfrom qiskit.quantum_info import Operator\nfrom qiskit.synthesis.unitary.qsd import _apply_a2, _demultiplex, qs_decomposition\n\ndef _random_unitary_s3(rng: np.random.Generator, dim: int) -> np.ndarray:\n    \"\"\"Return a deterministic Haar-random unitary.\"\"\"\n    matrix = rng.normal(size=(dim, dim)) + 1j * rng.normal(size=(dim, dim))\n    q, r = np.linalg.qr(matrix)\n    return q * (np.diag(r) / np.abs(np.diag(r)))\n\ndef _assert_same_unitary_s3(actual, expected, atol: float=2e-07) -> None:\n    \"\"\"Assert equality of two unitaries up to global phase.\"\"\"\n    actual = np.asarray(actual, dtype=complex)\n    expected = np.asarray(expected, dtype=complex)\n    assert actual.shape == expected.shape\n    overlap = np.vdot(expected.ravel(), actual.ravel())\n    assert abs(overlap) > 1e-12\n    phase = overlap / abs(overlap)\n    np.testing.assert_allclose(actual, phase * expected, atol=atol, rtol=atol)\n\n@pytest.mark.parametrize(('opt_a1', 'opt_a2'), [(True, True), (True, False), (False, True), (False, False)])\ndef test_qs_decomposition_three_qubit_optimization_options_s3_1(opt_a1: bool, opt_a2: bool) -> None:\n    \"\"\"Every optimization combination produces the requested three-qubit unitary.\"\"\"\n    rng = np.random.default_rng(42)\n    target = _random_unitary_s3(rng, 8)\n    circuit = qs_decomposition(target, opt_a1=opt_a1, opt_a2=opt_a2)\n    assert circuit.num_qubits == 3\n    assert circuit.num_clbits == 0\n    _assert_same_unitary_s3(Operator(circuit).data, target)\n\ndef test_qs_decomposition_controlled_unitary_s3_2() -> None:\n    \"\"\"A block-diagonal controlled unitary remains controlled after decomposition.\"\"\"\n    rng = np.random.default_rng(42)\n    block = _random_unitary_s3(rng, 4)\n    target = np.zeros((8, 8), dtype=complex)\n    target[:4, :4] = block\n    target[4:, 4:] = block\n    circuit = qs_decomposition(target)\n    assert circuit.num_qubits == 3\n    _assert_same_unitary_s3(Operator(circuit).data, target)\n\ndef test_qs_decomposition_deprecated_arbitrary_one_qubit_decomposer_s3_3() -> None:\n    \"\"\"A legacy callable one-qubit decomposer is accepted with a warning.\"\"\"\n    rng = np.random.default_rng(42)\n    target = _random_unitary_s3(rng, 2)\n\n    def legacy_decomposer(matrix: np.ndarray) -> QuantumCircuit:\n        result = QuantumCircuit(1)\n        result.append(UnitaryGate(matrix), [0])\n        return result\n    with pytest.warns(DeprecationWarning):\n        circuit = qs_decomposition(target, decomposer_1q=legacy_decomposer)\n    assert circuit.num_qubits == 1\n    _assert_same_unitary_s3(Operator(circuit).data, target)\n\ndef test_demultiplex_hermitian_branch_s3_4() -> None:\n    \"\"\"Equal real orthogonal blocks take the Hermitian eigendecomposition branch.\"\"\"\n    block = np.array([[1.0, 0.0], [0.0, -1.0]], dtype=complex)\n    result = _demultiplex(block, block.copy())\n    circuit = result[0]\n    assert circuit.num_qubits == 2\n    _assert_same_unitary_s3(Operator(circuit).data, np.diag([1.0, -1.0, 1.0, -1.0]))\n\n# === Segment 4 ===\nimport numpy as np\nimport pytest\nfrom qiskit.circuit import QuantumCircuit\nfrom qiskit.circuit.library import UnitaryGate\nfrom qiskit.exceptions import QiskitError\nfrom qiskit.quantum_info import Operator\nfrom qiskit.synthesis.unitary.qsd import _apply_a2, _demultiplex, qs_decomposition\n\ndef _random_unitary_s4(rng: np.random.Generator, dim: int) -> np.ndarray:\n    \"\"\"Return a deterministic Haar-random unitary.\"\"\"\n    matrix = rng.normal(size=(dim, dim)) + 1j * rng.normal(size=(dim, dim))\n    q, r = np.linalg.qr(matrix)\n    return q * (np.diag(r) / np.abs(np.diag(r)))\n\ndef _assert_same_unitary_s4(actual, expected, atol: float=2e-07) -> None:\n    \"\"\"Assert equality of two unitaries up to global phase.\"\"\"\n    actual = np.asarray(actual, dtype=complex)\n    expected = np.asarray(expected, dtype=complex)\n    assert actual.shape == expected.shape\n    overlap = np.vdot(expected.ravel(), actual.ravel())\n    assert abs(overlap) > 1e-12\n    phase = overlap / abs(overlap)\n    np.testing.assert_allclose(actual, phase * expected, atol=atol, rtol=atol)\n\ndef test_qs_decomposition_two_qubit_unitary_s4_1() -> None:\n    \"\"\"QSD preserves a general two-qubit unitary, including global phase.\"\"\"\n    rng = np.random.default_rng(42)\n    target = _random_unitary_s4(rng, 4)\n    circuit = qs_decomposition(target)\n    assert circuit.num_qubits == 2\n    assert circuit.num_clbits == 0\n    _assert_same_unitary_s4(Operator(circuit).data, target)\n\n@pytest.mark.parametrize(('opt_a1', 'opt_a2'), [(True, True), (True, False), (False, True), (False, False)])\ndef test_qs_decomposition_three_qubit_optimization_options_s4_2(opt_a1: bool, opt_a2: bool) -> None:\n    \"\"\"Every optimization combination produces the requested three-qubit unitary.\"\"\"\n    rng = np.random.default_rng(42)\n    target = _random_unitary_s4(rng, 8)\n    circuit = qs_decomposition(target, opt_a1=opt_a1, opt_a2=opt_a2)\n    assert circuit.num_qubits == 3\n    assert circuit.num_clbits == 0\n    _assert_same_unitary_s4(Operator(circuit).data, target)\n\ndef test_qs_decomposition_controlled_unitary_s4_3() -> None:\n    \"\"\"A block-diagonal controlled unitary remains controlled after decomposition.\"\"\"\n    rng = np.random.default_rng(42)\n    block = _random_unitary_s4(rng, 4)\n    target = np.zeros((8, 8), dtype=complex)\n    target[:4, :4] = block\n    target[4:, 4:] = block\n    circuit = qs_decomposition(target)\n    assert circuit.num_qubits == 3\n    _assert_same_unitary_s4(Operator(circuit).data, target)\n\ndef test_qs_decomposition_deprecated_arbitrary_decomposer_s4_4() -> None:\n    \"\"\"A legacy callable one-qubit decomposer is accepted with a warning.\"\"\"\n    rng = np.random.default_rng(42)\n    target = _random_unitary_s4(rng, 4)\n\n    def legacy_decomposer(matrix: np.ndarray) -> QuantumCircuit:\n        result = QuantumCircuit(1)\n        result.append(UnitaryGate(matrix), [0])\n        return result\n    with pytest.warns(DeprecationWarning):\n        circuit = qs_decomposition(target, decomposer_1q=legacy_decomposer)\n    assert circuit.num_qubits == 2\n    _assert_same_unitary_s4(Operator(circuit).data, target)\n\ndef test_demultiplex_hermitian_branch_s4_5() -> None:\n    \"\"\"Equal Hermitian blocks take the Hermitian eigendecomposition branch.\"\"\"\n    block = np.array([[1.0, 0.0], [0.0, -1.0]], dtype=complex)\n    result = _demultiplex(block, block.copy())\n    circuit = result[0]\n    expected = np.zeros((4, 4), dtype=complex)\n    expected[:2, :2] = block\n    expected[2:, 2:] = block\n    assert circuit.num_qubits == 2\n    _assert_same_unitary_s4(Operator(circuit).data, expected)\n"
+  },
+  "gen_meta": {
+    "profile": "glm",
+    "family": "GLM",
+    "protocol": "chat_completions",
+    "endpoint_url": "https://api.tokenhub.market/v1/chat/completions",
+    "requested_model": "glm-5.3",
+    "api_calls": 7,
+    "max_calls": 8,
+    "input_tokens": 34737,
+    "output_tokens": 62373,
+    "reasoning_tokens": 49990,
+    "cached_tokens": 11264,
+    "cache_write_tokens": 0,
+    "total_tokens": 97110,
+    "base_tokens": 97110,
+    "p3_tokens": 0,
+    "p3_input_tokens": 0,
+    "p3_output_tokens": 0,
+    "p3_reasoning_tokens": 0,
+    "p3_cached_tokens": 0,
+    "llm_error_count": 0,
+    "llm_errors": [],
+    "length_truncations": 0,
+    "finish_reasons": [
+      "stop",
+      "stop",
+      "stop",
+      "stop",
+      "stop",
+      "stop",
+      "stop"
+    ],
+    "temperature_echoes": [],
+    "reasoning_echo_sample": null,
+    "call_records": [
+      {
+        "call_idx": 1,
+        "timestamp": "2026-12-24T08:51:23",
+        "returned_model": "glm-5.3",
+        "finish_reason": "stop",
+        "truncated": false,
+        "input_tokens": 5226,
+        "output_tokens": 12254,
+        "reasoning_tokens": 9019,
+        "cached_tokens": 640,
+        "cache_write_tokens": 0,
+        "temperature_echo": null,
+        "reasoning_echo": null,
+        "wall_sec": 93.1,
+        "retries": 0
+      },
+      {
+        "call_idx": 2,
+        "timestamp": "2026-12-24T08:53:50",
+        "returned_model": "glm-5.3",
+        "finish_reason": "stop",
+        "truncated": false,
+        "input_tokens": 3671,
+        "output_tokens": 13001,
+        "reasoning_tokens": 11173,
+        "cached_tokens": 640,
+        "cache_write_tokens": 0,
+        "temperature_echo": null,
+        "reasoning_echo": null,
+        "wall_sec": 117.69,
+        "retries": 0
+      },
+      {
+        "call_idx": 3,
+        "timestamp": "2026-12-24T08:55:44",
+        "returned_model": "glm-5.3",
+        "finish_reason": "stop",
+        "truncated": false,
+        "input_tokens": 3987,
+        "output_tokens": 11402,
+        "reasoning_tokens": 10267,
+        "cached_tokens": 128,
+        "cache_write_tokens": 0,
+        "temperature_echo": null,
+        "reasoning_echo": null,
+        "wall_sec": 82.92,
+        "retries": 0
+      },
+      {
+        "call_idx": 4,
+        "timestamp": "2026-12-24T08:57:58",
+        "returned_model": "glm-5.3",
+        "finish_reason": "stop",
+        "truncated": false,
+        "input_tokens": 5081,
+        "output_tokens": 8654,
+        "reasoning_tokens": 7275,
+        "cached_tokens": 128,
+        "cache_write_tokens": 0,
+        "temperature_echo": null,
+        "reasoning_echo": null,
+        "wall_sec": 116.67,
+        "retries": 0
+      },
+      {
+        "call_idx": 5,
+        "timestamp": "2026-12-24T08:59:10",
+        "returned_model": "glm-5.3",
+        "finish_reason": "stop",
+        "truncated": false,
+        "input_tokens": 6636,
+        "output_tokens": 3294,
+        "reasoning_tokens": 2047,
+        "cached_tokens": 4992,
+        "cache_write_tokens": 0,
+        "temperature_echo": null,
+        "reasoning_echo": null,
+        "wall_sec": 39.23,
+        "retries": 0
+      },
+      {
+        "call_idx": 6,
+        "timestamp": "2026-12-24T09:01:07",
+        "returned_model": "glm-5.3",
+        "finish_reason": "stop",
+        "truncated": false,
+        "input_tokens": 4155,
+        "output_tokens": 10710,
+        "reasoning_tokens": 8931,
+        "cached_tokens": 640,
+        "cache_write_tokens": 0,
+        "temperature_echo": null,
+        "reasoning_echo": null,
+        "wall_sec": 80.61,
+        "retries": 0
+      },
+      {
+        "call_idx": 7,
+        "timestamp": "2026-12-24T09:01:36",
+        "returned_model": "glm-5.3",
+        "finish_reason": "stop",
+        "truncated": false,
+        "input_tokens": 5981,
+        "output_tokens": 3058,
+        "reasoning_tokens": 1278,
+        "cached_tokens": 4096,
+        "cache_write_tokens": 0,
+        "temperature_echo": null,
+        "reasoning_echo": null,
+        "wall_sec": 21.15,
+        "retries": 0
+      }
+    ],
+    "gen_wall_sec": 740.07,
+    "base_wall_sec": 740.07,
+    "p3_wall_sec": 0.0,
+    "diag_probe_wall_sec": 0.0,
+    "returned_models": [
+      "glm-5.3"
+    ],
+    "token_usage_complete": true,
+    "infra_retry_count": 0,
+    "shared_base": "glm/qiskit.synthesis.unitary.qsd/seed42"
+  },
+  "base_state": {
+    "module_import": "qiskit.synthesis.unitary.qsd",
+    "base_code": "from __future__ import annotations\n\n# === Segment 0 ===\nimport warnings\nimport numpy as np\nimport pytest\nimport scipy.linalg\nfrom qiskit.circuit import QuantumCircuit\nfrom qiskit.circuit.library import CXGate, UnitaryGate\nfrom qiskit.quantum_info import Operator\nfrom qiskit.synthesis.one_qubit import OneQubitEulerDecomposer\nfrom qiskit.synthesis.two_qubit import TwoQubitBasisDecomposer\nfrom qiskit.synthesis.unitary.qsd import _apply_a2, _block_zxz_decomp, _closest_unitary, _demultiplex, _extract_multiplex_blocks, _get_ucrz, _off_diagonals_are_zero, qs_decomposition\n\ndef _random_unitary(rng, dim):\n    \"\"\"Return a deterministic Haar-random-ish unitary.\"\"\"\n    matrix = rng.normal(size=(dim, dim)) + 1j * rng.normal(size=(dim, dim))\n    q, r = np.linalg.qr(matrix)\n    return q * (np.diag(r) / np.abs(np.diag(r)))\n\ndef _assert_same_unitary(actual, expected, atol=2e-07):\n    \"\"\"Assert equality up to the physically irrelevant global phase.\"\"\"\n    actual = np.asarray(actual, dtype=complex)\n    expected = np.asarray(expected, dtype=complex)\n    assert actual.shape == expected.shape\n    overlap = np.vdot(expected.ravel(), actual.ravel())\n    assert abs(overlap) > 1e-12\n    phase = overlap / abs(overlap)\n    np.testing.assert_allclose(actual * phase, expected, atol=atol, rtol=atol)\n\ndef test_qs_decomposition_identity_on_three_qubits_s0_1():\n    identity = np.eye(8, dtype=complex)\n    circuit = qs_decomposition(identity)\n    assert circuit.num_qubits == 3\n    _assert_same_unitary(Operator(circuit).data, identity, atol=1e-12)\n\ndef test_qs_decomposition_one_qubit_complex_unitary_s0_2():\n    rng = np.random.default_rng(42)\n    unitary = _random_unitary(rng, 2)\n    circuit = qs_decomposition(unitary)\n    assert circuit.num_qubits == 1\n    _assert_same_unitary(Operator(circuit).data, unitary)\n\ndef test_qs_decomposition_two_qubit_complex_unitary_s0_3():\n    rng = np.random.default_rng(42)\n    unitary = _random_unitary(rng, 4)\n    circuit = qs_decomposition(unitary)\n    assert circuit.num_qubits == 2\n    _assert_same_unitary(Operator(circuit).data, unitary)\n\n@pytest.mark.parametrize(('opt_a1', 'opt_a2'), [(None, None), (True, True), (False, True), (True, False)])\ndef test_qs_decomposition_three_qubit_options_preserve_unitary_s0_4(opt_a1, opt_a2):\n    rng = np.random.default_rng(42)\n    unitary = _random_unitary(rng, 8)\n    with warnings.catch_warnings():\n        warnings.simplefilter('ignore', DeprecationWarning)\n        circuit = qs_decomposition(unitary, opt_a1=opt_a1, opt_a2=opt_a2)\n    assert circuit.num_qubits == 3\n    _assert_same_unitary(Operator(circuit).data, unitary, atol=5e-07)\n\ndef test_qs_decomposition_with_supported_decomposers_s0_5():\n    rng = np.random.default_rng(42)\n    one_qubit_unitary = _random_unitary(rng, 2)\n    two_qubit_unitary = _random_unitary(rng, 4)\n    one_qubit_circuit = qs_decomposition(one_qubit_unitary, decomposer_1q=OneQubitEulerDecomposer())\n    two_qubit_circuit = qs_decomposition(two_qubit_unitary, decomposer_2q=TwoQubitBasisDecomposer(CXGate()))\n    _assert_same_unitary(Operator(one_qubit_circuit).data, one_qubit_unitary)\n    _assert_same_unitary(Operator(two_qubit_circuit).data, two_qubit_unitary)\n\ndef test_qs_decomposition_arbitrary_one_qubit_callable_warns_and_is_used_s0_6():\n    rng = np.random.default_rng(42)\n    unitary = _random_unitary(rng, 2)\n    received = []\n\n    def arbitrary_decomposer(matrix):\n        received.append(np.array(matrix, copy=True))\n        circuit = QuantumCircuit(1)\n        circuit.append(UnitaryGate(matrix), [0])\n        return circuit\n    with pytest.warns(DeprecationWarning, match='decomposer_1q'):\n        circuit = qs_decomposition(unitary, decomposer_1q=arbitrary_decomposer)\n    assert len(received) == 1\n    np.testing.assert_allclose(received[0], unitary, atol=1e-15)\n    _assert_same_unitary(Operator(circuit).data, unitary, atol=1e-12)\n\ndef test_qs_decomposition_arbitrary_two_qubit_callable_receives_closest_unitary_s0_7():\n    rng = np.random.default_rng(42)\n    matrix = _random_unitary(rng, 4)\n    matrix = matrix + 0.025 * (rng.normal(size=(4, 4)) + 1j * rng.normal(size=(4, 4)))\n    expected = _closest_unitary(matrix)\n    received = []\n\n    def arbitrary_decomposer(received_matrix):\n        received.append(np.array(received_matrix, copy=True))\n        circuit = QuantumCircuit(2)\n        circuit.append(UnitaryGate(received_matrix), [0, 1])\n        return circuit\n    with pytest.warns(DeprecationWarning, match='decomposer_2q'):\n        circuit = qs_decomposition(matrix, decomposer_2q=arbitrary_decomposer)\n    assert len(received) == 1\n    np.testing.assert_allclose(received[0], expected, atol=1e-15)\n    _assert_same_unitary(received[0], expected, atol=1e-12)\n    _assert_same_unitary(Operator(circuit).data, expected, atol=1e-12)\n\ndef test_qs_decomposition_deprecated_optimization_arguments_warn_s0_8():\n    unitary = np.array([[0.0, 1.0], [1.0, 0.0]], dtype=complex)\n    with pytest.warns(DeprecationWarning, match='opt_a1'):\n        circuit = qs_decomposition(unitary, opt_a1=False)\n    _assert_same_unitary(Operator(circuit).data, unitary, atol=1e-12)\n\ndef test_closest_unitary_is_svd_polar_projection_s0_9():\n    rng = np.random.default_rng(42)\n    matrix = _random_unitary(rng, 4)\n    matrix += 0.1 * (rng.normal(size=(4, 4)) + 1j * rng.normal(size=(4, 4)))\n    result = _closest_unitary(matrix)\n    left, _, right_h = scipy.linalg.svd(matrix)\n    expected = left @ right_h\n    np.testing.assert_allclose(result, expected, atol=1e-13)\n    np.testing.assert_allclose(result.conj().T @ result, np.eye(4), atol=1e-12)\n    assert np.linalg.norm(matrix - result) <= np.linalg.norm(matrix - expected) + 1e-12\n\ndef test_block_zxz_decomposition_has_unitary_blocks_and_expected_b_s0_10():\n    rng = np.random.default_rng(42)\n    unitary = _random_unitary(rng, 8)\n    a1, a2, b, c = _block_zxz_decomp(unitary)\n    half = 4\n    np.testing.assert_allclose(a1.conj().T @ a1, np.eye(half), atol=2e-12)\n    np.testing.assert_allclose(a2.conj().T @ a2, np.eye(half), atol=2e-12)\n    np.testing.assert_allclose(c.conj().T @ c, np.eye(half), atol=2e-12)\n    np.testing.assert_allclose(b, 2 * (a1.conj().T @ unitary[:half, :half]) - np.eye(half), atol=1e-12)\n\ndef test_off_diagonals_are_zero_respects_absolute_tolerance_s0_11():\n    zeros = np.zeros((2, 2), dtype=complex)\n    tiny = np.full((2, 2), 5e-13, dtype=complex)\n    large = np.full((2, 2), 2e-12, dtype=complex)\n    assert _off_diagonals_are_zero(zeros, zeros)\n    assert _off_diagonals_are_zero(tiny, -tiny)\n    assert not _off_diagonals_are_zero(large, zeros)\n    assert not _off_diagonals_are_zero(zeros, large)\n\ndef test_apply_a2_without_qsd2q_preserves_circuit_s0_12():\n    circuit = QuantumCircuit(2)\n    circuit.h(0)\n    circuit.cx(0, 1)\n    expected = Operator(circuit).data\n    result = _apply_a2(circuit)\n    _assert_same_unitary(Operator(result).data, expected, atol=1e-10)\n\ndef test_apply_a2_with_single_qsd2q_removes_custom_gate_s0_13():\n    rng = np.random.default_rng(42)\n    unitary = _random_unitary(rng, 4)\n    gate = UnitaryGate(unitary)\n    gate.name = 'qsd2q'\n    circuit = QuantumCircuit(2)\n    circuit.append(gate, [0, 1])\n    result = _apply_a2(circuit)\n    assert all((instruction.operation.name != 'qsd2q' for instruction in result.data))\n    _assert_same_unitary(Operator(result).data, unitary, atol=1e-09)\n\n# === Segment 1 ===\nimport warnings\nimport numpy as np\nimport pytest\nimport scipy.linalg\nfrom qiskit.circuit import QuantumCircuit\nfrom qiskit.circuit.library import CXGate, UnitaryGate\nfrom qiskit.quantum_info import Operator\nfrom qiskit.synthesis.one_qubit import OneQubitEulerDecomposer\nfrom qiskit.synthesis.two_qubit import TwoQubitBasisDecomposer\nfrom qiskit.synthesis.unitary.qsd import _apply_a2, _block_zxz_decomp, _closest_unitary, _demultiplex, _extract_multiplex_blocks, _get_ucrz, _off_diagonals_are_zero, qs_decomposition\n\ndef _random_unitary_s1(rng, dim):\n    \"\"\"Return a deterministic Haar-random-ish unitary.\"\"\"\n    matrix = rng.normal(size=(dim, dim)) + 1j * rng.normal(size=(dim, dim))\n    q, r = np.linalg.qr(matrix)\n    return q * (np.diag(r) / np.abs(np.diag(r)))\n\ndef _assert_same_unitary_s1(actual, expected, atol=2e-07):\n    \"\"\"Assert equality up to the physically irrelevant global phase.\"\"\"\n    actual = np.asarray(actual, dtype=complex)\n    expected = np.asarray(expected, dtype=complex)\n    assert actual.shape == expected.shape\n    overlap = np.vdot(expected.ravel(), actual.ravel())\n    assert abs(overlap) > 1e-12\n    phase = overlap / abs(overlap)\n    np.testing.assert_allclose(actual * phase, expected, atol=atol, rtol=atol)\n\ndef _controlled_multiplex_matrix(block, control):\n    \"\"\"Return a matrix multiplexed by a little-endian control qubit.\"\"\"\n    num_qubits = 3\n    dim = 2 ** num_qubits\n    remaining = [qubit for qubit in range(num_qubits) if qubit != control]\n    full = np.zeros((dim, dim), dtype=complex)\n    for branch in (0, 1):\n        basis = []\n        for compact_index in range(block.shape[0]):\n            index = branch << control\n            for compact_bit, qubit in enumerate(remaining):\n                index |= (compact_index >> compact_bit & 1) << qubit\n            basis.append(index)\n        full[np.ix_(basis, basis)] = block\n    return full\n\ndef _reconstruct_multiplex_blocks(um00, um11, um01, um10, control):\n    \"\"\"Reconstruct a matrix from blocks extracted for a control qubit.\"\"\"\n    num_qubits = 3\n    block_dim = 2 ** (num_qubits - 1)\n    blocks = np.stack([um00, um01, um10, um11], axis=0)\n    blocks = blocks.reshape(2, 2, block_dim, block_dim)\n    blocks = np.transpose(blocks, (0, 2, 1, 3))\n    before = 2 ** control\n    after = 2 ** (num_qubits - control - 1)\n    blocks = blocks.reshape(2, before, after, 2, before, after)\n    blocks = np.moveaxis(blocks, 0, control)\n    blocks = np.moveaxis(blocks, 3, control + 3)\n    return blocks.reshape(2 ** num_qubits, 2 ** num_qubits)\n\n@pytest.mark.parametrize('control', [0, 1, 2])\ndef test_extract_multiplex_blocks_reconstructs_arbitrary_matrix_s1_1(control):\n    rng = np.random.default_rng(42)\n    full = _random_unitary_s1(rng, 8)\n    um00, um11, um01, um10 = _extract_multiplex_blocks(full, control)\n    reconstructed = _reconstruct_multiplex_blocks(um00, um11, um01, um10, control)\n    np.testing.assert_allclose(reconstructed, full, atol=1e-13)\n\n# === Segment 2 ===\nimport numpy as np\nimport pytest\nfrom qiskit.quantum_info import Operator\nfrom qiskit.synthesis.unitary.qsd import _demultiplex, _extract_multiplex_blocks, _get_ucrz\n\ndef _random_unitary_s2(rng, dim):\n    \"\"\"Return a deterministic Haar-random-ish unitary.\"\"\"\n    matrix = rng.normal(size=(dim, dim)) + 1j * rng.normal(size=(dim, dim))\n    q, r = np.linalg.qr(matrix)\n    return q * (np.diag(r) / np.abs(np.diag(r)))\n\ndef _controlled_multiplex_matrix_for_control_axis(block, control):\n    \"\"\"Construct a multiplexed matrix using the control-axis convention of qsd.\"\"\"\n    num_qubits = 3\n    remaining = [axis for axis in range(num_qubits) if axis != control]\n\n    def basis_indices(branch, compact_index):\n        indices = []\n        for compact_axis, matrix_axis in enumerate(remaining):\n            bit = compact_index >> len(remaining) - compact_axis - 1 & 1\n            indices.append((matrix_axis, bit))\n        indices.append((control, branch))\n        matrix_index = 0\n        for matrix_axis, bit in indices:\n            matrix_index |= bit << num_qubits - matrix_axis - 1\n        return matrix_index\n    full = np.zeros((2 ** num_qubits, 2 ** num_qubits), dtype=complex)\n    rows = [basis_indices(0, index) for index in range(block.shape[0])]\n    cols = [basis_indices(1, index) for index in range(block.shape[0])]\n    full[np.ix_(rows, cols)] = 0\n    full[np.ix_(rows, rows)] = block\n    full[np.ix_(cols, cols)] = block\n    return full\n\n@pytest.mark.parametrize('control', [0, 1, 2])\ndef test_extract_multiplex_blocks_for_controlled_unitary_s2_1(control):\n    rng = np.random.default_rng(42)\n    controlled_block = _random_unitary_s2(rng, 4)\n    full = _controlled_multiplex_matrix_for_control_axis(controlled_block, control)\n    um00, um11, um01, um10 = _extract_multiplex_blocks(full, control)\n    np.testing.assert_allclose(um00, controlled_block, atol=1e-14)\n    np.testing.assert_allclose(um11, controlled_block, atol=1e-14)\n    np.testing.assert_allclose(um01, 0, atol=1e-14)\n    np.testing.assert_allclose(um10, 0, atol=1e-14)\n    reconstructed = _controlled_multiplex_matrix_for_control_axis(um00, control)\n    reconstructed_branch = _controlled_multiplex_matrix_for_control_axis(um11, control)\n    np.testing.assert_allclose(reconstructed, full, atol=1e-13)\n    np.testing.assert_allclose(reconstructed_branch, full, atol=1e-13)\n\ndef test_get_ucrz_is_unitary_and_controls_are_selected_correctly_s2_2():\n    angles = np.array([0.13, -0.27, 0.41, -0.59])\n    circuit = _get_ucrz(3, angles)\n    matrix = Operator(circuit).data\n    np.testing.assert_allclose(matrix.conj().T @ matrix, np.eye(8), atol=1e-12)\n    assert circuit.count_ops()['rz'] == len(angles)\n    assert circuit.count_ops()['cx'] == 3\n    all_controls_circuit = _get_ucrz(3, angles, _vw_type='all')\n    all_controls_matrix = Operator(all_controls_circuit).data\n    assert all_controls_circuit.count_ops()['cx'] == 4\n    np.testing.assert_allclose(all_controls_matrix.conj().T @ all_controls_matrix, np.eye(8), atol=1e-12)\n\n@pytest.mark.parametrize('vw_type', ['only_w', 'only_v', 'all'])\ndef test_demultiplex_produces_unitary_circuit_and_matrices_s2_3(vw_type):\n    rng = np.random.default_rng(42)\n    um0 = _random_unitary_s2(rng, 2)\n    um1 = _random_unitary_s2(rng, 2)\n    circuit, vmat, wmat = _demultiplex(um0, um1, opt_a1=True, opt_a2=True, _vw_type=vw_type)\n    matrix = Operator(circuit).data\n    assert circuit.num_qubits == 2\n    assert vmat.shape == (2, 2)\n    assert wmat.shape == (2, 2)\n    np.testing.assert_allclose(matrix.conj().T @ matrix, np.eye(4), atol=2e-12)\n    np.testing.assert_allclose(vmat.conj().T @ vmat, np.eye(2), atol=2e-12)\n    np.testing.assert_allclose(wmat.conj().T @ wmat, np.eye(2), atol=2e-12)\n\n# === Segment 3 ===\nimport numpy as np\nimport pytest\nfrom qiskit.circuit import QuantumCircuit\nfrom qiskit.circuit.library import UnitaryGate\nfrom qiskit.exceptions import QiskitError\nfrom qiskit.quantum_info import Operator\nfrom qiskit.synthesis.unitary.qsd import _apply_a2, _demultiplex, qs_decomposition\n\ndef _random_unitary_s3(rng: np.random.Generator, dim: int) -> np.ndarray:\n    \"\"\"Return a deterministic Haar-random unitary.\"\"\"\n    matrix = rng.normal(size=(dim, dim)) + 1j * rng.normal(size=(dim, dim))\n    q, r = np.linalg.qr(matrix)\n    return q * (np.diag(r) / np.abs(np.diag(r)))\n\ndef _assert_same_unitary_s3(actual, expected, atol: float=2e-07) -> None:\n    \"\"\"Assert equality of two unitaries up to global phase.\"\"\"\n    actual = np.asarray(actual, dtype=complex)\n    expected = np.asarray(expected, dtype=complex)\n    assert actual.shape == expected.shape\n    overlap = np.vdot(expected.ravel(), actual.ravel())\n    assert abs(overlap) > 1e-12\n    phase = overlap / abs(overlap)\n    np.testing.assert_allclose(actual, phase * expected, atol=atol, rtol=atol)\n\n@pytest.mark.parametrize(('opt_a1', 'opt_a2'), [(True, True), (True, False), (False, True), (False, False)])\ndef test_qs_decomposition_three_qubit_optimization_options_s3_1(opt_a1: bool, opt_a2: bool) -> None:\n    \"\"\"Every optimization combination produces the requested three-qubit unitary.\"\"\"\n    rng = np.random.default_rng(42)\n    target = _random_unitary_s3(rng, 8)\n    circuit = qs_decomposition(target, opt_a1=opt_a1, opt_a2=opt_a2)\n    assert circuit.num_qubits == 3\n    assert circuit.num_clbits == 0\n    _assert_same_unitary_s3(Operator(circuit).data, target)\n\ndef test_qs_decomposition_controlled_unitary_s3_2() -> None:\n    \"\"\"A block-diagonal controlled unitary remains controlled after decomposition.\"\"\"\n    rng = np.random.default_rng(42)\n    block = _random_unitary_s3(rng, 4)\n    target = np.zeros((8, 8), dtype=complex)\n    target[:4, :4] = block\n    target[4:, 4:] = block\n    circuit = qs_decomposition(target)\n    assert circuit.num_qubits == 3\n    _assert_same_unitary_s3(Operator(circuit).data, target)\n\ndef test_qs_decomposition_deprecated_arbitrary_one_qubit_decomposer_s3_3() -> None:\n    \"\"\"A legacy callable one-qubit decomposer is accepted with a warning.\"\"\"\n    rng = np.random.default_rng(42)\n    target = _random_unitary_s3(rng, 2)\n\n    def legacy_decomposer(matrix: np.ndarray) -> QuantumCircuit:\n        result = QuantumCircuit(1)\n        result.append(UnitaryGate(matrix), [0])\n        return result\n    with pytest.warns(DeprecationWarning):\n        circuit = qs_decomposition(target, decomposer_1q=legacy_decomposer)\n    assert circuit.num_qubits == 1\n    _assert_same_unitary_s3(Operator(circuit).data, target)\n\ndef test_demultiplex_hermitian_branch_s3_4() -> None:\n    \"\"\"Equal real orthogonal blocks take the Hermitian eigendecomposition branch.\"\"\"\n    block = np.array([[1.0, 0.0], [0.0, -1.0]], dtype=complex)\n    result = _demultiplex(block, block.copy())\n    circuit = result[0]\n    assert circuit.num_qubits == 2\n    _assert_same_unitary_s3(Operator(circuit).data, np.diag([1.0, -1.0, 1.0, -1.0]))\n\n# === Segment 4 ===\nimport numpy as np\nimport pytest\nfrom qiskit.circuit import QuantumCircuit\nfrom qiskit.circuit.library import UnitaryGate\nfrom qiskit.exceptions import QiskitError\nfrom qiskit.quantum_info import Operator\nfrom qiskit.synthesis.unitary.qsd import _apply_a2, _demultiplex, qs_decomposition\n\ndef _random_unitary_s4(rng: np.random.Generator, dim: int) -> np.ndarray:\n    \"\"\"Return a deterministic Haar-random unitary.\"\"\"\n    matrix = rng.normal(size=(dim, dim)) + 1j * rng.normal(size=(dim, dim))\n    q, r = np.linalg.qr(matrix)\n    return q * (np.diag(r) / np.abs(np.diag(r)))\n\ndef _assert_same_unitary_s4(actual, expected, atol: float=2e-07) -> None:\n    \"\"\"Assert equality of two unitaries up to global phase.\"\"\"\n    actual = np.asarray(actual, dtype=complex)\n    expected = np.asarray(expected, dtype=complex)\n    assert actual.shape == expected.shape\n    overlap = np.vdot(expected.ravel(), actual.ravel())\n    assert abs(overlap) > 1e-12\n    phase = overlap / abs(overlap)\n    np.testing.assert_allclose(actual, phase * expected, atol=atol, rtol=atol)\n\ndef test_qs_decomposition_two_qubit_unitary_s4_1() -> None:\n    \"\"\"QSD preserves a general two-qubit unitary, including global phase.\"\"\"\n    rng = np.random.default_rng(42)\n    target = _random_unitary_s4(rng, 4)\n    circuit = qs_decomposition(target)\n    assert circuit.num_qubits == 2\n    assert circuit.num_clbits == 0\n    _assert_same_unitary_s4(Operator(circuit).data, target)\n\n@pytest.mark.parametrize(('opt_a1', 'opt_a2'), [(True, True), (True, False), (False, True), (False, False)])\ndef test_qs_decomposition_three_qubit_optimization_options_s4_2(opt_a1: bool, opt_a2: bool) -> None:\n    \"\"\"Every optimization combination produces the requested three-qubit unitary.\"\"\"\n    rng = np.random.default_rng(42)\n    target = _random_unitary_s4(rng, 8)\n    circuit = qs_decomposition(target, opt_a1=opt_a1, opt_a2=opt_a2)\n    assert circuit.num_qubits == 3\n    assert circuit.num_clbits == 0\n    _assert_same_unitary_s4(Operator(circuit).data, target)\n\ndef test_qs_decomposition_controlled_unitary_s4_3() -> None:\n    \"\"\"A block-diagonal controlled unitary remains controlled after decomposition.\"\"\"\n    rng = np.random.default_rng(42)\n    block = _random_unitary_s4(rng, 4)\n    target = np.zeros((8, 8), dtype=complex)\n    target[:4, :4] = block\n    target[4:, 4:] = block\n    circuit = qs_decomposition(target)\n    assert circuit.num_qubits == 3\n    _assert_same_unitary_s4(Operator(circuit).data, target)\n\ndef test_qs_decomposition_deprecated_arbitrary_decomposer_s4_4() -> None:\n    \"\"\"A legacy callable one-qubit decomposer is accepted with a warning.\"\"\"\n    rng = np.random.default_rng(42)\n    target = _random_unitary_s4(rng, 4)\n\n    def legacy_decomposer(matrix: np.ndarray) -> QuantumCircuit:\n        result = QuantumCircuit(1)\n        result.append(UnitaryGate(matrix), [0])\n        return result\n    with pytest.warns(DeprecationWarning):\n        circuit = qs_decomposition(target, decomposer_1q=legacy_decomposer)\n    assert circuit.num_qubits == 2\n    _assert_same_unitary_s4(Operator(circuit).data, target)\n\ndef test_demultiplex_hermitian_branch_s4_5() -> None:\n    \"\"\"Equal Hermitian blocks take the Hermitian eigendecomposition branch.\"\"\"\n    block = np.array([[1.0, 0.0], [0.0, -1.0]], dtype=complex)\n    result = _demultiplex(block, block.copy())\n    circuit = result[0]\n    expected = np.zeros((4, 4), dtype=complex)\n    expected[:2, :2] = block\n    expected[2:, 2:] = block\n    assert circuit.num_qubits == 2\n    _assert_same_unitary_s4(Operator(circuit).data, expected)\n",
+    "base_test_names": [
+      "test_apply_a2_with_single_qsd2q_removes_custom_gate_s0_13",
+      "test_apply_a2_without_qsd2q_preserves_circuit_s0_12",
+      "test_block_zxz_decomposition_has_unitary_blocks_and_expected_b_s0_10",
+      "test_closest_unitary_is_svd_polar_projection_s0_9",
+      "test_demultiplex_hermitian_branch_s3_4",
+      "test_demultiplex_hermitian_branch_s4_5",
+      "test_demultiplex_produces_unitary_circuit_and_matrices_s2_3",
+      "test_extract_multiplex_blocks_for_controlled_unitary_s2_1",
+      "test_extract_multiplex_blocks_reconstructs_arbitrary_matrix_s1_1",
+      "test_get_ucrz_is_unitary_and_controls_are_selected_correctly_s2_2",
+      "test_off_diagonals_are_zero_respects_absolute_tolerance_s0_11",
+      "test_qs_decomposition_arbitrary_one_qubit_callable_warns_and_is_used_s0_6",
+      "test_qs_decomposition_arbitrary_two_qubit_callable_receives_closest_unitary_s0_7",
+      "test_qs_decomposition_controlled_unitary_s3_2",
+      "test_qs_decomposition_controlled_unitary_s4_3",
+      "test_qs_decomposition_deprecated_arbitrary_decomposer_s4_4",
+      "test_qs_decomposition_deprecated_arbitrary_one_qubit_decomposer_s3_3",
+      "test_qs_decomposition_deprecated_optimization_arguments_warn_s0_8",
+      "test_qs_decomposition_identity_on_three_qubits_s0_1",
+      "test_qs_decomposition_one_qubit_complex_unitary_s0_2",
+      "test_qs_decomposition_three_qubit_optimization_options_s3_1",
+      "test_qs_decomposition_three_qubit_optimization_options_s4_2",
+      "test_qs_decomposition_three_qubit_options_preserve_unitary_s0_4",
+      "test_qs_decomposition_two_qubit_complex_unitary_s0_3",
+      "test_qs_decomposition_two_qubit_unitary_s4_1",
+      "test_qs_decomposition_with_supported_decomposers_s0_5"
+    ],
+    "accepted_snippets": [
+      "import warnings\n\nimport numpy as np\n\nimport pytest\n\nimport scipy.linalg\n\nfrom qiskit.circuit import QuantumCircuit\n\nfrom qiskit.circuit.library import CXGate, UnitaryGate\n\nfrom qiskit.quantum_info import Operator\n\nfrom qiskit.synthesis.one_qubit import OneQubitEulerDecomposer\n\nfrom qiskit.synthesis.two_qubit import TwoQubitBasisDecomposer\n\nfrom qiskit.synthesis.unitary.qsd import (\n    _apply_a2,\n    _block_zxz_decomp,\n    _closest_unitary,\n    _demultiplex,\n    _extract_multiplex_blocks,\n    _get_ucrz,\n    _off_diagonals_are_zero,\n    qs_decomposition,\n)\n\ndef _random_unitary(rng, dim):\n    \"\"\"Return a deterministic Haar-random-ish unitary.\"\"\"\n    matrix = rng.normal(size=(dim, dim)) + 1j * rng.normal(size=(dim, dim))\n    q, r = np.linalg.qr(matrix)\n    return q * (np.diag(r) / np.abs(np.diag(r)))\n\ndef _assert_same_unitary(actual, expected, atol=2e-7):\n    \"\"\"Assert equality up to the physically irrelevant global phase.\"\"\"\n    actual = np.asarray(actual, dtype=complex)\n    expected = np.asarray(expected, dtype=complex)\n    assert actual.shape == expected.shape\n\n    overlap = np.vdot(expected.ravel(), actual.ravel())\n    assert abs(overlap) > 1e-12\n    phase = overlap / abs(overlap)\n    np.testing.assert_allclose(actual * phase, expected, atol=atol, rtol=atol)\n\ndef test_qs_decomposition_identity_on_three_qubits():\n    identity = np.eye(8, dtype=complex)\n    circuit = qs_decomposition(identity)\n\n    assert circuit.num_qubits == 3\n    _assert_same_unitary(Operator(circuit).data, identity, atol=1e-12)\n\ndef test_qs_decomposition_one_qubit_complex_unitary():\n    rng = np.random.default_rng(42)\n    unitary = _random_unitary(rng, 2)\n\n    circuit = qs_decomposition(unitary)\n\n    assert circuit.num_qubits == 1\n    _assert_same_unitary(Operator(circuit).data, unitary)\n\ndef test_qs_decomposition_two_qubit_complex_unitary():\n    rng = np.random.default_rng(42)\n    unitary = _random_unitary(rng, 4)\n\n    circuit = qs_decomposition(unitary)\n\n    assert circuit.num_qubits == 2\n    _assert_same_unitary(Operator(circuit).data, unitary)\n\n@pytest.mark.parametrize(\n    (\"opt_a1\", \"opt_a2\"),\n    [\n        (None, None),\n        (True, True),\n        (False, True),\n        (True, False),\n    ],\n)\ndef test_qs_decomposition_three_qubit_options_preserve_unitary(opt_a1, opt_a2):\n    rng = np.random.default_rng(42)\n    unitary = _random_unitary(rng, 8)\n\n    with warnings.catch_warnings():\n        warnings.simplefilter(\"ignore\", DeprecationWarning)\n        circuit = qs_decomposition(\n            unitary,\n            opt_a1=opt_a1,\n            opt_a2=opt_a2,\n        )\n\n    assert circuit.num_qubits == 3\n    _assert_same_unitary(Operator(circuit).data, unitary, atol=5e-7)\n\ndef test_qs_decomposition_with_supported_decomposers():\n    rng = np.random.default_rng(42)\n    one_qubit_unitary = _random_unitary(rng, 2)\n    two_qubit_unitary = _random_unitary(rng, 4)\n\n    one_qubit_circuit = qs_decomposition(\n        one_qubit_unitary,\n        decomposer_1q=OneQubitEulerDecomposer(),\n    )\n    two_qubit_circuit = qs_decomposition(\n        two_qubit_unitary,\n        decomposer_2q=TwoQubitBasisDecomposer(CXGate()),\n    )\n\n    _assert_same_unitary(Operator(one_qubit_circuit).data, one_qubit_unitary)\n    _assert_same_unitary(Operator(two_qubit_circuit).data, two_qubit_unitary)\n\ndef test_qs_decomposition_arbitrary_one_qubit_callable_warns_and_is_used():\n    rng = np.random.default_rng(42)\n    unitary = _random_unitary(rng, 2)\n    received = []\n\n    def arbitrary_decomposer(matrix):\n        received.append(np.array(matrix, copy=True))\n        circuit = QuantumCircuit(1)\n        circuit.append(UnitaryGate(matrix), [0])\n        return circuit\n\n    with pytest.warns(DeprecationWarning, match=\"decomposer_1q\"):\n        circuit = qs_decomposition(unitary, decomposer_1q=arbitrary_decomposer)\n\n    assert len(received) == 1\n    np.testing.assert_allclose(received[0], unitary, atol=1e-15)\n    _assert_same_unitary(Operator(circuit).data, unitary, atol=1e-12)\n\ndef test_qs_decomposition_arbitrary_two_qubit_callable_receives_closest_unitary():\n    rng = np.random.default_rng(42)\n    matrix = _random_unitary(rng, 4)\n    matrix = matrix + 0.025 * (rng.normal(size=(4, 4)) + 1j * rng.normal(size=(4, 4)))\n    expected = _closest_unitary(matrix)\n    received = []\n\n    def arbitrary_decomposer(received_matrix):\n        received.append(np.array(received_matrix, copy=True))\n        circuit = QuantumCircuit(2)\n        circuit.append(UnitaryGate(received_matrix), [0, 1])\n        return circuit\n\n    with pytest.warns(DeprecationWarning, match=\"decomposer_2q\"):\n        circuit = qs_decomposition(matrix, decomposer_2q=arbitrary_decomposer)\n\n    assert len(received) == 1\n    np.testing.assert_allclose(received[0], expected, atol=1e-15)\n    _assert_same_unitary(received[0], expected, atol=1e-12)\n    _assert_same_unitary(Operator(circuit).data, expected, atol=1e-12)\n\ndef test_qs_decomposition_deprecated_optimization_arguments_warn():\n    unitary = np.array([[0.0, 1.0], [1.0, 0.0]], dtype=complex)\n\n    with pytest.warns(DeprecationWarning, match=\"opt_a1\"):\n        circuit = qs_decomposition(unitary, opt_a1=False)\n\n    _assert_same_unitary(Operator(circuit).data, unitary, atol=1e-12)\n\ndef test_closest_unitary_is_svd_polar_projection():\n    rng = np.random.default_rng(42)\n    matrix = _random_unitary(rng, 4)\n    matrix += 0.1 * (rng.normal(size=(4, 4)) + 1j * rng.normal(size=(4, 4)))\n\n    result = _closest_unitary(matrix)\n    left, _, right_h = scipy.linalg.svd(matrix)\n    expected = left @ right_h\n\n    np.testing.assert_allclose(result, expected, atol=1e-13)\n    np.testing.assert_allclose(result.conj().T @ result, np.eye(4), atol=1e-12)\n    assert np.linalg.norm(matrix - result) <= np.linalg.norm(matrix - expected) + 1e-12\n\ndef test_block_zxz_decomposition_has_unitary_blocks_and_expected_b():\n    rng = np.random.default_rng(42)\n    unitary = _random_unitary(rng, 8)\n    a1, a2, b, c = _block_zxz_decomp(unitary)\n    half = 4\n\n    np.testing.assert_allclose(a1.conj().T @ a1, np.eye(half), atol=2e-12)\n    np.testing.assert_allclose(a2.conj().T @ a2, np.eye(half), atol=2e-12)\n    np.testing.assert_allclose(c.conj().T @ c, np.eye(half), atol=2e-12)\n    np.testing.assert_allclose(\n        b,\n        2 * (a1.conj().T @ unitary[:half, :half]) - np.eye(half),\n        atol=1e-12,\n    )\n\ndef test_off_diagonals_are_zero_respects_absolute_tolerance():\n    zeros = np.zeros((2, 2), dtype=complex)\n    tiny = np.full((2, 2), 5e-13, dtype=complex)\n    large = np.full((2, 2), 2e-12, dtype=complex)\n\n    assert _off_diagonals_are_zero(zeros, zeros)\n    assert _off_diagonals_are_zero(tiny, -tiny)\n    assert not _off_diagonals_are_zero(large, zeros)\n    assert not _off_diagonals_are_zero(zeros, large)\n\ndef test_apply_a2_without_qsd2q_preserves_circuit():\n    circuit = QuantumCircuit(2)\n    circuit.h(0)\n    circuit.cx(0, 1)\n    expected = Operator(circuit).data\n\n    result = _apply_a2(circuit)\n\n    _assert_same_unitary(Operator(result).data, expected, atol=1e-10)\n\ndef test_apply_a2_with_single_qsd2q_removes_custom_gate():\n    rng = np.random.default_rng(42)\n    unitary = _random_unitary(rng, 4)\n    gate = UnitaryGate(unitary)\n    gate.name = \"qsd2q\"\n\n    circuit = QuantumCircuit(2)\n    circuit.append(gate, [0, 1])\n\n    result = _apply_a2(circuit)\n\n    assert all(instruction.operation.name != \"qsd2q\" for instruction in result.data)\n    _assert_same_unitary(Operator(result).data, unitary, atol=1e-9)",
+      "import warnings\n\nimport numpy as np\n\nimport pytest\n\nimport scipy.linalg\n\nfrom qiskit.circuit import QuantumCircuit\n\nfrom qiskit.circuit.library import CXGate, UnitaryGate\n\nfrom qiskit.quantum_info import Operator\n\nfrom qiskit.synthesis.one_qubit import OneQubitEulerDecomposer\n\nfrom qiskit.synthesis.two_qubit import TwoQubitBasisDecomposer\n\nfrom qiskit.synthesis.unitary.qsd import (\n    _apply_a2,\n    _block_zxz_decomp,\n    _closest_unitary,\n    _demultiplex,\n    _extract_multiplex_blocks,\n    _get_ucrz,\n    _off_diagonals_are_zero,\n    qs_decomposition,\n)\n\ndef _random_unitary(rng, dim):\n    \"\"\"Return a deterministic Haar-random-ish unitary.\"\"\"\n    matrix = rng.normal(size=(dim, dim)) + 1j * rng.normal(size=(dim, dim))\n    q, r = np.linalg.qr(matrix)\n    return q * (np.diag(r) / np.abs(np.diag(r)))\n\ndef _assert_same_unitary(actual, expected, atol=2e-7):\n    \"\"\"Assert equality up to the physically irrelevant global phase.\"\"\"\n    actual = np.asarray(actual, dtype=complex)\n    expected = np.asarray(expected, dtype=complex)\n    assert actual.shape == expected.shape\n\n    overlap = np.vdot(expected.ravel(), actual.ravel())\n    assert abs(overlap) > 1e-12\n    phase = overlap / abs(overlap)\n    np.testing.assert_allclose(actual * phase, expected, atol=atol, rtol=atol)\n\ndef _controlled_multiplex_matrix(block, control):\n    \"\"\"Return a matrix multiplexed by a little-endian control qubit.\"\"\"\n    num_qubits = 3\n    dim = 2**num_qubits\n    remaining = [qubit for qubit in range(num_qubits) if qubit != control]\n    full = np.zeros((dim, dim), dtype=complex)\n\n    for branch in (0, 1):\n        basis = []\n        for compact_index in range(block.shape[0]):\n            index = branch << control\n            for compact_bit, qubit in enumerate(remaining):\n                index |= ((compact_index >> compact_bit) & 1) << qubit\n            basis.append(index)\n        full[np.ix_(basis, basis)] = block\n\n    return full\n\ndef _reconstruct_multiplex_blocks(um00, um11, um01, um10, control):\n    \"\"\"Reconstruct a matrix from blocks extracted for a control qubit.\"\"\"\n    num_qubits = 3\n    block_dim = 2 ** (num_qubits - 1)\n\n    # Axes are initially (output-control, input-control,\n    # output-noncontrol, input-noncontrol).\n    blocks = np.stack([um00, um01, um10, um11], axis=0)\n    blocks = blocks.reshape(2, 2, block_dim, block_dim)\n    blocks = np.transpose(blocks, (0, 2, 1, 3))\n\n    # Split the non-control axes around the controlled qubit.\n    before = 2**control\n    after = 2 ** (num_qubits - control - 1)\n    blocks = blocks.reshape(\n        2,\n        before,\n        after,\n        2,\n        before,\n        after,\n    )\n\n    # Put each control axis back at its little-endian qubit position.\n    blocks = np.moveaxis(blocks, 0, control)\n    blocks = np.moveaxis(blocks, 3, control + 3)\n    return blocks.reshape(2**num_qubits, 2**num_qubits)\n\n@pytest.mark.parametrize(\"control\", [0, 1, 2])\ndef test_extract_multiplex_blocks_reconstructs_arbitrary_matrix(control):\n    rng = np.random.default_rng(42)\n    full = _random_unitary(rng, 8)\n\n    um00, um11, um01, um10 = _extract_multiplex_blocks(full, control)\n    reconstructed = _reconstruct_multiplex_blocks(\n        um00, um11, um01, um10, control\n    )\n\n    np.testing.assert_allclose(reconstructed, full, atol=1e-13)",
+      "import numpy as np\nimport pytest\n\nfrom qiskit.quantum_info import Operator\n\nfrom qiskit.synthesis.unitary.qsd import (\n    _demultiplex,\n    _extract_multiplex_blocks,\n    _get_ucrz,\n)\n\n\ndef _random_unitary(rng, dim):\n    \"\"\"Return a deterministic Haar-random-ish unitary.\"\"\"\n    matrix = rng.normal(size=(dim, dim)) + 1j * rng.normal(size=(dim, dim))\n    q, r = np.linalg.qr(matrix)\n    return q * (np.diag(r) / np.abs(np.diag(r)))\n\n\ndef _controlled_multiplex_matrix_for_control_axis(block, control):\n    \"\"\"Construct a multiplexed matrix using the control-axis convention of qsd.\"\"\"\n    num_qubits = 3\n    remaining = [axis for axis in range(num_qubits) if axis != control]\n\n    def basis_indices(branch, compact_index):\n        indices = []\n        for compact_axis, matrix_axis in enumerate(remaining):\n            # The first remaining axis is the most-significant axis of the block.\n            bit = (compact_index >> (len(remaining) - compact_axis - 1)) & 1\n            indices.append((matrix_axis, bit))\n        indices.append((control, branch))\n\n        matrix_index = 0\n        for matrix_axis, bit in indices:\n            matrix_index |= bit << (num_qubits - matrix_axis - 1)\n        return matrix_index\n\n    full = np.zeros((2**num_qubits, 2**num_qubits), dtype=complex)\n    rows = [basis_indices(0, index) for index in range(block.shape[0])]\n    cols = [basis_indices(1, index) for index in range(block.shape[0])]\n    full[np.ix_(rows, cols)] = 0\n    full[np.ix_(rows, rows)] = block\n    full[np.ix_(cols, cols)] = block\n    return full\n\n\n@pytest.mark.parametrize(\"control\", [0, 1, 2])\ndef test_extract_multiplex_blocks_for_controlled_unitary(control):\n    rng = np.random.default_rng(42)\n    controlled_block = _random_unitary(rng, 4)\n    full = _controlled_multiplex_matrix_for_control_axis(\n        controlled_block, control\n    )\n\n    um00, um11, um01, um10 = _extract_multiplex_blocks(full, control)\n\n    np.testing.assert_allclose(um00, controlled_block, atol=1e-14)\n    np.testing.assert_allclose(um11, controlled_block, atol=1e-14)\n    np.testing.assert_allclose(um01, 0, atol=1e-14)\n    np.testing.assert_allclose(um10, 0, atol=1e-14)\n\n    reconstructed = _controlled_multiplex_matrix_for_control_axis(um00, control)\n    reconstructed_branch = _controlled_multiplex_matrix_for_control_axis(\n        um11, control\n    )\n    np.testing.assert_allclose(reconstructed, full, atol=1e-13)\n    np.testing.assert_allclose(reconstructed_branch, full, atol=1e-13)\n\n\ndef test_get_ucrz_is_unitary_and_controls_are_selected_correctly():\n    angles = np.array([0.13, -0.27, 0.41, -0.59])\n\n    circuit = _get_ucrz(3, angles)\n    matrix = Operator(circuit).data\n\n    np.testing.assert_allclose(\n        matrix.conj().T @ matrix, np.eye(8), atol=1e-12\n    )\n    assert circuit.count_ops()[\"rz\"] == len(angles)\n    assert circuit.count_ops()[\"cx\"] == 3\n\n    all_controls_circuit = _get_ucrz(3, angles, _vw_type=\"all\")\n    all_controls_matrix = Operator(all_controls_circuit).data\n\n    assert all_controls_circuit.count_ops()[\"cx\"] == 4\n    np.testing.assert_allclose(\n        all_controls_matrix.conj().T @ all_controls_matrix,\n        np.eye(8),\n        atol=1e-12,\n    )\n\n\n@pytest.mark.parametrize(\"vw_type\", [\"only_w\", \"only_v\", \"all\"])\ndef test_demultiplex_produces_unitary_circuit_and_matrices(vw_type):\n    rng = np.random.default_rng(42)\n    um0 = _random_unitary(rng, 2)\n    um1 = _random_unitary(rng, 2)\n\n    circuit, vmat, wmat = _demultiplex(\n        um0,\n        um1,\n        opt_a1=True,\n        opt_a2=True,\n        _vw_type=vw_type,\n    )\n    matrix = Operator(circuit).data\n\n    assert circuit.num_qubits == 2\n    assert vmat.shape == (2, 2)\n    assert wmat.shape == (2, 2)\n\n    np.testing.assert_allclose(\n        matrix.conj().T @ matrix, np.eye(4), atol=2e-12\n    )\n    np.testing.assert_allclose(\n        vmat.conj().T @ vmat, np.eye(2), atol=2e-12\n    )\n    np.testing.assert_allclose(\n        wmat.conj().T @ wmat, np.eye(2), atol=2e-12\n    )",
+      "from __future__ import annotations\n\nimport numpy as np\n\nimport pytest\n\nfrom qiskit.circuit import QuantumCircuit\n\nfrom qiskit.circuit.library import UnitaryGate\n\nfrom qiskit.exceptions import QiskitError\n\nfrom qiskit.quantum_info import Operator\n\nfrom qiskit.synthesis.unitary.qsd import _apply_a2, _demultiplex, qs_decomposition\n\ndef _random_unitary(rng: np.random.Generator, dim: int) -> np.ndarray:\n    \"\"\"Return a deterministic Haar-random unitary.\"\"\"\n    matrix = rng.normal(size=(dim, dim)) + 1j * rng.normal(size=(dim, dim))\n    q, r = np.linalg.qr(matrix)\n    return q * (np.diag(r) / np.abs(np.diag(r)))\n\ndef _assert_same_unitary(actual, expected, atol: float = 2e-7) -> None:\n    \"\"\"Assert equality of two unitaries up to global phase.\"\"\"\n    actual = np.asarray(actual, dtype=complex)\n    expected = np.asarray(expected, dtype=complex)\n    assert actual.shape == expected.shape\n\n    overlap = np.vdot(expected.ravel(), actual.ravel())\n    assert abs(overlap) > 1e-12\n    phase = overlap / abs(overlap)\n    np.testing.assert_allclose(actual, phase * expected, atol=atol, rtol=atol)\n\n@pytest.mark.parametrize(\n    (\"opt_a1\", \"opt_a2\"),\n    [\n        (True, True),\n        (True, False),\n        (False, True),\n        (False, False),\n    ],\n)\ndef test_qs_decomposition_three_qubit_optimization_options(\n    opt_a1: bool, opt_a2: bool\n) -> None:\n    \"\"\"Every optimization combination produces the requested three-qubit unitary.\"\"\"\n    rng = np.random.default_rng(42)\n    target = _random_unitary(rng, 8)\n\n    circuit = qs_decomposition(target, opt_a1=opt_a1, opt_a2=opt_a2)\n\n    assert circuit.num_qubits == 3\n    assert circuit.num_clbits == 0\n    _assert_same_unitary(Operator(circuit).data, target)\n\ndef test_qs_decomposition_controlled_unitary() -> None:\n    \"\"\"A block-diagonal controlled unitary remains controlled after decomposition.\"\"\"\n    rng = np.random.default_rng(42)\n    block = _random_unitary(rng, 4)\n    target = np.zeros((8, 8), dtype=complex)\n    target[:4, :4] = block\n    target[4:, 4:] = block\n\n    circuit = qs_decomposition(target)\n\n    assert circuit.num_qubits == 3\n    _assert_same_unitary(Operator(circuit).data, target)\n\ndef test_qs_decomposition_deprecated_arbitrary_one_qubit_decomposer() -> None:\n    \"\"\"A legacy callable one-qubit decomposer is accepted with a warning.\"\"\"\n    rng = np.random.default_rng(42)\n    target = _random_unitary(rng, 2)\n\n    def legacy_decomposer(matrix: np.ndarray) -> QuantumCircuit:\n        result = QuantumCircuit(1)\n        result.append(UnitaryGate(matrix), [0])\n        return result\n\n    with pytest.warns(DeprecationWarning):\n        circuit = qs_decomposition(target, decomposer_1q=legacy_decomposer)\n\n    assert circuit.num_qubits == 1\n    _assert_same_unitary(Operator(circuit).data, target)\n\ndef test_demultiplex_hermitian_branch() -> None:\n    \"\"\"Equal real orthogonal blocks take the Hermitian eigendecomposition branch.\"\"\"\n    block = np.array([[1.0, 0.0], [0.0, -1.0]], dtype=complex)\n\n    result = _demultiplex(block, block.copy())\n    circuit = result[0]\n\n    assert circuit.num_qubits == 2\n    _assert_same_unitary(\n        Operator(circuit).data,\n        np.diag([1.0, -1.0, 1.0, -1.0]),\n    )",
+      "from __future__ import annotations\n\nimport numpy as np\n\nimport pytest\n\nfrom qiskit.circuit import QuantumCircuit\n\nfrom qiskit.circuit.library import UnitaryGate\n\nfrom qiskit.exceptions import QiskitError\n\nfrom qiskit.quantum_info import Operator\n\nfrom qiskit.synthesis.unitary.qsd import _apply_a2, _demultiplex, qs_decomposition\n\ndef _random_unitary(rng: np.random.Generator, dim: int) -> np.ndarray:\n    \"\"\"Return a deterministic Haar-random unitary.\"\"\"\n    matrix = rng.normal(size=(dim, dim)) + 1j * rng.normal(size=(dim, dim))\n    q, r = np.linalg.qr(matrix)\n    return q * (np.diag(r) / np.abs(np.diag(r)))\n\ndef _assert_same_unitary(actual, expected, atol: float = 2e-7) -> None:\n    \"\"\"Assert equality of two unitaries up to global phase.\"\"\"\n    actual = np.asarray(actual, dtype=complex)\n    expected = np.asarray(expected, dtype=complex)\n    assert actual.shape == expected.shape\n\n    overlap = np.vdot(expected.ravel(), actual.ravel())\n    assert abs(overlap) > 1e-12\n    phase = overlap / abs(overlap)\n    np.testing.assert_allclose(actual, phase * expected, atol=atol, rtol=atol)\n\ndef test_qs_decomposition_two_qubit_unitary() -> None:\n    \"\"\"QSD preserves a general two-qubit unitary, including global phase.\"\"\"\n    rng = np.random.default_rng(42)\n    target = _random_unitary(rng, 4)\n\n    circuit = qs_decomposition(target)\n\n    assert circuit.num_qubits == 2\n    assert circuit.num_clbits == 0\n    _assert_same_unitary(Operator(circuit).data, target)\n\n@pytest.mark.parametrize(\n    (\"opt_a1\", \"opt_a2\"),\n    [\n        (True, True),\n        (True, False),\n        (False, True),\n        (False, False),\n    ],\n)\ndef test_qs_decomposition_three_qubit_optimization_options(\n    opt_a1: bool, opt_a2: bool\n) -> None:\n    \"\"\"Every optimization combination produces the requested three-qubit unitary.\"\"\"\n    rng = np.random.default_rng(42)\n    target = _random_unitary(rng, 8)\n\n    circuit = qs_decomposition(target, opt_a1=opt_a1, opt_a2=opt_a2)\n\n    assert circuit.num_qubits == 3\n    assert circuit.num_clbits == 0\n    _assert_same_unitary(Operator(circuit).data, target)\n\ndef test_qs_decomposition_controlled_unitary() -> None:\n    \"\"\"A block-diagonal controlled unitary remains controlled after decomposition.\"\"\"\n    rng = np.random.default_rng(42)\n    block = _random_unitary(rng, 4)\n    target = np.zeros((8, 8), dtype=complex)\n    target[:4, :4] = block\n    target[4:, 4:] = block\n\n    circuit = qs_decomposition(target)\n\n    assert circuit.num_qubits == 3\n    _assert_same_unitary(Operator(circuit).data, target)\n\ndef test_qs_decomposition_deprecated_arbitrary_decomposer() -> None:\n    \"\"\"A legacy callable one-qubit decomposer is accepted with a warning.\"\"\"\n    rng = np.random.default_rng(42)\n    target = _random_unitary(rng, 4)\n\n    def legacy_decomposer(matrix: np.ndarray) -> QuantumCircuit:\n        result = QuantumCircuit(1)\n        result.append(UnitaryGate(matrix), [0])\n        return result\n\n    with pytest.warns(DeprecationWarning):\n        circuit = qs_decomposition(target, decomposer_1q=legacy_decomposer)\n\n    assert circuit.num_qubits == 2\n    _assert_same_unitary(Operator(circuit).data, target)\n\ndef test_demultiplex_hermitian_branch() -> None:\n    \"\"\"Equal Hermitian blocks take the Hermitian eigendecomposition branch.\"\"\"\n    block = np.array([[1.0, 0.0], [0.0, -1.0]], dtype=complex)\n\n    result = _demultiplex(block, block.copy())\n    circuit = result[0]\n    expected = np.zeros((4, 4), dtype=complex)\n    expected[:2, :2] = block\n    expected[2:, 2:] = block\n\n    assert circuit.num_qubits == 2\n    _assert_same_unitary(Operator(circuit).data, expected)"
+    ],
+    "covered_lines": [
+      17,
+      18,
+      19,
+      20,
+      21,
+      23,
+      24,
+      25,
+      26,
+      30,
+      31,
+      32,
+      33,
+      34,
+      36,
+      38,
+      53,
+      137,
+      141,
+      142,
+      150,
+      153,
+      154,
+      155,
+      156,
+      157,
+      158,
+      159,
+      160,
+      165,
+      166,
+      167,
+      168,
+      170,
+      173,
+      174,
+      176,
+      177,
+      179,
+      180,
+      181,
+      191,
+      192,
+      193,
+      194,
+      258,
+      260,
+      261,
+      263,
+      264,
+      265,
+      266,
+      268,
+      269,
+      270,
+      271,
+      272,
+      273,
+      274,
+      275,
+      276,
+      277,
+      278,
+      279,
+      280,
+      281,
+      282,
+      283,
+      284,
+      285,
+      288,
+      291,
+      292,
+      293,
+      296,
+      339,
+      340,
+      341,
+      342,
+      343,
+      345,
+      346,
+      347,
+      349,
+      350,
+      351,
+      352,
+      353,
+      355,
+      359,
+      360,
+      363,
+      367,
+      368,
+      369,
+      370,
+      371,
+      373,
+      374,
+      378,
+      379,
+      382,
+      384,
+      387,
+      390,
+      391,
+      392,
+      394,
+      395,
+      396,
+      397,
+      398,
+      399,
+      400,
+      401,
+      402,
+      403,
+      404,
+      406,
+      409,
+      414,
+      416,
+      417,
+      418,
+      419,
+      421,
+      422,
+      423,
+      424,
+      425,
+      426,
+      428,
+      429,
+      449,
+      466,
+      467,
+      468,
+      470,
+      473,
+      474,
+      475,
+      478,
+      480,
+      482,
+      484,
+      485,
+      486,
+      489,
+      501
+    ],
+    "fp_cache": {
+      "qs_decomposition": [
+        {
+          "args": [
+            {
+              "type": "ndarray",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 8,
+              "imag_ratio": 0.0,
+              "is_hermitian": true,
+              "is_symmetric": true,
+              "is_unitary": true,
+              "is_diagonal": true,
+              "purity": null,
+              "summary": "ndarray(shape=(8, 8), norm=2.828, imag_ratio=0, herm=True, sym=True, unit=True, tr=8+0j)"
+            }
+          ],
+          "return": {
+            "type": "QuantumCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "is_diagonal": true,
+            "summary": "QuantumCircuit(n_q=3, n_c=0, depth=0, ops={})"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "ndarray",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.709451,
+              "is_hermitian": false,
+              "is_symmetric": false,
+              "is_unitary": true,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "ndarray(shape=(2, 2), norm=1.414, imag_ratio=0.709, herm=False, sym=False, unit=True, tr=1.062-0.7571j)"
+            }
+          ],
+          "return": {
+            "type": "QuantumCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "is_diagonal": true,
+            "summary": "QuantumCircuit(n_q=1, n_c=0, depth=1, ops={'u': 1})"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "ndarray",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.694322,
+              "is_hermitian": false,
+              "is_symmetric": false,
+              "is_unitary": true,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "ndarray(shape=(4, 4), norm=2, imag_ratio=0.694, herm=False, sym=False, unit=True, tr=0.3074+0.1645j)"
+            }
+          ],
+          "return": {
+            "type": "QuantumCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_diagonal": false,
+            "summary": "QuantumCircuit(n_q=2, n_c=0, depth=7, ops={'u': 8, 'cx': 3})"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "ndarray",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 8,
+              "imag_ratio": 0.65482,
+              "is_hermitian": false,
+              "is_symmetric": false,
+              "is_unitary": true,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "ndarray(shape=(8, 8), norm=2.828, imag_ratio=0.655, herm=False, sym=False, unit=True, tr=0.4126-0.7003j)"
+            }
+          ],
+          "return": {
+            "type": "QuantumCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "is_diagonal": false,
+            "summary": "QuantumCircuit(n_q=3, n_c=0, depth=39, ops={'u': 26, 'cx': 19, 'rz': 12, 'h': 2})"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "ndarray",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.693899,
+              "is_hermitian": false,
+              "is_symmetric": false,
+              "is_unitary": true,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "ndarray(shape=(2, 2), norm=1.414, imag_ratio=0.694, herm=False, sym=False, unit=True, tr=-0.6716+1.154j)"
+            }
+          ],
+          "return": {
+            "type": "QuantumCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "is_diagonal": true,
+            "summary": "QuantumCircuit(n_q=1, n_c=0, depth=1, ops={'u': 1})"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "ndarray",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.643139,
+              "is_hermitian": false,
+              "is_symmetric": false,
+              "is_unitary": true,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "ndarray(shape=(2, 2), norm=1.414, imag_ratio=0.643, herm=False, sym=False, unit=True, tr=-1.026-0.7627j)"
+            }
+          ],
+          "return": {
+            "type": "QuantumCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "is_diagonal": true,
+            "summary": "QuantumCircuit(n_q=1, n_c=0, depth=1, ops={'u': 1})"
+          }
+        }
+      ],
+      "_closest_unitary": [
+        {
+          "args": [
+            {
+              "type": "ndarray",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.692529,
+              "is_hermitian": false,
+              "is_symmetric": false,
+              "is_unitary": false,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "ndarray(shape=(4, 4), norm=2.009, imag_ratio=0.693, herm=False, sym=False, unit=False, tr=0.2625+0.1665j)"
+            }
+          ],
+          "return": {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.692316,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(4, 4), norm=2, imag_ratio=0.692, herm=False, sym=False, unit=True, tr=0.2763+0.1701j)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "ndarray",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.692529,
+              "is_hermitian": false,
+              "is_symmetric": false,
+              "is_unitary": false,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "ndarray(shape=(4, 4), norm=2.009, imag_ratio=0.693, herm=False, sym=False, unit=False, tr=0.2625+0.1665j)"
+            }
+          ],
+          "return": {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.692316,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(4, 4), norm=2, imag_ratio=0.692, herm=False, sym=False, unit=True, tr=0.2763+0.1701j)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "ndarray",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.690801,
+              "is_hermitian": false,
+              "is_symmetric": false,
+              "is_unitary": false,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "ndarray(shape=(4, 4), norm=2.07, imag_ratio=0.691, herm=False, sym=False, unit=False, tr=0.1279+0.1724j)"
+            }
+          ],
+          "return": {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.691262,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(4, 4), norm=2, imag_ratio=0.691, herm=False, sym=False, unit=True, tr=0.1765+0.1886j)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "ndarray",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.694322,
+              "is_hermitian": false,
+              "is_symmetric": false,
+              "is_unitary": true,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "ndarray(shape=(4, 4), norm=2, imag_ratio=0.694, herm=False, sym=False, unit=True, tr=0.3074+0.1645j)"
+            }
+          ],
+          "return": {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.694322,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(4, 4), norm=2, imag_ratio=0.694, herm=False, sym=False, unit=True, tr=0.3074+0.1645j)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "ndarray",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.694322,
+              "is_hermitian": false,
+              "is_symmetric": false,
+              "is_unitary": true,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "ndarray(shape=(4, 4), norm=2, imag_ratio=0.694, herm=False, sym=False, unit=True, tr=0.3074+0.1645j)"
+            }
+          ],
+          "return": {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.694322,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(4, 4), norm=2, imag_ratio=0.694, herm=False, sym=False, unit=True, tr=0.3074+0.1645j)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "ndarray",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.694322,
+              "is_hermitian": false,
+              "is_symmetric": false,
+              "is_unitary": true,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "ndarray(shape=(4, 4), norm=2, imag_ratio=0.694, herm=False, sym=False, unit=True, tr=0.3074+0.1645j)"
+            }
+          ],
+          "return": {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.694322,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(4, 4), norm=2, imag_ratio=0.694, herm=False, sym=False, unit=True, tr=0.3074+0.1645j)"
+          }
+        }
+      ],
+      "_block_zxz_decomp": [
+        {
+          "args": [
+            {
+              "type": "ndarray",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 8,
+              "imag_ratio": 0.65482,
+              "is_hermitian": false,
+              "is_symmetric": false,
+              "is_unitary": true,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "ndarray(shape=(8, 8), norm=2.828, imag_ratio=0.655, herm=False, sym=False, unit=True, tr=0.4126-0.7003j)"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.831117,
+            "summary": "tuple(len=4, [ndarray(shape=(4, 4), norm=2, imag_ratio=0.739, herm=False, sym=False, unit=True, tr=0.2928-0.04976j), ndarray(shape=(4, 4), norm=2, imag_ratio=0."
+          }
+        }
+      ],
+      "_extract_multiplex_blocks": [
+        {
+          "args": [
+            {
+              "type": "ndarray",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 8,
+              "imag_ratio": 0.694322,
+              "is_hermitian": false,
+              "is_symmetric": false,
+              "is_unitary": true,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "ndarray(shape=(8, 8), norm=2.828, imag_ratio=0.694, herm=False, sym=False, unit=True, tr=0.6147+0.3289j)"
+            },
+            {
+              "type": "int",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "0"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.694322,
+            "summary": "tuple(len=4, [ndarray(shape=(4, 4), norm=2, imag_ratio=0.694, herm=False, sym=False, unit=True, tr=0.3074+0.1645j), ndarray(shape=(4, 4), norm=2, imag_ratio=0.6"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "ndarray",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 8,
+              "imag_ratio": 0.694322,
+              "is_hermitian": false,
+              "is_symmetric": false,
+              "is_unitary": true,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "ndarray(shape=(8, 8), norm=2.828, imag_ratio=0.694, herm=False, sym=False, unit=True, tr=0.6147+0.3289j)"
+            },
+            {
+              "type": "int",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "1"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.864045,
+            "summary": "tuple(len=4, [ndarray(shape=(4, 4), norm=1.737, imag_ratio=0.479, herm=False, sym=False, unit=False, tr=0.06441-0.01324j), ndarray(shape=(4, 4), norm=1.737, ima"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "ndarray",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 8,
+              "imag_ratio": 0.694322,
+              "is_hermitian": false,
+              "is_symmetric": false,
+              "is_unitary": true,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "ndarray(shape=(8, 8), norm=2.828, imag_ratio=0.694, herm=False, sym=False, unit=True, tr=0.6147+0.3289j)"
+            },
+            {
+              "type": "int",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "2"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.845061,
+            "summary": "tuple(len=4, [ndarray(shape=(4, 4), norm=0.8823, imag_ratio=0.845, herm=False, sym=False, unit=False, tr=0.8107+1.008j), ndarray(shape=(4, 4), norm=0.8823, imag"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "ndarray",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 8,
+              "imag_ratio": 0.65482,
+              "is_hermitian": false,
+              "is_symmetric": false,
+              "is_unitary": true,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "ndarray(shape=(8, 8), norm=2.828, imag_ratio=0.655, herm=False, sym=False, unit=True, tr=0.4126-0.7003j)"
+            },
+            {
+              "type": "int",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "0"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.788431,
+            "summary": "tuple(len=4, [ndarray(shape=(4, 4), norm=1.43, imag_ratio=0.677, herm=False, sym=False, unit=False, tr=0.007648-0.0424j), ndarray(shape=(4, 4), norm=1.43, imag_"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "ndarray",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 8,
+              "imag_ratio": 0.694322,
+              "is_hermitian": false,
+              "is_symmetric": false,
+              "is_unitary": true,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "ndarray(shape=(8, 8), norm=2.828, imag_ratio=0.694, herm=False, sym=False, unit=True, tr=0.6147+0.3289j)"
+            },
+            {
+              "type": "int",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "0"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.864045,
+            "summary": "tuple(len=4, [ndarray(shape=(4, 4), norm=1.737, imag_ratio=0.479, herm=False, sym=False, unit=False, tr=0.06441-0.01324j), ndarray(shape=(4, 4), norm=1.737, ima"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "ndarray",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 8,
+              "imag_ratio": 0.694322,
+              "is_hermitian": false,
+              "is_symmetric": false,
+              "is_unitary": true,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "ndarray(shape=(8, 8), norm=2.828, imag_ratio=0.694, herm=False, sym=False, unit=True, tr=0.6147+0.3289j)"
+            },
+            {
+              "type": "int",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "1"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.694322,
+            "summary": "tuple(len=4, [ndarray(shape=(4, 4), norm=2, imag_ratio=0.694, herm=False, sym=False, unit=True, tr=0.3074+0.1645j), ndarray(shape=(4, 4), norm=2, imag_ratio=0.6"
+          }
+        }
+      ],
+      "_off_diagonals_are_zero": [
+        {
+          "args": [
+            {
+              "type": "ndarray",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.0,
+              "is_hermitian": true,
+              "is_symmetric": true,
+              "is_unitary": false,
+              "is_diagonal": true,
+              "purity": null,
+              "summary": "ndarray(shape=(2, 2), norm=0, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+            },
+            {
+              "type": "ndarray",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.0,
+              "is_hermitian": true,
+              "is_symmetric": true,
+              "is_unitary": false,
+              "is_diagonal": true,
+              "purity": null,
+              "summary": "ndarray(shape=(2, 2), norm=0, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+            }
+          ],
+          "return": {
+            "type": "bool",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "True"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "ndarray",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.0,
+              "is_hermitian": true,
+              "is_symmetric": true,
+              "is_unitary": false,
+              "is_diagonal": true,
+              "purity": null,
+              "summary": "ndarray(shape=(2, 2), norm=1e-12, imag_ratio=0, herm=True, sym=True, unit=False, tr=1e-12+0j)"
+            },
+            {
+              "type": "ndarray",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.0,
+              "is_hermitian": true,
+              "is_symmetric": true,
+              "is_unitary": false,
+              "is_diagonal": true,
+              "purity": null,
+              "summary": "ndarray(shape=(2, 2), norm=1e-12, imag_ratio=0, herm=True, sym=True, unit=False, tr=-1e-12+0j)"
+            }
+          ],
+          "return": {
+            "type": "bool",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "True"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "ndarray",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.0,
+              "is_hermitian": true,
+              "is_symmetric": true,
+              "is_unitary": false,
+              "is_diagonal": true,
+              "purity": null,
+              "summary": "ndarray(shape=(2, 2), norm=4e-12, imag_ratio=0, herm=True, sym=True, unit=False, tr=4e-12+0j)"
+            },
+            {
+              "type": "ndarray",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.0,
+              "is_hermitian": true,
+              "is_symmetric": true,
+              "is_unitary": false,
+              "is_diagonal": true,
+              "purity": null,
+              "summary": "ndarray(shape=(2, 2), norm=0, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+            }
+          ],
+          "return": {
+            "type": "bool",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "False"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "ndarray",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.0,
+              "is_hermitian": true,
+              "is_symmetric": true,
+              "is_unitary": false,
+              "is_diagonal": true,
+              "purity": null,
+              "summary": "ndarray(shape=(2, 2), norm=0, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+            },
+            {
+              "type": "ndarray",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.0,
+              "is_hermitian": true,
+              "is_symmetric": true,
+              "is_unitary": false,
+              "is_diagonal": true,
+              "purity": null,
+              "summary": "ndarray(shape=(2, 2), norm=4e-12, imag_ratio=0, herm=True, sym=True, unit=False, tr=4e-12+0j)"
+            }
+          ],
+          "return": {
+            "type": "bool",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "False"
+          }
+        }
+      ],
+      "_get_ucrz": [
+        {
+          "args": [
+            {
+              "type": "int",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "3"
+            },
+            {
+              "type": "ndarray",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 4,
+              "imag_ratio": 0.0,
+              "is_hermitian": null,
+              "is_symmetric": null,
+              "is_unitary": null,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "ndarray(shape=(4,), norm=0.3892, imag_ratio=0)"
+            }
+          ],
+          "return": {
+            "type": "QuantumCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "is_diagonal": false,
+            "summary": "QuantumCircuit(n_q=3, n_c=0, depth=7, ops={'rz': 4, 'cx': 3})"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "int",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "2"
+            },
+            {
+              "type": "ndarray",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 2,
+              "imag_ratio": 0.0,
+              "is_hermitian": null,
+              "is_symmetric": null,
+              "is_unitary": null,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "ndarray(shape=(2,), norm=1.34, imag_ratio=0)"
+            }
+          ],
+          "return": {
+            "type": "QuantumCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_diagonal": false,
+            "summary": "QuantumCircuit(n_q=2, n_c=0, depth=3, ops={'rz': 2, 'cx': 1})"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "int",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "2"
+            },
+            {
+              "type": "ndarray",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 2,
+              "imag_ratio": 0.0,
+              "is_hermitian": null,
+              "is_symmetric": null,
+              "is_unitary": null,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "ndarray(shape=(2,), norm=1.34, imag_ratio=0)"
+            }
+          ],
+          "return": {
+            "type": "QuantumCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_diagonal": false,
+            "summary": "QuantumCircuit(n_q=2, n_c=0, depth=3, ops={'rz': 2, 'cx': 1})"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "int",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "2"
+            },
+            {
+              "type": "ndarray",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 2,
+              "imag_ratio": 0.0,
+              "is_hermitian": null,
+              "is_symmetric": null,
+              "is_unitary": null,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "ndarray(shape=(2,), norm=1.34, imag_ratio=0)"
+            }
+          ],
+          "return": {
+            "type": "QuantumCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_diagonal": false,
+            "summary": "QuantumCircuit(n_q=2, n_c=0, depth=4, ops={'rz': 2, 'cx': 2})"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "int",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "3"
+            },
+            {
+              "type": "ndarray",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 4,
+              "imag_ratio": 0.0,
+              "is_hermitian": null,
+              "is_symmetric": null,
+              "is_unitary": null,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "ndarray(shape=(4,), norm=0.3892, imag_ratio=0)"
+            }
+          ],
+          "return": {
+            "type": "QuantumCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "is_diagonal": false,
+            "summary": "QuantumCircuit(n_q=3, n_c=0, depth=7, ops={'rz': 4, 'cx': 3})"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "int",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "2"
+            },
+            {
+              "type": "ndarray",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 2,
+              "imag_ratio": 0.0,
+              "is_hermitian": null,
+              "is_symmetric": null,
+              "is_unitary": null,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "ndarray(shape=(2,), norm=1.34, imag_ratio=0)"
+            }
+          ],
+          "return": {
+            "type": "QuantumCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_diagonal": false,
+            "summary": "QuantumCircuit(n_q=2, n_c=0, depth=3, ops={'rz': 2, 'cx': 1})"
+          }
+        }
+      ],
+      "_demultiplex": [
+        {
+          "args": [
+            {
+              "type": "ndarray",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.709451,
+              "is_hermitian": false,
+              "is_symmetric": false,
+              "is_unitary": true,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "ndarray(shape=(2, 2), norm=1.414, imag_ratio=0.709, herm=False, sym=False, unit=True, tr=1.062-0.7571j)"
+            },
+            {
+              "type": "ndarray",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.634948,
+              "is_hermitian": false,
+              "is_symmetric": false,
+              "is_unitary": true,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "ndarray(shape=(2, 2), norm=1.414, imag_ratio=0.635, herm=False, sym=False, unit=True, tr=-0.05696+0.01094j)"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 3,
+            "imag_ratio": 0.693899,
+            "summary": "tuple(len=3, [QuantumCircuit(n_q=2, n_c=0, depth=2, ops={'circuit-81': 1, 'circuit-84': 1}), ndarray(shape=(2, 2), norm=1.414, imag_ratio=0.643, herm=False, sym"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "ndarray",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.709451,
+              "is_hermitian": false,
+              "is_symmetric": false,
+              "is_unitary": true,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "ndarray(shape=(2, 2), norm=1.414, imag_ratio=0.709, herm=False, sym=False, unit=True, tr=1.062-0.7571j)"
+            },
+            {
+              "type": "ndarray",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.634948,
+              "is_hermitian": false,
+              "is_symmetric": false,
+              "is_unitary": true,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "ndarray(shape=(2, 2), norm=1.414, imag_ratio=0.635, herm=False, sym=False, unit=True, tr=-0.05696+0.01094j)"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 3,
+            "imag_ratio": 0.693899,
+            "summary": "tuple(len=3, [QuantumCircuit(n_q=2, n_c=0, depth=2, ops={'circuit-90_reverse': 1, 'circuit-93': 1}), ndarray(shape=(2, 2), norm=1.414, imag_ratio=0.643, herm=Fa"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "ndarray",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.709451,
+              "is_hermitian": false,
+              "is_symmetric": false,
+              "is_unitary": true,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "ndarray(shape=(2, 2), norm=1.414, imag_ratio=0.709, herm=False, sym=False, unit=True, tr=1.062-0.7571j)"
+            },
+            {
+              "type": "ndarray",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.634948,
+              "is_hermitian": false,
+              "is_symmetric": false,
+              "is_unitary": true,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "ndarray(shape=(2, 2), norm=1.414, imag_ratio=0.635, herm=False, sym=False, unit=True, tr=-0.05696+0.01094j)"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 3,
+            "imag_ratio": 0.693899,
+            "summary": "tuple(len=3, [QuantumCircuit(n_q=2, n_c=0, depth=3, ops={'circuit-99': 1, 'circuit-102': 1, 'circuit-105': 1}), ndarray(shape=(2, 2), norm=1.414, imag_ratio=0.6"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "ndarray",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.709451,
+              "is_hermitian": false,
+              "is_symmetric": false,
+              "is_unitary": true,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "ndarray(shape=(2, 2), norm=1.414, imag_ratio=0.709, herm=False, sym=False, unit=True, tr=1.062-0.7571j)"
+            },
+            {
+              "type": "ndarray",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.634948,
+              "is_hermitian": false,
+              "is_symmetric": false,
+              "is_unitary": true,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "ndarray(shape=(2, 2), norm=1.414, imag_ratio=0.635, herm=False, sym=False, unit=True, tr=-0.05696+0.01094j)"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 3,
+            "imag_ratio": 0.693899,
+            "summary": "tuple(len=3, [QuantumCircuit(n_q=2, n_c=0, depth=2, ops={'circuit-45': 1, 'circuit-48': 1}), ndarray(shape=(2, 2), norm=1.414, imag_ratio=0.643, herm=False, sym"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "ndarray",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.709451,
+              "is_hermitian": false,
+              "is_symmetric": false,
+              "is_unitary": true,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "ndarray(shape=(2, 2), norm=1.414, imag_ratio=0.709, herm=False, sym=False, unit=True, tr=1.062-0.7571j)"
+            },
+            {
+              "type": "ndarray",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.634948,
+              "is_hermitian": false,
+              "is_symmetric": false,
+              "is_unitary": true,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "ndarray(shape=(2, 2), norm=1.414, imag_ratio=0.635, herm=False, sym=False, unit=True, tr=-0.05696+0.01094j)"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 3,
+            "imag_ratio": 0.693899,
+            "summary": "tuple(len=3, [QuantumCircuit(n_q=2, n_c=0, depth=2, ops={'circuit-54_reverse': 1, 'circuit-57': 1}), ndarray(shape=(2, 2), norm=1.414, imag_ratio=0.643, herm=Fa"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "ndarray",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.709451,
+              "is_hermitian": false,
+              "is_symmetric": false,
+              "is_unitary": true,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "ndarray(shape=(2, 2), norm=1.414, imag_ratio=0.709, herm=False, sym=False, unit=True, tr=1.062-0.7571j)"
+            },
+            {
+              "type": "ndarray",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.634948,
+              "is_hermitian": false,
+              "is_symmetric": false,
+              "is_unitary": true,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "ndarray(shape=(2, 2), norm=1.414, imag_ratio=0.635, herm=False, sym=False, unit=True, tr=-0.05696+0.01094j)"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 3,
+            "imag_ratio": 0.693899,
+            "summary": "tuple(len=3, [QuantumCircuit(n_q=2, n_c=0, depth=3, ops={'circuit-63': 1, 'circuit-66': 1, 'circuit-69': 1}), ndarray(shape=(2, 2), norm=1.414, imag_ratio=0.643"
+          }
+        }
+      ],
+      "_apply_a2": [
+        {
+          "args": [
+            {
+              "type": "QuantumCircuit",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.0,
+              "is_diagonal": false,
+              "summary": "QuantumCircuit(n_q=2, n_c=0, depth=2, ops={'h': 1, 'cx': 1})"
+            }
+          ],
+          "return": {
+            "type": "QuantumCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_diagonal": false,
+            "summary": "QuantumCircuit(n_q=2, n_c=0, depth=2, ops={'u': 1, 'cx': 1})"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "QuantumCircuit",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.0,
+              "is_diagonal": true,
+              "summary": "QuantumCircuit(n_q=2, n_c=0, depth=1, ops={'qsd2q': 1})"
+            }
+          ],
+          "return": {
+            "type": "QuantumCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_diagonal": true,
+            "summary": "QuantumCircuit(n_q=2, n_c=0, depth=1, ops={'qsd2q': 1})"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "QuantumCircuit",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 3,
+              "imag_ratio": 0.0,
+              "is_diagonal": false,
+              "summary": "QuantumCircuit(n_q=3, n_c=0, depth=2, ops={'qsd2q': 2})"
+            }
+          ],
+          "return": {
+            "type": "QuantumCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "is_diagonal": false,
+            "summary": "QuantumCircuit(n_q=3, n_c=0, depth=2, ops={'circuit-124': 1, 'circuit-127': 1})"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "QuantumCircuit",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 3,
+              "imag_ratio": 0.0,
+              "is_diagonal": false,
+              "summary": "QuantumCircuit(n_q=3, n_c=0, depth=2, ops={'qsd2q': 2})"
+            }
+          ],
+          "return": {
+            "type": "QuantumCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "is_diagonal": false,
+            "summary": "QuantumCircuit(n_q=3, n_c=0, depth=2, ops={'circuit-78': 1, 'circuit-81': 1})"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "QuantumCircuit",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.0,
+              "is_diagonal": false,
+              "summary": "QuantumCircuit(n_q=2, n_c=0, depth=2, ops={'unitary': 2})"
+            }
+          ],
+          "return": {
+            "type": "QuantumCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_diagonal": false,
+            "summary": "QuantumCircuit(n_q=2, n_c=0, depth=14, ops={'u': 16, 'cx': 6})"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "QuantumCircuit",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.0,
+              "is_diagonal": false,
+              "summary": "QuantumCircuit(n_q=2, n_c=0, depth=2, ops={'unitary': 2})"
+            }
+          ],
+          "return": {
+            "type": "QuantumCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_diagonal": false,
+            "summary": "QuantumCircuit(n_q=2, n_c=0, depth=14, ops={'u': 16, 'cx': 6})"
+          }
+        }
+      ]
+    },
+    "exc_cache": {
+      "qs_decomposition": [
+        {
+          "exc_type": "TypeError",
+          "msg": "'object' object is not callable",
+          "args": [
+            "ndarray(shape=(4, 4), norm=2, imag_ratio=0.694, herm=False, sym=False, unit=True, tr=0.3074+0.1645j)"
+          ]
+        },
+        {
+          "exc_type": "TypeError",
+          "msg": "'int' object is not callable",
+          "args": [
+            "ndarray(shape=(4, 4), norm=2, imag_ratio=0.694, herm=False, sym=False, unit=True, tr=0.3074+0.1645j)"
+          ]
+        }
+      ]
+    },
+    "base_meta": {
+      "profile": "glm",
+      "family": "GLM",
+      "protocol": "chat_completions",
+      "endpoint_url": "https://api.tokenhub.market/v1/chat/completions",
+      "requested_model": "glm-5.3",
+      "api_calls": 7,
+      "max_calls": 8,
+      "input_tokens": 34737,
+      "output_tokens": 62373,
+      "reasoning_tokens": 49990,
+      "cached_tokens": 11264,
+      "cache_write_tokens": 0,
+      "total_tokens": 97110,
+      "base_tokens": 97110,
+      "p3_tokens": 0,
+      "p3_input_tokens": 0,
+      "p3_output_tokens": 0,
+      "p3_reasoning_tokens": 0,
+      "p3_cached_tokens": 0,
+      "llm_error_count": 0,
+      "llm_errors": [],
+      "length_truncations": 0,
+      "finish_reasons": [
+        "stop",
+        "stop",
+        "stop",
+        "stop",
+        "stop",
+        "stop",
+        "stop"
+      ],
+      "temperature_echoes": [],
+      "reasoning_echo_sample": null,
+      "call_records": [
+        {
+          "call_idx": 1,
+          "timestamp": "2026-12-24T08:51:23",
+          "returned_model": "glm-5.3",
+          "finish_reason": "stop",
+          "truncated": false,
+          "input_tokens": 5226,
+          "output_tokens": 12254,
+          "reasoning_tokens": 9019,
+          "cached_tokens": 640,
+          "cache_write_tokens": 0,
+          "temperature_echo": null,
+          "reasoning_echo": null,
+          "wall_sec": 93.1,
+          "retries": 0
+        },
+        {
+          "call_idx": 2,
+          "timestamp": "2026-12-24T08:53:50",
+          "returned_model": "glm-5.3",
+          "finish_reason": "stop",
+          "truncated": false,
+          "input_tokens": 3671,
+          "output_tokens": 13001,
+          "reasoning_tokens": 11173,
+          "cached_tokens": 640,
+          "cache_write_tokens": 0,
+          "temperature_echo": null,
+          "reasoning_echo": null,
+          "wall_sec": 117.69,
+          "retries": 0
+        },
+        {
+          "call_idx": 3,
+          "timestamp": "2026-12-24T08:55:44",
+          "returned_model": "glm-5.3",
+          "finish_reason": "stop",
+          "truncated": false,
+          "input_tokens": 3987,
+          "output_tokens": 11402,
+          "reasoning_tokens": 10267,
+          "cached_tokens": 128,
+          "cache_write_tokens": 0,
+          "temperature_echo": null,
+          "reasoning_echo": null,
+          "wall_sec": 82.92,
+          "retries": 0
+        },
+        {
+          "call_idx": 4,
+          "timestamp": "2026-12-24T08:57:58",
+          "returned_model": "glm-5.3",
+          "finish_reason": "stop",
+          "truncated": false,
+          "input_tokens": 5081,
+          "output_tokens": 8654,
+          "reasoning_tokens": 7275,
+          "cached_tokens": 128,
+          "cache_write_tokens": 0,
+          "temperature_echo": null,
+          "reasoning_echo": null,
+          "wall_sec": 116.67,
+          "retries": 0
+        },
+        {
+          "call_idx": 5,
+          "timestamp": "2026-12-24T08:59:10",
+          "returned_model": "glm-5.3",
+          "finish_reason": "stop",
+          "truncated": false,
+          "input_tokens": 6636,
+          "output_tokens": 3294,
+          "reasoning_tokens": 2047,
+          "cached_tokens": 4992,
+          "cache_write_tokens": 0,
+          "temperature_echo": null,
+          "reasoning_echo": null,
+          "wall_sec": 39.23,
+          "retries": 0
+        },
+        {
+          "call_idx": 6,
+          "timestamp": "2026-12-24T09:01:07",
+          "returned_model": "glm-5.3",
+          "finish_reason": "stop",
+          "truncated": false,
+          "input_tokens": 4155,
+          "output_tokens": 10710,
+          "reasoning_tokens": 8931,
+          "cached_tokens": 640,
+          "cache_write_tokens": 0,
+          "temperature_echo": null,
+          "reasoning_echo": null,
+          "wall_sec": 80.61,
+          "retries": 0
+        },
+        {
+          "call_idx": 7,
+          "timestamp": "2026-12-24T09:01:36",
+          "returned_model": "glm-5.3",
+          "finish_reason": "stop",
+          "truncated": false,
+          "input_tokens": 5981,
+          "output_tokens": 3058,
+          "reasoning_tokens": 1278,
+          "cached_tokens": 4096,
+          "cache_write_tokens": 0,
+          "temperature_echo": null,
+          "reasoning_echo": null,
+          "wall_sec": 21.15,
+          "retries": 0
+        }
+      ],
+      "gen_wall_sec": 740.07,
+      "base_wall_sec": 740.07,
+      "p3_wall_sec": 0.0,
+      "diag_probe_wall_sec": 0.0,
+      "returned_models": [
+        "glm-5.3"
+      ],
+      "token_usage_complete": true,
+      "infra_retry_count": 0,
+      "shared_base": "glm/qiskit.synthesis.unitary.qsd/seed42"
+    }
+  },
+  "sha256": "0915964bf2fbe660b779e505ef8fea60076e0cd9a5519c9144800332f630881b"
+}

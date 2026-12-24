@@ -1,0 +1,2251 @@
+{
+  "module_import": "qiskit.quantum_info.operators.channel.kraus",
+  "base_code": "# === Segment 0 ===\nimport numpy as np\nimport pytest\nfrom qiskit.quantum_info.operators.channel.kraus import Choi, Instruction, Kraus, QiskitError, QuantumCircuit, SuperOp, _is_matrix\nATOL = 2e-10\nRTOL = 2e-10\n\ndef _unitary(dim, seed=42):\n    rng = np.random.default_rng(seed)\n    matrix = rng.normal(size=(dim, dim)) + 1j * rng.normal(size=(dim, dim))\n    return np.linalg.qr(matrix)[0]\n\ndef _density(dim, seed=42):\n    rng = np.random.default_rng(seed)\n    matrix = rng.normal(size=(dim, dim)) + 1j * rng.normal(size=(dim, dim))\n    rho = matrix @ matrix.conj().T\n    return rho / np.trace(rho)\n\ndef _damping(gamma=0.27):\n    return [np.diag([1.0, np.sqrt(1.0 - gamma)]).astype(complex), np.array([[0.0, np.sqrt(gamma)], [0.0, 0.0]], dtype=complex)]\n\ndef _random_operators(generalized=False, output_dim=2, input_dim=2, seed=42):\n    rng = np.random.default_rng(seed)\n\n    def matrices():\n        return [(rng.normal(size=(output_dim, input_dim)) + 1j * rng.normal(size=(output_dim, input_dim))) / (2.0 * np.sqrt(input_dim)) for _ in range(2)]\n    return (matrices(), matrices() if generalized else None)\n\ndef _make_channel(left, right=None, **kwargs):\n    return Kraus(left if right is None else (left, right), **kwargs)\n\ndef _action(left, rho, right=None):\n    right = left if right is None else right\n    result = np.zeros((left[0].shape[0], left[0].shape[0]), dtype=complex)\n    for a, b in zip(left, right):\n        result += a @ rho @ b.conj().T\n    return result\n\ndef _supermatrix(left, right=None):\n    right = left if right is None else right\n    output_dim, input_dim = left[0].shape\n    result = np.zeros((output_dim ** 2, input_dim ** 2), dtype=complex)\n    for a, b in zip(left, right):\n        result += np.kron(b.conj(), a)\n    return result\n\ndef _choimatrix(left, right=None):\n    right = left if right is None else right\n    size = left[0].size\n    result = np.zeros((size, size), dtype=complex)\n    for a, b in zip(left, right):\n        result += np.outer(a.ravel(order='F'), b.ravel(order='F').conj())\n    return result\n\ndef _assert_data(channel, left, right=None):\n    data = channel.data\n    if right is None:\n        assert isinstance(data, list)\n        actual_parts = [data]\n        expected_parts = [left]\n    else:\n        assert isinstance(data, tuple)\n        assert len(data) == 2\n        actual_parts = data\n        expected_parts = (left, right)\n    for actual, expected in zip(actual_parts, expected_parts):\n        assert len(actual) == len(expected)\n        for actual_matrix, expected_matrix in zip(actual, expected):\n            assert np.issubdtype(actual_matrix.dtype, np.complexfloating)\n            np.testing.assert_allclose(actual_matrix, expected_matrix, atol=ATOL, rtol=RTOL)\n\ndef _assert_channel(channel, left, right=None):\n    output_dim, input_dim = left[0].shape\n    assert channel.dim == (input_dim, output_dim)\n    np.testing.assert_allclose(SuperOp(channel).data, _supermatrix(left, right), atol=ATOL, rtol=RTOL)\n    np.testing.assert_allclose(Choi(channel).data, _choimatrix(left, right), atol=ATOL, rtol=RTOL)\n    rho = _density(input_dim)\n    np.testing.assert_allclose(channel._evolve(rho).data, _action(left, rho, right), atol=ATOL, rtol=RTOL)\n\ndef _embed_local(operator, qargs, num_qubits):\n    \"\"\"Independent little-endian embedding, including permuted qargs.\"\"\"\n    dim = 1 << num_qubits\n    local_dim = 1 << len(qargs)\n    assert operator.shape == (local_dim, local_dim)\n    result = np.zeros((dim, dim), dtype=complex)\n    target_mask = sum((1 << qubit for qubit in qargs))\n    for column in range(dim):\n        local_column = sum(((column >> qubit & 1) << position for position, qubit in enumerate(qargs)))\n        untouched = column & ~target_mask\n        for local_row in range(local_dim):\n            row = untouched\n            for position, qubit in enumerate(qargs):\n                row |= (local_row >> position & 1) << qubit\n            result[row, column] = operator[local_row, local_column]\n    return result\n\n@pytest.mark.parametrize('data, expected', [(np.eye(2), True), ([[1, 1j], [-1j, 2]], True), (((1, 0), (0, 1)), True), (np.zeros((3, 2)), True), ([[], []], True), ([], False), ((), False), (np.array(3), False), (np.zeros(3), False), (np.zeros((2, 2, 2)), False), ([np.eye(2)], False), (([np.eye(2)], None), False)])\ndef test_is_matrix_classifies_rank_two_inputs_s0_1(data, expected):\n    assert _is_matrix(data) is expected\n\n@pytest.mark.parametrize('container', ['array', 'list', 'tuple'])\ndef test_constructor_accepts_single_complex_matrix_s0_2(container):\n    matrix = np.array([[1 + 2j, -0.3j], [0.7 - 0.2j, -1]], dtype=complex)\n    if container == 'list':\n        data = matrix.tolist()\n    elif container == 'tuple':\n        data = tuple((tuple(row) for row in matrix.tolist()))\n    else:\n        data = matrix\n    channel = Kraus(data)\n    _assert_data(channel, [matrix])\n    _assert_channel(channel, [matrix])\n    assert channel.input_dims() == (2,)\n    assert channel.output_dims() == (2,)\n    assert channel.num_qubits == 1\n\n@pytest.mark.parametrize('tuple_form', [False, True])\ndef test_constructor_accepts_multiple_standard_kraus_operators_s0_3(tuple_form):\n    left = _damping()\n    channel = Kraus((left, None) if tuple_form else left)\n    _assert_data(channel, left)\n    _assert_channel(channel, left)\n    assert channel.is_cptp()\n\n@pytest.mark.parametrize('perturbation', [0.0, 1e-11])\ndef test_constructor_collapses_equal_or_allclose_generalized_sides_s0_4(perturbation):\n    left = _damping()\n    right = [matrix + perturbation * (1 + 1j) for matrix in left]\n    channel = Kraus((left, right))\n    _assert_data(channel, left)\n    _assert_channel(channel, left)\n    assert channel.is_cptp()\n\ndef test_constructor_preserves_genuinely_generalized_complex_map_s0_5():\n    left, right = _random_operators(generalized=True)\n    channel = Kraus((left, right))\n    _assert_data(channel, left, right)\n    _assert_channel(channel, left, right)\n    assert not channel.is_cptp()\n    assert not channel.is_cptp(atol=1000000.0, rtol=1000000.0)\n\n@pytest.mark.parametrize('output_dim,input_dim,output_dims,input_dims,num_qubits', [(4, 4, (2, 2), (2, 2), 2), (3, 3, (3,), (3,), None), (4, 2, (2, 2), (2,), None), (2, 3, (2,), (3,), None)])\ndef test_constructor_infers_square_rectangular_and_qudit_dimensions_s0_6(output_dim, input_dim, output_dims, input_dims, num_qubits):\n    left, _ = _random_operators(output_dim=output_dim, input_dim=input_dim)\n    channel = Kraus(left)\n    assert channel.input_dims() == input_dims\n    assert channel.output_dims() == output_dims\n    assert channel.num_qubits == num_qubits\n    _assert_channel(channel, left)\n\ndef test_constructor_respects_explicit_subsystem_dimensions_s0_7():\n    matrix = _unitary(4)\n    channel = Kraus(matrix, input_dims=(4,), output_dims=(2, 2))\n    assert channel.input_dims() == (4,)\n    assert channel.output_dims() == (2, 2)\n    assert channel.output_dims([1, 0]) == (2, 2)\n    _assert_channel(channel, [matrix])\n\n@pytest.mark.parametrize('kwargs', [{'input_dims': (3,)}, {'output_dims': (3,)}, {'input_dims': (2, 2)}, {'output_dims': (2, 2)}])\ndef test_constructor_rejects_dimensions_inconsistent_with_matrix_s0_8(kwargs):\n    with pytest.raises(QiskitError):\n        Kraus(np.eye(2), **kwargs)\n\n@pytest.mark.parametrize('data', [[], (), (1, 2, 3), ([np.eye(2)],), ([], None), np.zeros(2), np.zeros((2, 2, 2)), object()])\ndef test_constructor_rejects_invalid_input_forms_s0_9(data):\n    with pytest.raises(QiskitError):\n        Kraus(data)\n\n@pytest.mark.parametrize('data', [[np.eye(2), np.eye(3)], ([np.eye(2), np.eye(3)], None), ([np.eye(2)], [np.eye(2), np.eye(3)])])\ndef test_constructor_rejects_inconsistent_operator_dimensions_s0_10(data):\n    with pytest.raises(QiskitError, match='different dimensions'):\n        Kraus(data)\n\n@pytest.mark.parametrize('generalized', [False, True])\n@pytest.mark.parametrize('representation', ['kraus', 'superop', 'choi'])\ndef test_constructor_converts_channel_representations_without_changing_map_s0_11(generalized, representation):\n    left, right = _random_operators(generalized=generalized, output_dim=4, input_dim=2)\n    original = _make_channel(left, right, input_dims=(2,), output_dims=(4,))\n    source = {'kraus': lambda: original, 'superop': lambda: SuperOp(original), 'choi': lambda: Choi(original)}[representation]()\n    converted = Kraus(source)\n    assert converted.input_dims() == (2,)\n    assert converted.output_dims() == (4,)\n    _assert_channel(converted, left, right)\n\ndef test_constructor_converts_operator_and_to_operator_recovers_unitary_s0_12():\n    matrix = _unitary(4)\n    operator = Kraus(matrix).to_operator()\n    converted = Kraus(operator)\n    np.testing.assert_allclose(operator.data, matrix, atol=ATOL, rtol=RTOL)\n    _assert_channel(converted, [matrix])\n    np.testing.assert_allclose(converted.to_operator().data, matrix, atol=ATOL, rtol=RTOL)\n\n@pytest.mark.parametrize('as_instruction', [False, True])\ndef test_constructor_converts_entangling_circuit_and_instruction_s0_13(as_instruction):\n    theta = 0.37\n    circuit = QuantumCircuit(2)\n    circuit.h(0)\n    circuit.p(theta, 1)\n    circuit.cx(0, 1)\n    hadamard = np.array([[1, 1], [1, -1]], dtype=complex) / np.sqrt(2)\n    phase = np.diag([1, np.exp(1j * theta)])\n    cx = np.eye(4, dtype=complex)[:, [0, 3, 2, 1]]\n    expected = cx @ np.kron(phase, hadamard)\n    channel = Kraus(circuit.to_instruction() if as_instruction else circuit)\n    _assert_channel(channel, [expected])\n    assert channel.is_cptp()\n    assert channel.input_dims() == (2, 2)\n\n@pytest.mark.parametrize('as_instruction', [False, True])\ndef test_constructor_handles_reset_as_nonunitary_circuit_s0_14(as_instruction):\n    circuit = QuantumCircuit(1)\n    circuit.h(0)\n    circuit.reset(0)\n    reset = [np.array([[1, 0], [0, 0]], dtype=complex), np.array([[0, 1], [0, 0]], dtype=complex)]\n    channel = Kraus(circuit.to_instruction() if as_instruction else circuit)\n    _assert_channel(channel, reset)\n    assert channel.is_cptp()\n    np.testing.assert_allclose(channel._evolve(_density(2)).data, np.diag([1, 0]), atol=ATOL, rtol=RTOL)\n\ndef test_constructor_rejects_measurement_and_undefined_instruction_s0_15():\n    circuit = QuantumCircuit(1, 1)\n    circuit.measure(0, 0)\n    with pytest.raises(QiskitError):\n        Kraus(circuit)\n    with pytest.raises(QiskitError):\n        Kraus(Instruction('undefined_channel_instruction', 1, 0, []))\n\n@pytest.mark.parametrize('noisy', [False, True])\ndef test_to_instruction_round_trip_preserves_complete_channel_s0_16(noisy):\n    left = _damping() if noisy else [_unitary(2)]\n    channel = Kraus(left)\n    instruction = channel.to_instruction()\n    assert instruction.num_qubits == 1\n    assert instruction.num_clbits == 0\n    _assert_channel(Kraus(instruction), left)\n\ndef test_nonphysical_channels_cannot_be_exported_as_instructions_s0_17():\n    channels = [Kraus(0.5 * np.eye(2)), Kraus(([np.eye(2)], [1j * np.eye(2)]))]\n    for channel in channels:\n        with pytest.raises(QiskitError):\n            channel.to_instruction()\n\ndef test_noisy_channel_cannot_be_converted_to_single_operator_s0_18():\n    with pytest.raises(QiskitError):\n        Kraus(_damping()).to_operator()\n\ndef test_cptp_completeness_and_complex_state_conservation_s0_19():\n    left = _damping(0.31)\n    channel = Kraus(left)\n    completeness = sum((matrix.conj().T @ matrix for matrix in left))\n    np.testing.assert_allclose(completeness, np.eye(2), atol=ATOL, rtol=RTOL)\n    assert channel.is_cp()\n    assert channel.is_tp()\n    assert channel.is_cptp()\n    rho = _density(2)\n    evolved = channel._evolve(rho).data\n    np.testing.assert_allclose(evolved, _action(left, rho), atol=ATOL, rtol=RTOL)\n    np.testing.assert_allclose(evolved, evolved.conj().T, atol=ATOL, rtol=RTOL)\n    np.testing.assert_allclose(np.trace(evolved), 1.0, atol=ATOL, rtol=RTOL)\n    assert np.linalg.eigvalsh(evolved).min() >= -ATOL\n\ndef test_completely_positive_trace_decreasing_channel_is_not_cptp_s0_20():\n    left = [0.6 * _unitary(2)]\n    channel = Kraus(left)\n    assert channel.is_cp()\n    assert not channel.is_tp()\n    assert not channel.is_cptp()\n    np.testing.assert_allclose(np.trace(channel._evolve(_density(2)).data), 0.36, atol=ATOL, rtol=RTOL)\n\ndef test_cptp_accepts_rectangular_isometry_s0_21():\n    isometry = _unitary(3)[:, :2]\n    channel = Kraus(isometry)\n    assert channel.dim == (2, 3)\n    assert channel.is_cptp()\n    np.testing.assert_allclose(isometry.conj().T @ isometry, np.eye(2), atol=ATOL, rtol=RTOL)\n    _assert_channel(channel, [isometry])\n\ndef test_rectangular_qutrit_to_qubit_channel_preserves_trace_s0_22():\n    left = [np.array([[1, 0, 0], [0, 1, 0]], dtype=complex), np.array([[0, 0, 1], [0, 0, 0]], dtype=complex)]\n    channel = Kraus(left)\n    rho = _density(3)\n    expected = np.array([[rho[0, 0] + rho[2, 2], rho[0, 1]], [rho[1, 0], rho[1, 1]]])\n    evolved = channel._evolve(rho)\n    assert channel.is_cptp()\n    assert channel.input_dims() == (3,)\n    assert channel.output_dims() == (2,)\n    assert evolved.dims() == (2,)\n    np.testing.assert_allclose(evolved.data, expected, atol=ATOL, rtol=RTOL)\n    np.testing.assert_allclose(np.trace(evolved.data), 1, atol=ATOL, rtol=RTOL)\n    assert np.linalg.eigvalsh(evolved.data).min() >= -ATOL\n\ndef test_cptp_honors_absolute_and_relative_tolerances_s0_23():\n    error = 5e-06\n    channel = Kraus(np.sqrt(1 + error) * np.eye(2))\n    assert channel.is_cptp(atol=2 * error, rtol=0)\n    assert not channel.is_cptp(atol=error / 4, rtol=0)\n    assert channel.is_cptp(atol=0, rtol=2 * error)\n    assert not channel.is_cptp(atol=0, rtol=error / 4)\n    assert channel.is_cptp() == channel.is_cptp(atol=channel.atol, rtol=channel.rtol)\n\ndef test_transpose_map_is_trace_preserving_but_not_completely_positive_s0_24():\n    transpose_superop = np.array([[1, 0, 0, 0], [0, 0, 1, 0], [0, 1, 0, 0], [0, 0, 0, 1]], dtype=complex)\n    channel = Kraus(SuperOp(transpose_superop))\n    assert isinstance(channel.data, tuple)\n    assert channel.is_tp()\n    assert not channel.is_cp()\n    assert not channel.is_cptp()\n    np.testing.assert_allclose(SuperOp(channel).data, transpose_superop, atol=ATOL, rtol=RTOL)\n    np.testing.assert_allclose(np.linalg.eigvalsh(Choi(channel).data), [-1, 1, 1, 1], atol=ATOL, rtol=RTOL)\n    rho = _density(2)\n    np.testing.assert_allclose(channel._evolve(rho).data, rho.T, atol=ATOL, rtol=RTOL)\n\n@pytest.mark.parametrize('generalized', [False, True])\n@pytest.mark.parametrize('operation', ['conjugate', 'transpose', 'adjoint'])\ndef test_complex_rectangular_transformations_s0_25(generalized, operation):\n    left, right = _random_operators(generalized=generalized, output_dim=3, input_dim=2)\n    channel = _make_channel(left, right)\n    transform = {'conjugate': lambda matrix: matrix.conj(), 'transpose': lambda matrix: matrix.T, 'adjoint': lambda matrix: matrix.conj().T}[operation]\n    expected_left = [transform(matrix) for matrix in left]\n    expected_right = None if right is None else [transform(matrix) for matrix in right]\n    result = getattr(channel, operation)()\n    assert result is not channel\n    _assert_data(result, expected_left, expected_right)\n    _assert_channel(result, expected_left, expected_right)\n    if operation == 'conjugate':\n        assert result.input_dims() == (2,)\n        assert result.output_dims() == (3,)\n    else:\n        assert result.input_dims() == (3,)\n        assert result.output_dims() == (2,)\n    twice = getattr(result, operation)()\n    _assert_data(twice, left, right)\n    assert twice.input_dims() == channel.input_dims()\n    assert twice.output_dims() == channel.output_dims()\n    _assert_data(channel, left, right)\n\n@pytest.mark.parametrize('generalized', [False, True])\ndef test_adjoint_satisfies_hilbert_schmidt_duality_s0_26(generalized):\n    left, right = _random_operators(generalized=generalized, output_dim=3, input_dim=2)\n    channel = _make_channel(left, right)\n    rng = np.random.default_rng(42)\n    x = rng.normal(size=(2, 2)) + 1j * rng.normal(size=(2, 2))\n    y = rng.normal(size=(3, 3)) + 1j * rng.normal(size=(3, 3))\n    right_effective = left if right is None else right\n    adjoint_y = _action([matrix.conj().T for matrix in left], y, [matrix.conj().T for matrix in right_effective])\n    np.testing.assert_allclose(np.vdot(y, _action(left, x, right)), np.vdot(adjoint_y, x), atol=ATOL, rtol=RTOL)\n    np.testing.assert_allclose(SuperOp(channel.adjoint()).data, _supermatrix(left, right).conj().T, atol=ATOL, rtol=RTOL)\n    np.testing.assert_allclose(SuperOp(channel.transpose().conjugate()).data, SuperOp(channel.adjoint()).data, atol=ATOL, rtol=RTOL)\n\n@pytest.mark.parametrize('generalized_a', [False, True])\n@pytest.mark.parametrize('generalized_b', [False, True])\n@pytest.mark.parametrize('front', [False, True])\ndef test_compose_all_standard_and_generalized_branches_s0_27(generalized_a, generalized_b, front):\n    al, ar = _random_operators(generalized=generalized_a, seed=42)\n    bl, br = _random_operators(generalized=generalized_b, seed=43)\n    a = _make_channel(al, ar)\n    b = _make_channel(bl, br)\n    outer_l, inner_l = (al, bl) if front else (bl, al)\n    outer_r, inner_r = (al if ar is None else ar, bl if br is None else br) if front else (bl if br is None else br, al if ar is None else ar)\n    expected_left = [outer @ inner for outer in outer_l for inner in inner_l]\n    expected_right = None if ar is None and br is None else [outer @ inner for outer in outer_r for inner in inner_r]\n    result = a.compose(b, front=front)\n    _assert_data(result, expected_left, expected_right)\n    _assert_channel(result, expected_left, expected_right)\n    expected_super = _supermatrix(al, ar) @ _supermatrix(bl, br) if front else _supermatrix(bl, br) @ _supermatrix(al, ar)\n    np.testing.assert_allclose(SuperOp(result).data, expected_super, atol=ATOL, rtol=RTOL)\n    _assert_data(a, al, ar)\n    _assert_data(b, bl, br)\n\n@pytest.mark.parametrize('front', [False, True])\ndef test_compose_rectangular_channels_tracks_input_and_output_dimensions_s0_28(front):\n    a = _unitary(3)[:, :2]\n    b = _unitary(3, seed=43)[:2, :]\n    result = Kraus(a).compose(Kraus(b), front=front)\n    expected = a @ b if front else b @ a\n    expected_dims = (3,) if front else (2,)\n    _assert_data(result, [expected])\n    _assert_channel(result, [expected])\n    assert result.input_dims() == expected_dims\n    assert result.output_dims() == expected_dims\n\n@pytest.mark.parametrize('front', [False, True])\ndef test_compose_converts_raw_matrix_operand_s0_29(front):\n    left = _damping()\n    matrix = _unitary(2)\n    expected = [operator @ matrix for operator in left] if front else [matrix @ operator for operator in left]\n    _assert_channel(Kraus(left).compose(matrix, front=front), expected)\n\n@pytest.mark.parametrize('front', [False, True])\n@pytest.mark.parametrize('qargs', [[0], [1], [1, 0]])\n@pytest.mark.parametrize('implicit_qargs', [False, True])\ndef test_compose_subsystems_obeys_order_and_explicit_or_attached_qargs_s0_30(front, qargs, implicit_qargs):\n    global_matrix = _unitary(4)\n    local_dim = 1 << len(qargs)\n    local_unitary = _unitary(local_dim, seed=43)\n    local_left = [matrix @ local_unitary for matrix in _damping()] if local_dim == 2 else [np.kron(matrix, np.eye(2)) @ local_unitary for matrix in _damping()]\n    embedded = [_embed_local(matrix, qargs, 2) for matrix in local_left]\n    expected = [global_matrix @ matrix for matrix in embedded] if front else [matrix @ global_matrix for matrix in embedded]\n    base = Kraus(global_matrix)\n    local = Kraus(local_left)\n    result = base.compose(local(qargs), front=front) if implicit_qargs else base.compose(local, qargs=qargs, front=front)\n    _assert_channel(result, expected)\n    assert result.is_cptp()\n    assert result.input_dims() == (2, 2)\n    assert result.output_dims() == (2, 2)\n\n@pytest.mark.parametrize('front', [False, True])\ndef test_compose_rejects_incompatible_dimensions_s0_31(front):\n    with pytest.raises(QiskitError):\n        Kraus(np.eye(2)).compose(Kraus(np.eye(3)), front=front)\n    with pytest.raises(QiskitError):\n        Kraus(np.eye(4)).compose(Kraus(np.eye(2)), qargs=[0, 1], front=front)\n\n@pytest.mark.parametrize('generalized_a', [False, True])\n@pytest.mark.parametrize('generalized_b', [False, True])\n@pytest.mark.parametrize('operation', ['tensor', 'expand'])\ndef test_tensor_and_expand_all_generalized_branches_and_dimension_order_s0_32(generalized_a, generalized_b, operation):\n    al, ar = _random_operators(generalized=generalized_a, output_dim=3, input_dim=2, seed=42)\n    bl, br = _random_operators(generalized=generalized_b, seed=43)\n    a = _make_channel(al, ar)\n    b = _make_channel(bl, br)\n    if operation == 'tensor':\n        first_l, second_l = (al, bl)\n        first_r, second_r = (ar, br)\n        first, second = (a, b)\n    else:\n        first_l, second_l = (bl, al)\n        first_r, second_r = (br, ar)\n        first, second = (b, a)\n    expected_left = [np.kron(x, y) for x in first_l for y in second_l]\n    expected_right = None\n    if ar is not None or br is not None:\n        first_r = first_l if first_r is None else first_r\n        second_r = second_l if second_r is None else second_r\n        expected_right = [np.kron(x, y) for x in first_r for y in second_r]\n    result = getattr(a, operation)(b)\n    _assert_data(result, expected_left, expected_right)\n    _assert_channel(result, expected_left, expected_right)\n    assert result.input_dims() == second.input_dims() + first.input_dims()\n    assert result.output_dims() == second.output_dims() + first.output_dims()\n    _assert_data(a, al, ar)\n    _assert_data(b, bl, br)\n\n@pytest.mark.parametrize('operation', ['tensor', 'expand'])\ndef test_tensor_and_expand_convert_raw_matrix_operands_s0_33(operation):\n    left = _damping()\n    matrix = _unitary(2)\n    expected = [np.kron(operator, matrix) for operator in left] if operation == 'tensor' else [np.kron(matrix, operator) for operator in left]\n    result = getattr(Kraus(left), operation)(matrix)\n    _assert_channel(result, expected)\n    assert result.is_cptp()\n    assert result.num_qubits == 2\n\n@pytest.mark.parametrize('qarg', [0, 1])\n@pytest.mark.parametrize('subtract', [False, True])\ndef test_add_and_subtract_honor_attached_subsystem_qargs_s0_34(qarg, subtract):\n    matrix = _unitary(4)\n    local_left = _damping()\n    embedded = [_embed_local(operator, [qarg], 2) for operator in local_left]\n    base = Kraus(matrix)\n    local = Kraus(local_left)([qarg])\n    result = base - local if subtract else base + local\n    sign = -1 if subtract else 1\n    np.testing.assert_allclose(SuperOp(result).data, _supermatrix([matrix]) + sign * _supermatrix(embedded), atol=ATOL, rtol=RTOL)\n    assert result.input_dims() == (2, 2)\n    assert result.output_dims() == (2, 2)\n\ndef test_convex_mixture_is_cptp_and_exact_subtraction_is_zero_map_s0_35():\n    a = Kraus(_damping())\n    b = Kraus(_unitary(2))\n    weight = 0.37\n    mixture = weight * a + (1 - weight) * b\n    assert mixture.is_cptp()\n    assert np.linalg.eigvalsh(Choi(mixture).data).min() >= -ATOL\n    np.testing.assert_allclose(SuperOp(mixture).data, weight * _supermatrix(_damping()) + (1 - weight) * _supermatrix([_unitary(2)]), atol=ATOL, rtol=RTOL)\n    zero = a - a\n    np.testing.assert_allclose(SuperOp(zero).data, np.zeros((4, 4)), atol=ATOL)\n    np.testing.assert_allclose(zero._evolve(_density(2)).data, 0, atol=ATOL)\n    assert zero.is_cp()\n    assert not zero.is_tp()\n    assert not zero.is_cptp()\n\n@pytest.mark.parametrize('subtract', [False, True])\ndef test_add_and_subtract_reject_incompatible_dimensions_s0_36(subtract):\n    a = Kraus(np.eye(2))\n    b = Kraus(np.eye(3))\n    with pytest.raises(QiskitError):\n        if subtract:\n            a - b\n        else:\n            a + b\n\n@pytest.mark.parametrize('generalized', [False, True])\n@pytest.mark.parametrize('scalar', [0, 0.25, 2, -0.4, 1j, 0.3 - 0.7j, 2 + 0j])\ndef test_scalar_multiplication_scales_the_map_not_its_amplitudes_s0_37(generalized, scalar):\n    left, right = _random_operators(generalized=generalized, output_dim=3, input_dim=2)\n    channel = _make_channel(left, right)\n    expected = scalar * _supermatrix(left, right)\n    for result in (channel * scalar, scalar * channel):\n        assert result.input_dims() == channel.input_dims()\n        assert result.output_dims() == channel.output_dims()\n        np.testing.assert_allclose(SuperOp(result).data, expected, atol=ATOL, rtol=RTOL)\n        np.testing.assert_allclose(result._evolve(_density(2)).data, scalar * _action(left, _density(2), right), atol=ATOL, rtol=RTOL)\n        if not isinstance(scalar, complex) and scalar >= 0:\n            scale = np.sqrt(scalar)\n            _assert_data(result, [scale * matrix for matrix in left], None if right is None else [scale * matrix for matrix in right])\n    _assert_data(channel, left, right)\n\n@pytest.mark.parametrize('invalid_scalar', ['invalid', None, [], object()])\ndef test_multiply_rejects_nonnumeric_scalars_s0_38(invalid_scalar):\n    with pytest.raises(QiskitError, match='not a number'):\n        Kraus(np.eye(2))._multiply(invalid_scalar)\n\ndef test_division_and_negation_have_expected_linear_action_s0_39():\n    channel = Kraus(_damping())\n    expected = _supermatrix(_damping())\n    np.testing.assert_allclose(SuperOp(channel / 2).data, expected / 2, atol=ATOL, rtol=RTOL)\n    np.testing.assert_allclose(SuperOp(-channel).data, -expected, atol=ATOL, rtol=RTOL)\n\n@pytest.mark.parametrize('as_vector', [False, True])\n@pytest.mark.parametrize('qarg', [0, 1])\ndef test_evolve_entangled_state_has_correct_damping_probabilities_s0_40(as_vector, qarg):\n    gamma = 0.29\n    bell = np.array([1, 0, 0, 1], dtype=complex) / np.sqrt(2)\n    state = bell if as_vector else np.outer(bell, bell.conj())\n    expected = np.zeros((4, 4), dtype=complex)\n    expected[0, 0] = 0.5\n    expected[3, 3] = (1 - gamma) / 2\n    expected[0, 3] = expected[3, 0] = np.sqrt(1 - gamma) / 2\n    decayed_index = 2 if qarg == 0 else 1\n    expected[decayed_index, decayed_index] = gamma / 2\n    result = Kraus(_damping(gamma))._evolve(state, qargs=[qarg])\n    assert result.dims() == (2, 2)\n    np.testing.assert_allclose(result.data, expected, atol=ATOL, rtol=RTOL)\n    np.testing.assert_allclose(np.linalg.eigvalsh(result.data), [0, 0, gamma / 2, 1 - gamma / 2], atol=ATOL, rtol=RTOL)\n    np.testing.assert_allclose(np.trace(result.data @ result.data), 1 - gamma + gamma ** 2 / 2, atol=ATOL, rtol=RTOL)\n\n@pytest.mark.parametrize('qargs', [[2, 0], [0, 2]])\ndef test_evolve_noncontiguous_three_qubit_subsystems_and_spectator_s0_41(qargs):\n    rho = _density(8)\n    unitary = _unitary(4, seed=43)\n    left = [np.kron(matrix, np.eye(2)) @ unitary for matrix in _damping(0.41)]\n    embedded = [_embed_local(matrix, qargs, 3) for matrix in left]\n    result = Kraus(left)._evolve(rho, qargs=qargs)\n    expected = _action(embedded, rho)\n    assert result.dims() == (2, 2, 2)\n    np.testing.assert_allclose(result.data, expected, atol=ATOL, rtol=RTOL)\n    np.testing.assert_allclose(np.trace(result.data), 1, atol=ATOL, rtol=RTOL)\n    assert np.linalg.eigvalsh(result.data).min() >= -ATOL\n    for row in range(2):\n        for column in range(2):\n            matrix_unit = np.zeros((2, 2), dtype=complex)\n            matrix_unit[row, column] = 1\n            observable = _embed_local(matrix_unit, [1], 3)\n            np.testing.assert_allclose(np.trace(observable @ result.data), np.trace(observable @ rho), atol=ATOL, rtol=RTOL)\n\ndef test_evolve_rejects_incompatible_state_and_subsystem_dimensions_s0_42():\n    with pytest.raises(QiskitError):\n        Kraus(_damping())._evolve(np.eye(3) / 3)\n    with pytest.raises(QiskitError):\n        Kraus(np.eye(4))._evolve(np.eye(4) / 4, qargs=[0])\n    with pytest.raises(QiskitError):\n        Kraus(np.eye(2))._evolve(np.ones((2, 3)))\n\n@pytest.mark.parametrize('generalized', [False, True])\ndef test_copy_has_independent_operator_storage_s0_43(generalized):\n    left, right = _random_operators(generalized=generalized)\n    original = _make_channel(left, right)\n    copied = original.copy()\n    _assert_data(copied, left, right)\n    original_parts = [original.data] if right is None else original.data\n    copied_parts = [copied.data] if right is None else copied.data\n    for original_part, copied_part in zip(original_parts, copied_parts):\n        for original_matrix, copied_matrix in zip(original_part, copied_part):\n            assert not np.shares_memory(original_matrix, copied_matrix)\n        copied_part[0][0, 0] += 3 - 2j\n    _assert_data(original, left, right)\n    assert not np.allclose(SuperOp(copied).data, _supermatrix(left, right), atol=ATOL, rtol=RTOL)\n\n@pytest.mark.parametrize('exponent', [-1, 0, 1, 3])\ndef test_integer_powers_agree_with_independent_superoperator_matrix_power_s0_44(exponent):\n    matrix = _unitary(2)\n    channel = Kraus(matrix)\n    expected = np.linalg.matrix_power(_supermatrix([matrix]), exponent)\n    result = channel.power(exponent)\n    np.testing.assert_allclose(SuperOp(result).data, expected, atol=ATOL, rtol=RTOL)\n    assert result.is_cptp()\n\ndef test_composition_and_tensor_operator_overloads_have_correct_order_s0_45():\n    a = _unitary(2)\n    b = _unitary(2, seed=43)\n    channel_a = Kraus(a)\n    channel_b = Kraus(b)\n    _assert_channel(channel_a & channel_b, [b @ a])\n    _assert_channel(channel_a @ channel_b, [a @ b])\n    _assert_channel(channel_a.dot(channel_b), [a @ b])\n    _assert_channel(channel_a ^ channel_b, [np.kron(a, b)])\n\n# === Segment 1 ===\nimport numpy as np\nimport pytest\nfrom qiskit.quantum_info import Kraus, SuperOp\n\n@pytest.mark.parametrize('representation', ['kraus', 'superop', 'raw_choi', 'operator'])\n@pytest.mark.parametrize('subtract', [False, True])\ndef test_add_and_subtract_channels_and_nonchannel_operands_s1_1(representation, subtract):\n    atol = 2e-10\n    rtol = 2e-10\n    gamma = 0.27\n    left = [np.diag([1.0, np.sqrt(1.0 - gamma)]).astype(complex), np.array([[0.0, np.sqrt(gamma)], [0.0, 0.0]], dtype=complex)]\n    rng = np.random.default_rng(42)\n    matrix = rng.normal(size=(2, 2)) + 1j * rng.normal(size=(2, 2))\n    unitary = np.linalg.qr(matrix)[0]\n    rho = matrix @ matrix.conj().T\n    rho /= np.trace(rho)\n    other_channel = Kraus(unitary)\n    unitary_vector = unitary.ravel(order='F')\n    operand = {'kraus': lambda: other_channel, 'superop': lambda: SuperOp(other_channel), 'raw_choi': lambda: np.outer(unitary_vector, unitary_vector.conj()), 'operator': lambda: other_channel.to_operator()}[representation]()\n    sign = -1 if subtract else 1\n    result = Kraus(left) - operand if subtract else Kraus(left) + operand\n    expected_supermatrix = sum((np.kron(operator.conj(), operator) for operator in left)) + sign * np.kron(unitary.conj(), unitary)\n    np.testing.assert_allclose(SuperOp(result).data, expected_supermatrix, atol=atol, rtol=rtol)\n    expected_evolved = sum((operator @ rho @ operator.conj().T for operator in left)) + sign * unitary @ rho @ unitary.conj().T\n    actual_evolved = result._evolve(rho).data\n    np.testing.assert_allclose(actual_evolved, expected_evolved, atol=atol, rtol=rtol)\n    diagonal_scale = np.abs(np.diag(expected_evolved)).sum()\n    trace_atol = rho.shape[0] * atol + rtol * diagonal_scale + 8 * np.finfo(float).eps * max(1.0, diagonal_scale)\n    np.testing.assert_allclose(np.trace(actual_evolved), 1 + sign, atol=trace_atol, rtol=0.0)\n",
+  "base_test_names": [
+    "test_add_and_subtract_channels_and_nonchannel_operands_s1_1",
+    "test_add_and_subtract_honor_attached_subsystem_qargs_s0_34",
+    "test_add_and_subtract_reject_incompatible_dimensions_s0_36",
+    "test_adjoint_satisfies_hilbert_schmidt_duality_s0_26",
+    "test_completely_positive_trace_decreasing_channel_is_not_cptp_s0_20",
+    "test_complex_rectangular_transformations_s0_25",
+    "test_compose_all_standard_and_generalized_branches_s0_27",
+    "test_compose_converts_raw_matrix_operand_s0_29",
+    "test_compose_rectangular_channels_tracks_input_and_output_dimensions_s0_28",
+    "test_compose_rejects_incompatible_dimensions_s0_31",
+    "test_compose_subsystems_obeys_order_and_explicit_or_attached_qargs_s0_30",
+    "test_composition_and_tensor_operator_overloads_have_correct_order_s0_45",
+    "test_constructor_accepts_multiple_standard_kraus_operators_s0_3",
+    "test_constructor_accepts_single_complex_matrix_s0_2",
+    "test_constructor_collapses_equal_or_allclose_generalized_sides_s0_4",
+    "test_constructor_converts_channel_representations_without_changing_map_s0_11",
+    "test_constructor_converts_entangling_circuit_and_instruction_s0_13",
+    "test_constructor_converts_operator_and_to_operator_recovers_unitary_s0_12",
+    "test_constructor_handles_reset_as_nonunitary_circuit_s0_14",
+    "test_constructor_infers_square_rectangular_and_qudit_dimensions_s0_6",
+    "test_constructor_preserves_genuinely_generalized_complex_map_s0_5",
+    "test_constructor_rejects_dimensions_inconsistent_with_matrix_s0_8",
+    "test_constructor_rejects_inconsistent_operator_dimensions_s0_10",
+    "test_constructor_rejects_invalid_input_forms_s0_9",
+    "test_constructor_rejects_measurement_and_undefined_instruction_s0_15",
+    "test_constructor_respects_explicit_subsystem_dimensions_s0_7",
+    "test_convex_mixture_is_cptp_and_exact_subtraction_is_zero_map_s0_35",
+    "test_copy_has_independent_operator_storage_s0_43",
+    "test_cptp_accepts_rectangular_isometry_s0_21",
+    "test_cptp_completeness_and_complex_state_conservation_s0_19",
+    "test_cptp_honors_absolute_and_relative_tolerances_s0_23",
+    "test_division_and_negation_have_expected_linear_action_s0_39",
+    "test_evolve_entangled_state_has_correct_damping_probabilities_s0_40",
+    "test_evolve_noncontiguous_three_qubit_subsystems_and_spectator_s0_41",
+    "test_evolve_rejects_incompatible_state_and_subsystem_dimensions_s0_42",
+    "test_integer_powers_agree_with_independent_superoperator_matrix_power_s0_44",
+    "test_is_matrix_classifies_rank_two_inputs_s0_1",
+    "test_multiply_rejects_nonnumeric_scalars_s0_38",
+    "test_noisy_channel_cannot_be_converted_to_single_operator_s0_18",
+    "test_nonphysical_channels_cannot_be_exported_as_instructions_s0_17",
+    "test_rectangular_qutrit_to_qubit_channel_preserves_trace_s0_22",
+    "test_scalar_multiplication_scales_the_map_not_its_amplitudes_s0_37",
+    "test_tensor_and_expand_all_generalized_branches_and_dimension_order_s0_32",
+    "test_tensor_and_expand_convert_raw_matrix_operands_s0_33",
+    "test_to_instruction_round_trip_preserves_complete_channel_s0_16",
+    "test_transpose_map_is_trace_preserving_but_not_completely_positive_s0_24"
+  ],
+  "accepted_snippets": [
+    "import numpy as np\n\nimport pytest\n\nfrom qiskit.quantum_info.operators.channel.kraus import (\n    Choi,\n    Instruction,\n    Kraus,\n    QiskitError,\n    QuantumCircuit,\n    SuperOp,\n    _is_matrix,\n)\n\nATOL = 2e-10\n\nRTOL = 2e-10\n\ndef _unitary(dim, seed=42):\n    rng = np.random.default_rng(seed)\n    matrix = rng.normal(size=(dim, dim)) + 1j * rng.normal(size=(dim, dim))\n    return np.linalg.qr(matrix)[0]\n\ndef _density(dim, seed=42):\n    rng = np.random.default_rng(seed)\n    matrix = rng.normal(size=(dim, dim)) + 1j * rng.normal(size=(dim, dim))\n    rho = matrix @ matrix.conj().T\n    return rho / np.trace(rho)\n\ndef _damping(gamma=0.27):\n    return [\n        np.diag([1.0, np.sqrt(1.0 - gamma)]).astype(complex),\n        np.array([[0.0, np.sqrt(gamma)], [0.0, 0.0]], dtype=complex),\n    ]\n\ndef _random_operators(generalized=False, output_dim=2, input_dim=2, seed=42):\n    rng = np.random.default_rng(seed)\n\n    def matrices():\n        return [\n            (\n                rng.normal(size=(output_dim, input_dim))\n                + 1j * rng.normal(size=(output_dim, input_dim))\n            )\n            / (2.0 * np.sqrt(input_dim))\n            for _ in range(2)\n        ]\n\n    return matrices(), matrices() if generalized else None\n\ndef _make_channel(left, right=None, **kwargs):\n    return Kraus(left if right is None else (left, right), **kwargs)\n\ndef _action(left, rho, right=None):\n    right = left if right is None else right\n    result = np.zeros((left[0].shape[0], left[0].shape[0]), dtype=complex)\n    for a, b in zip(left, right):\n        result += a @ rho @ b.conj().T\n    return result\n\ndef _supermatrix(left, right=None):\n    right = left if right is None else right\n    output_dim, input_dim = left[0].shape\n    result = np.zeros((output_dim**2, input_dim**2), dtype=complex)\n    for a, b in zip(left, right):\n        result += np.kron(b.conj(), a)\n    return result\n\ndef _choimatrix(left, right=None):\n    right = left if right is None else right\n    size = left[0].size\n    result = np.zeros((size, size), dtype=complex)\n    for a, b in zip(left, right):\n        result += np.outer(a.ravel(order=\"F\"), b.ravel(order=\"F\").conj())\n    return result\n\ndef _assert_data(channel, left, right=None):\n    data = channel.data\n    if right is None:\n        assert isinstance(data, list)\n        actual_parts = [data]\n        expected_parts = [left]\n    else:\n        assert isinstance(data, tuple)\n        assert len(data) == 2\n        actual_parts = data\n        expected_parts = (left, right)\n\n    for actual, expected in zip(actual_parts, expected_parts):\n        assert len(actual) == len(expected)\n        for actual_matrix, expected_matrix in zip(actual, expected):\n            assert np.issubdtype(actual_matrix.dtype, np.complexfloating)\n            np.testing.assert_allclose(\n                actual_matrix, expected_matrix, atol=ATOL, rtol=RTOL\n            )\n\ndef _assert_channel(channel, left, right=None):\n    output_dim, input_dim = left[0].shape\n    assert channel.dim == (input_dim, output_dim)\n    np.testing.assert_allclose(\n        SuperOp(channel).data, _supermatrix(left, right), atol=ATOL, rtol=RTOL\n    )\n    np.testing.assert_allclose(\n        Choi(channel).data, _choimatrix(left, right), atol=ATOL, rtol=RTOL\n    )\n    rho = _density(input_dim)\n    np.testing.assert_allclose(\n        channel._evolve(rho).data,\n        _action(left, rho, right),\n        atol=ATOL,\n        rtol=RTOL,\n    )\n\ndef _embed_local(operator, qargs, num_qubits):\n    \"\"\"Independent little-endian embedding, including permuted qargs.\"\"\"\n    dim = 1 << num_qubits\n    local_dim = 1 << len(qargs)\n    assert operator.shape == (local_dim, local_dim)\n    result = np.zeros((dim, dim), dtype=complex)\n    target_mask = sum(1 << qubit for qubit in qargs)\n\n    for column in range(dim):\n        local_column = sum(\n            ((column >> qubit) & 1) << position\n            for position, qubit in enumerate(qargs)\n        )\n        untouched = column & ~target_mask\n        for local_row in range(local_dim):\n            row = untouched\n            for position, qubit in enumerate(qargs):\n                row |= ((local_row >> position) & 1) << qubit\n            result[row, column] = operator[local_row, local_column]\n    return result\n\n@pytest.mark.parametrize(\n    \"data, expected\",\n    [\n        (np.eye(2), True),\n        ([[1, 1j], [-1j, 2]], True),\n        (((1, 0), (0, 1)), True),\n        (np.zeros((3, 2)), True),\n        ([[], []], True),\n        ([], False),\n        ((), False),\n        (np.array(3), False),\n        (np.zeros(3), False),\n        (np.zeros((2, 2, 2)), False),\n        ([np.eye(2)], False),\n        (([np.eye(2)], None), False),\n    ],\n)\ndef test_is_matrix_classifies_rank_two_inputs(data, expected):\n    assert _is_matrix(data) is expected\n\n@pytest.mark.parametrize(\"container\", [\"array\", \"list\", \"tuple\"])\ndef test_constructor_accepts_single_complex_matrix(container):\n    matrix = np.array([[1 + 2j, -0.3j], [0.7 - 0.2j, -1]], dtype=complex)\n    if container == \"list\":\n        data = matrix.tolist()\n    elif container == \"tuple\":\n        data = tuple(tuple(row) for row in matrix.tolist())\n    else:\n        data = matrix\n\n    channel = Kraus(data)\n    _assert_data(channel, [matrix])\n    _assert_channel(channel, [matrix])\n    assert channel.input_dims() == (2,)\n    assert channel.output_dims() == (2,)\n    assert channel.num_qubits == 1\n\n@pytest.mark.parametrize(\"tuple_form\", [False, True])\ndef test_constructor_accepts_multiple_standard_kraus_operators(tuple_form):\n    left = _damping()\n    channel = Kraus((left, None) if tuple_form else left)\n    _assert_data(channel, left)\n    _assert_channel(channel, left)\n    assert channel.is_cptp()\n\n@pytest.mark.parametrize(\"perturbation\", [0.0, 1e-11])\ndef test_constructor_collapses_equal_or_allclose_generalized_sides(perturbation):\n    left = _damping()\n    right = [matrix + perturbation * (1 + 1j) for matrix in left]\n    channel = Kraus((left, right))\n\n    _assert_data(channel, left)\n    _assert_channel(channel, left)\n    assert channel.is_cptp()\n\ndef test_constructor_preserves_genuinely_generalized_complex_map():\n    left, right = _random_operators(generalized=True)\n    channel = Kraus((left, right))\n\n    _assert_data(channel, left, right)\n    _assert_channel(channel, left, right)\n    assert not channel.is_cptp()\n    assert not channel.is_cptp(atol=1e6, rtol=1e6)\n\n@pytest.mark.parametrize(\n    \"output_dim,input_dim,output_dims,input_dims,num_qubits\",\n    [\n        (4, 4, (2, 2), (2, 2), 2),\n        (3, 3, (3,), (3,), None),\n        (4, 2, (2, 2), (2,), None),\n        (2, 3, (2,), (3,), None),\n    ],\n)\ndef test_constructor_infers_square_rectangular_and_qudit_dimensions(\n    output_dim, input_dim, output_dims, input_dims, num_qubits\n):\n    left, _ = _random_operators(output_dim=output_dim, input_dim=input_dim)\n    channel = Kraus(left)\n\n    assert channel.input_dims() == input_dims\n    assert channel.output_dims() == output_dims\n    assert channel.num_qubits == num_qubits\n    _assert_channel(channel, left)\n\ndef test_constructor_respects_explicit_subsystem_dimensions():\n    matrix = _unitary(4)\n    channel = Kraus(matrix, input_dims=(4,), output_dims=(2, 2))\n\n    assert channel.input_dims() == (4,)\n    assert channel.output_dims() == (2, 2)\n    assert channel.output_dims([1, 0]) == (2, 2)\n    _assert_channel(channel, [matrix])\n\n@pytest.mark.parametrize(\n    \"kwargs\",\n    [\n        {\"input_dims\": (3,)},\n        {\"output_dims\": (3,)},\n        {\"input_dims\": (2, 2)},\n        {\"output_dims\": (2, 2)},\n    ],\n)\ndef test_constructor_rejects_dimensions_inconsistent_with_matrix(kwargs):\n    with pytest.raises(QiskitError):\n        Kraus(np.eye(2), **kwargs)\n\n@pytest.mark.parametrize(\n    \"data\",\n    [\n        [],\n        (),\n        (1, 2, 3),\n        ([np.eye(2)],),\n        ([], None),\n        np.zeros(2),\n        np.zeros((2, 2, 2)),\n        object(),\n    ],\n)\ndef test_constructor_rejects_invalid_input_forms(data):\n    with pytest.raises(QiskitError):\n        Kraus(data)\n\n@pytest.mark.parametrize(\n    \"data\",\n    [\n        [np.eye(2), np.eye(3)],\n        ([np.eye(2), np.eye(3)], None),\n        ([np.eye(2)], [np.eye(2), np.eye(3)]),\n    ],\n)\ndef test_constructor_rejects_inconsistent_operator_dimensions(data):\n    with pytest.raises(QiskitError, match=\"different dimensions\"):\n        Kraus(data)\n\n@pytest.mark.parametrize(\"generalized\", [False, True])\n@pytest.mark.parametrize(\"representation\", [\"kraus\", \"superop\", \"choi\"])\ndef test_constructor_converts_channel_representations_without_changing_map(\n    generalized, representation\n):\n    left, right = _random_operators(\n        generalized=generalized, output_dim=4, input_dim=2\n    )\n    original = _make_channel(\n        left, right, input_dims=(2,), output_dims=(4,)\n    )\n    source = {\n        \"kraus\": lambda: original,\n        \"superop\": lambda: SuperOp(original),\n        \"choi\": lambda: Choi(original),\n    }[representation]()\n\n    converted = Kraus(source)\n    assert converted.input_dims() == (2,)\n    assert converted.output_dims() == (4,)\n    _assert_channel(converted, left, right)\n\ndef test_constructor_converts_operator_and_to_operator_recovers_unitary():\n    matrix = _unitary(4)\n    operator = Kraus(matrix).to_operator()\n    converted = Kraus(operator)\n\n    np.testing.assert_allclose(operator.data, matrix, atol=ATOL, rtol=RTOL)\n    _assert_channel(converted, [matrix])\n    np.testing.assert_allclose(\n        converted.to_operator().data, matrix, atol=ATOL, rtol=RTOL\n    )\n\n@pytest.mark.parametrize(\"as_instruction\", [False, True])\ndef test_constructor_converts_entangling_circuit_and_instruction(as_instruction):\n    theta = 0.37\n    circuit = QuantumCircuit(2)\n    circuit.h(0)\n    circuit.p(theta, 1)\n    circuit.cx(0, 1)\n\n    hadamard = np.array([[1, 1], [1, -1]], dtype=complex) / np.sqrt(2)\n    phase = np.diag([1, np.exp(1j * theta)])\n    cx = np.eye(4, dtype=complex)[:, [0, 3, 2, 1]]\n    expected = cx @ np.kron(phase, hadamard)\n\n    channel = Kraus(circuit.to_instruction() if as_instruction else circuit)\n    _assert_channel(channel, [expected])\n    assert channel.is_cptp()\n    assert channel.input_dims() == (2, 2)\n\n@pytest.mark.parametrize(\"as_instruction\", [False, True])\ndef test_constructor_handles_reset_as_nonunitary_circuit(as_instruction):\n    circuit = QuantumCircuit(1)\n    circuit.h(0)\n    circuit.reset(0)\n    reset = [\n        np.array([[1, 0], [0, 0]], dtype=complex),\n        np.array([[0, 1], [0, 0]], dtype=complex),\n    ]\n\n    channel = Kraus(circuit.to_instruction() if as_instruction else circuit)\n    _assert_channel(channel, reset)\n    assert channel.is_cptp()\n    np.testing.assert_allclose(\n        channel._evolve(_density(2)).data,\n        np.diag([1, 0]),\n        atol=ATOL,\n        rtol=RTOL,\n    )\n\ndef test_constructor_rejects_measurement_and_undefined_instruction():\n    circuit = QuantumCircuit(1, 1)\n    circuit.measure(0, 0)\n\n    with pytest.raises(QiskitError):\n        Kraus(circuit)\n    with pytest.raises(QiskitError):\n        Kraus(Instruction(\"undefined_channel_instruction\", 1, 0, []))\n\n@pytest.mark.parametrize(\"noisy\", [False, True])\ndef test_to_instruction_round_trip_preserves_complete_channel(noisy):\n    left = _damping() if noisy else [_unitary(2)]\n    channel = Kraus(left)\n    instruction = channel.to_instruction()\n\n    assert instruction.num_qubits == 1\n    assert instruction.num_clbits == 0\n    _assert_channel(Kraus(instruction), left)\n\ndef test_nonphysical_channels_cannot_be_exported_as_instructions():\n    channels = [\n        Kraus(0.5 * np.eye(2)),\n        Kraus(([np.eye(2)], [1j * np.eye(2)])),\n    ]\n    for channel in channels:\n        with pytest.raises(QiskitError):\n            channel.to_instruction()\n\ndef test_noisy_channel_cannot_be_converted_to_single_operator():\n    with pytest.raises(QiskitError):\n        Kraus(_damping()).to_operator()\n\ndef test_cptp_completeness_and_complex_state_conservation():\n    left = _damping(0.31)\n    channel = Kraus(left)\n    completeness = sum(matrix.conj().T @ matrix for matrix in left)\n\n    np.testing.assert_allclose(completeness, np.eye(2), atol=ATOL, rtol=RTOL)\n    assert channel.is_cp()\n    assert channel.is_tp()\n    assert channel.is_cptp()\n\n    rho = _density(2)\n    evolved = channel._evolve(rho).data\n    np.testing.assert_allclose(evolved, _action(left, rho), atol=ATOL, rtol=RTOL)\n    np.testing.assert_allclose(evolved, evolved.conj().T, atol=ATOL, rtol=RTOL)\n    np.testing.assert_allclose(np.trace(evolved), 1.0, atol=ATOL, rtol=RTOL)\n    assert np.linalg.eigvalsh(evolved).min() >= -ATOL\n\ndef test_completely_positive_trace_decreasing_channel_is_not_cptp():\n    left = [0.6 * _unitary(2)]\n    channel = Kraus(left)\n\n    assert channel.is_cp()\n    assert not channel.is_tp()\n    assert not channel.is_cptp()\n    np.testing.assert_allclose(\n        np.trace(channel._evolve(_density(2)).data), 0.36, atol=ATOL, rtol=RTOL\n    )\n\ndef test_cptp_accepts_rectangular_isometry():\n    isometry = _unitary(3)[:, :2]\n    channel = Kraus(isometry)\n\n    assert channel.dim == (2, 3)\n    assert channel.is_cptp()\n    np.testing.assert_allclose(\n        isometry.conj().T @ isometry, np.eye(2), atol=ATOL, rtol=RTOL\n    )\n    _assert_channel(channel, [isometry])\n\ndef test_rectangular_qutrit_to_qubit_channel_preserves_trace():\n    left = [\n        np.array([[1, 0, 0], [0, 1, 0]], dtype=complex),\n        np.array([[0, 0, 1], [0, 0, 0]], dtype=complex),\n    ]\n    channel = Kraus(left)\n    rho = _density(3)\n    expected = np.array(\n        [[rho[0, 0] + rho[2, 2], rho[0, 1]], [rho[1, 0], rho[1, 1]]]\n    )\n    evolved = channel._evolve(rho)\n\n    assert channel.is_cptp()\n    assert channel.input_dims() == (3,)\n    assert channel.output_dims() == (2,)\n    assert evolved.dims() == (2,)\n    np.testing.assert_allclose(evolved.data, expected, atol=ATOL, rtol=RTOL)\n    np.testing.assert_allclose(np.trace(evolved.data), 1, atol=ATOL, rtol=RTOL)\n    assert np.linalg.eigvalsh(evolved.data).min() >= -ATOL\n\ndef test_cptp_honors_absolute_and_relative_tolerances():\n    error = 5e-6\n    channel = Kraus(np.sqrt(1 + error) * np.eye(2))\n\n    assert channel.is_cptp(atol=2 * error, rtol=0)\n    assert not channel.is_cptp(atol=error / 4, rtol=0)\n    assert channel.is_cptp(atol=0, rtol=2 * error)\n    assert not channel.is_cptp(atol=0, rtol=error / 4)\n    assert channel.is_cptp() == channel.is_cptp(\n        atol=channel.atol, rtol=channel.rtol\n    )\n\ndef test_transpose_map_is_trace_preserving_but_not_completely_positive():\n    transpose_superop = np.array(\n        [[1, 0, 0, 0], [0, 0, 1, 0], [0, 1, 0, 0], [0, 0, 0, 1]],\n        dtype=complex,\n    )\n    channel = Kraus(SuperOp(transpose_superop))\n\n    assert isinstance(channel.data, tuple)\n    assert channel.is_tp()\n    assert not channel.is_cp()\n    assert not channel.is_cptp()\n    np.testing.assert_allclose(\n        SuperOp(channel).data, transpose_superop, atol=ATOL, rtol=RTOL\n    )\n    np.testing.assert_allclose(\n        np.linalg.eigvalsh(Choi(channel).data),\n        [-1, 1, 1, 1],\n        atol=ATOL,\n        rtol=RTOL,\n    )\n    rho = _density(2)\n    np.testing.assert_allclose(\n        channel._evolve(rho).data, rho.T, atol=ATOL, rtol=RTOL\n    )\n\n@pytest.mark.parametrize(\"generalized\", [False, True])\n@pytest.mark.parametrize(\"operation\", [\"conjugate\", \"transpose\", \"adjoint\"])\ndef test_complex_rectangular_transformations(generalized, operation):\n    left, right = _random_operators(\n        generalized=generalized, output_dim=3, input_dim=2\n    )\n    channel = _make_channel(left, right)\n    transform = {\n        \"conjugate\": lambda matrix: matrix.conj(),\n        \"transpose\": lambda matrix: matrix.T,\n        \"adjoint\": lambda matrix: matrix.conj().T,\n    }[operation]\n    expected_left = [transform(matrix) for matrix in left]\n    expected_right = (\n        None if right is None else [transform(matrix) for matrix in right]\n    )\n\n    result = getattr(channel, operation)()\n    assert result is not channel\n    _assert_data(result, expected_left, expected_right)\n    _assert_channel(result, expected_left, expected_right)\n    if operation == \"conjugate\":\n        assert result.input_dims() == (2,)\n        assert result.output_dims() == (3,)\n    else:\n        assert result.input_dims() == (3,)\n        assert result.output_dims() == (2,)\n\n    twice = getattr(result, operation)()\n    _assert_data(twice, left, right)\n    assert twice.input_dims() == channel.input_dims()\n    assert twice.output_dims() == channel.output_dims()\n    _assert_data(channel, left, right)\n\n@pytest.mark.parametrize(\"generalized\", [False, True])\ndef test_adjoint_satisfies_hilbert_schmidt_duality(generalized):\n    left, right = _random_operators(\n        generalized=generalized, output_dim=3, input_dim=2\n    )\n    channel = _make_channel(left, right)\n    rng = np.random.default_rng(42)\n    x = rng.normal(size=(2, 2)) + 1j * rng.normal(size=(2, 2))\n    y = rng.normal(size=(3, 3)) + 1j * rng.normal(size=(3, 3))\n    right_effective = left if right is None else right\n\n    adjoint_y = _action(\n        [matrix.conj().T for matrix in left],\n        y,\n        [matrix.conj().T for matrix in right_effective],\n    )\n    np.testing.assert_allclose(\n        np.vdot(y, _action(left, x, right)),\n        np.vdot(adjoint_y, x),\n        atol=ATOL,\n        rtol=RTOL,\n    )\n    np.testing.assert_allclose(\n        SuperOp(channel.adjoint()).data,\n        _supermatrix(left, right).conj().T,\n        atol=ATOL,\n        rtol=RTOL,\n    )\n    np.testing.assert_allclose(\n        SuperOp(channel.transpose().conjugate()).data,\n        SuperOp(channel.adjoint()).data,\n        atol=ATOL,\n        rtol=RTOL,\n    )\n\n@pytest.mark.parametrize(\"generalized_a\", [False, True])\n@pytest.mark.parametrize(\"generalized_b\", [False, True])\n@pytest.mark.parametrize(\"front\", [False, True])\ndef test_compose_all_standard_and_generalized_branches(\n    generalized_a, generalized_b, front\n):\n    al, ar = _random_operators(generalized=generalized_a, seed=42)\n    bl, br = _random_operators(generalized=generalized_b, seed=43)\n    a = _make_channel(al, ar)\n    b = _make_channel(bl, br)\n    outer_l, inner_l = (al, bl) if front else (bl, al)\n    outer_r, inner_r = (\n        (al if ar is None else ar, bl if br is None else br)\n        if front\n        else (bl if br is None else br, al if ar is None else ar)\n    )\n    expected_left = [outer @ inner for outer in outer_l for inner in inner_l]\n    expected_right = (\n        None\n        if ar is None and br is None\n        else [outer @ inner for outer in outer_r for inner in inner_r]\n    )\n\n    result = a.compose(b, front=front)\n    _assert_data(result, expected_left, expected_right)\n    _assert_channel(result, expected_left, expected_right)\n    expected_super = (\n        _supermatrix(al, ar) @ _supermatrix(bl, br)\n        if front\n        else _supermatrix(bl, br) @ _supermatrix(al, ar)\n    )\n    np.testing.assert_allclose(\n        SuperOp(result).data, expected_super, atol=ATOL, rtol=RTOL\n    )\n    _assert_data(a, al, ar)\n    _assert_data(b, bl, br)\n\n@pytest.mark.parametrize(\"front\", [False, True])\ndef test_compose_rectangular_channels_tracks_input_and_output_dimensions(front):\n    a = _unitary(3)[:, :2]\n    b = _unitary(3, seed=43)[:2, :]\n    result = Kraus(a).compose(Kraus(b), front=front)\n    expected = a @ b if front else b @ a\n    expected_dims = (3,) if front else (2,)\n\n    _assert_data(result, [expected])\n    _assert_channel(result, [expected])\n    assert result.input_dims() == expected_dims\n    assert result.output_dims() == expected_dims\n\n@pytest.mark.parametrize(\"front\", [False, True])\ndef test_compose_converts_raw_matrix_operand(front):\n    left = _damping()\n    matrix = _unitary(2)\n    expected = (\n        [operator @ matrix for operator in left]\n        if front\n        else [matrix @ operator for operator in left]\n    )\n    _assert_channel(Kraus(left).compose(matrix, front=front), expected)\n\n@pytest.mark.parametrize(\"front\", [False, True])\n@pytest.mark.parametrize(\"qargs\", [[0], [1], [1, 0]])\n@pytest.mark.parametrize(\"implicit_qargs\", [False, True])\ndef test_compose_subsystems_obeys_order_and_explicit_or_attached_qargs(\n    front, qargs, implicit_qargs\n):\n    global_matrix = _unitary(4)\n    local_dim = 1 << len(qargs)\n    local_unitary = _unitary(local_dim, seed=43)\n    local_left = (\n        [matrix @ local_unitary for matrix in _damping()]\n        if local_dim == 2\n        else [\n            np.kron(matrix, np.eye(2)) @ local_unitary\n            for matrix in _damping()\n        ]\n    )\n    embedded = [_embed_local(matrix, qargs, 2) for matrix in local_left]\n    expected = (\n        [global_matrix @ matrix for matrix in embedded]\n        if front\n        else [matrix @ global_matrix for matrix in embedded]\n    )\n    base = Kraus(global_matrix)\n    local = Kraus(local_left)\n\n    result = (\n        base.compose(local(qargs), front=front)\n        if implicit_qargs\n        else base.compose(local, qargs=qargs, front=front)\n    )\n    _assert_channel(result, expected)\n    assert result.is_cptp()\n    assert result.input_dims() == (2, 2)\n    assert result.output_dims() == (2, 2)\n\n@pytest.mark.parametrize(\"front\", [False, True])\ndef test_compose_rejects_incompatible_dimensions(front):\n    with pytest.raises(QiskitError):\n        Kraus(np.eye(2)).compose(Kraus(np.eye(3)), front=front)\n    with pytest.raises(QiskitError):\n        Kraus(np.eye(4)).compose(\n            Kraus(np.eye(2)), qargs=[0, 1], front=front\n        )\n\n@pytest.mark.parametrize(\"generalized_a\", [False, True])\n@pytest.mark.parametrize(\"generalized_b\", [False, True])\n@pytest.mark.parametrize(\"operation\", [\"tensor\", \"expand\"])\ndef test_tensor_and_expand_all_generalized_branches_and_dimension_order(\n    generalized_a, generalized_b, operation\n):\n    al, ar = _random_operators(\n        generalized=generalized_a, output_dim=3, input_dim=2, seed=42\n    )\n    bl, br = _random_operators(generalized=generalized_b, seed=43)\n    a = _make_channel(al, ar)\n    b = _make_channel(bl, br)\n\n    if operation == \"tensor\":\n        first_l, second_l = al, bl\n        first_r, second_r = ar, br\n        first, second = a, b\n    else:\n        first_l, second_l = bl, al\n        first_r, second_r = br, ar\n        first, second = b, a\n\n    expected_left = [np.kron(x, y) for x in first_l for y in second_l]\n    expected_right = None\n    if ar is not None or br is not None:\n        first_r = first_l if first_r is None else first_r\n        second_r = second_l if second_r is None else second_r\n        expected_right = [np.kron(x, y) for x in first_r for y in second_r]\n\n    result = getattr(a, operation)(b)\n    _assert_data(result, expected_left, expected_right)\n    _assert_channel(result, expected_left, expected_right)\n    assert result.input_dims() == second.input_dims() + first.input_dims()\n    assert result.output_dims() == second.output_dims() + first.output_dims()\n    _assert_data(a, al, ar)\n    _assert_data(b, bl, br)\n\n@pytest.mark.parametrize(\"operation\", [\"tensor\", \"expand\"])\ndef test_tensor_and_expand_convert_raw_matrix_operands(operation):\n    left = _damping()\n    matrix = _unitary(2)\n    expected = (\n        [np.kron(operator, matrix) for operator in left]\n        if operation == \"tensor\"\n        else [np.kron(matrix, operator) for operator in left]\n    )\n    result = getattr(Kraus(left), operation)(matrix)\n\n    _assert_channel(result, expected)\n    assert result.is_cptp()\n    assert result.num_qubits == 2\n\n@pytest.mark.parametrize(\"qarg\", [0, 1])\n@pytest.mark.parametrize(\"subtract\", [False, True])\ndef test_add_and_subtract_honor_attached_subsystem_qargs(qarg, subtract):\n    matrix = _unitary(4)\n    local_left = _damping()\n    embedded = [_embed_local(operator, [qarg], 2) for operator in local_left]\n    base = Kraus(matrix)\n    local = Kraus(local_left)([qarg])\n    result = base - local if subtract else base + local\n    sign = -1 if subtract else 1\n\n    np.testing.assert_allclose(\n        SuperOp(result).data,\n        _supermatrix([matrix]) + sign * _supermatrix(embedded),\n        atol=ATOL,\n        rtol=RTOL,\n    )\n    assert result.input_dims() == (2, 2)\n    assert result.output_dims() == (2, 2)\n\ndef test_convex_mixture_is_cptp_and_exact_subtraction_is_zero_map():\n    a = Kraus(_damping())\n    b = Kraus(_unitary(2))\n    weight = 0.37\n    mixture = weight * a + (1 - weight) * b\n\n    assert mixture.is_cptp()\n    assert np.linalg.eigvalsh(Choi(mixture).data).min() >= -ATOL\n    np.testing.assert_allclose(\n        SuperOp(mixture).data,\n        weight * _supermatrix(_damping())\n        + (1 - weight) * _supermatrix([_unitary(2)]),\n        atol=ATOL,\n        rtol=RTOL,\n    )\n\n    zero = a - a\n    np.testing.assert_allclose(SuperOp(zero).data, np.zeros((4, 4)), atol=ATOL)\n    np.testing.assert_allclose(zero._evolve(_density(2)).data, 0, atol=ATOL)\n    assert zero.is_cp()\n    assert not zero.is_tp()\n    assert not zero.is_cptp()\n\n@pytest.mark.parametrize(\"subtract\", [False, True])\ndef test_add_and_subtract_reject_incompatible_dimensions(subtract):\n    a = Kraus(np.eye(2))\n    b = Kraus(np.eye(3))\n    with pytest.raises(QiskitError):\n        if subtract:\n            a - b\n        else:\n            a + b\n\n@pytest.mark.parametrize(\"generalized\", [False, True])\n@pytest.mark.parametrize(\"scalar\", [0, 0.25, 2, -0.4, 1j, 0.3 - 0.7j, 2 + 0j])\ndef test_scalar_multiplication_scales_the_map_not_its_amplitudes(\n    generalized, scalar\n):\n    left, right = _random_operators(\n        generalized=generalized, output_dim=3, input_dim=2\n    )\n    channel = _make_channel(left, right)\n    expected = scalar * _supermatrix(left, right)\n\n    for result in (channel * scalar, scalar * channel):\n        assert result.input_dims() == channel.input_dims()\n        assert result.output_dims() == channel.output_dims()\n        np.testing.assert_allclose(\n            SuperOp(result).data, expected, atol=ATOL, rtol=RTOL\n        )\n        np.testing.assert_allclose(\n            result._evolve(_density(2)).data,\n            scalar * _action(left, _density(2), right),\n            atol=ATOL,\n            rtol=RTOL,\n        )\n        if not isinstance(scalar, complex) and scalar >= 0:\n            scale = np.sqrt(scalar)\n            _assert_data(\n                result,\n                [scale * matrix for matrix in left],\n                None if right is None else [scale * matrix for matrix in right],\n            )\n\n    _assert_data(channel, left, right)\n\n@pytest.mark.parametrize(\"invalid_scalar\", [\"invalid\", None, [], object()])\ndef test_multiply_rejects_nonnumeric_scalars(invalid_scalar):\n    with pytest.raises(QiskitError, match=\"not a number\"):\n        Kraus(np.eye(2))._multiply(invalid_scalar)\n\ndef test_division_and_negation_have_expected_linear_action():\n    channel = Kraus(_damping())\n    expected = _supermatrix(_damping())\n    np.testing.assert_allclose(\n        SuperOp(channel / 2).data, expected / 2, atol=ATOL, rtol=RTOL\n    )\n    np.testing.assert_allclose(\n        SuperOp(-channel).data, -expected, atol=ATOL, rtol=RTOL\n    )\n\n@pytest.mark.parametrize(\"as_vector\", [False, True])\n@pytest.mark.parametrize(\"qarg\", [0, 1])\ndef test_evolve_entangled_state_has_correct_damping_probabilities(\n    as_vector, qarg\n):\n    gamma = 0.29\n    bell = np.array([1, 0, 0, 1], dtype=complex) / np.sqrt(2)\n    state = bell if as_vector else np.outer(bell, bell.conj())\n    expected = np.zeros((4, 4), dtype=complex)\n    expected[0, 0] = 0.5\n    expected[3, 3] = (1 - gamma) / 2\n    expected[0, 3] = expected[3, 0] = np.sqrt(1 - gamma) / 2\n    decayed_index = 2 if qarg == 0 else 1\n    expected[decayed_index, decayed_index] = gamma / 2\n\n    result = Kraus(_damping(gamma))._evolve(state, qargs=[qarg])\n    assert result.dims() == (2, 2)\n    np.testing.assert_allclose(result.data, expected, atol=ATOL, rtol=RTOL)\n    np.testing.assert_allclose(\n        np.linalg.eigvalsh(result.data),\n        [0, 0, gamma / 2, 1 - gamma / 2],\n        atol=ATOL,\n        rtol=RTOL,\n    )\n    np.testing.assert_allclose(\n        np.trace(result.data @ result.data),\n        1 - gamma + gamma**2 / 2,\n        atol=ATOL,\n        rtol=RTOL,\n    )\n\n@pytest.mark.parametrize(\"qargs\", [[2, 0], [0, 2]])\ndef test_evolve_noncontiguous_three_qubit_subsystems_and_spectator(qargs):\n    rho = _density(8)\n    unitary = _unitary(4, seed=43)\n    left = [\n        np.kron(matrix, np.eye(2)) @ unitary for matrix in _damping(0.41)\n    ]\n    embedded = [_embed_local(matrix, qargs, 3) for matrix in left]\n\n    result = Kraus(left)._evolve(rho, qargs=qargs)\n    expected = _action(embedded, rho)\n    assert result.dims() == (2, 2, 2)\n    np.testing.assert_allclose(result.data, expected, atol=ATOL, rtol=RTOL)\n    np.testing.assert_allclose(np.trace(result.data), 1, atol=ATOL, rtol=RTOL)\n    assert np.linalg.eigvalsh(result.data).min() >= -ATOL\n\n    # Every matrix element of the untouched qubit's reduced state is conserved.\n    for row in range(2):\n        for column in range(2):\n            matrix_unit = np.zeros((2, 2), dtype=complex)\n            matrix_unit[row, column] = 1\n            observable = _embed_local(matrix_unit, [1], 3)\n            np.testing.assert_allclose(\n                np.trace(observable @ result.data),\n                np.trace(observable @ rho),\n                atol=ATOL,\n                rtol=RTOL,\n            )\n\ndef test_evolve_rejects_incompatible_state_and_subsystem_dimensions():\n    with pytest.raises(QiskitError):\n        Kraus(_damping())._evolve(np.eye(3) / 3)\n    with pytest.raises(QiskitError):\n        Kraus(np.eye(4))._evolve(np.eye(4) / 4, qargs=[0])\n    with pytest.raises(QiskitError):\n        Kraus(np.eye(2))._evolve(np.ones((2, 3)))\n\n@pytest.mark.parametrize(\"generalized\", [False, True])\ndef test_copy_has_independent_operator_storage(generalized):\n    left, right = _random_operators(generalized=generalized)\n    original = _make_channel(left, right)\n    copied = original.copy()\n\n    _assert_data(copied, left, right)\n    original_parts = [original.data] if right is None else original.data\n    copied_parts = [copied.data] if right is None else copied.data\n    for original_part, copied_part in zip(original_parts, copied_parts):\n        for original_matrix, copied_matrix in zip(original_part, copied_part):\n            assert not np.shares_memory(original_matrix, copied_matrix)\n        copied_part[0][0, 0] += 3 - 2j\n\n    _assert_data(original, left, right)\n    assert not np.allclose(\n        SuperOp(copied).data, _supermatrix(left, right), atol=ATOL, rtol=RTOL\n    )\n\n@pytest.mark.parametrize(\"exponent\", [-1, 0, 1, 3])\ndef test_integer_powers_agree_with_independent_superoperator_matrix_power(exponent):\n    matrix = _unitary(2)\n    channel = Kraus(matrix)\n    expected = np.linalg.matrix_power(_supermatrix([matrix]), exponent)\n    result = channel.power(exponent)\n\n    np.testing.assert_allclose(\n        SuperOp(result).data, expected, atol=ATOL, rtol=RTOL\n    )\n    assert result.is_cptp()\n\ndef test_composition_and_tensor_operator_overloads_have_correct_order():\n    a = _unitary(2)\n    b = _unitary(2, seed=43)\n    channel_a = Kraus(a)\n    channel_b = Kraus(b)\n\n    _assert_channel(channel_a & channel_b, [b @ a])\n    _assert_channel(channel_a @ channel_b, [a @ b])\n    _assert_channel(channel_a.dot(channel_b), [a @ b])\n    _assert_channel(channel_a ^ channel_b, [np.kron(a, b)])",
+    "import numpy as np\nimport pytest\n\nfrom qiskit.quantum_info import Kraus, SuperOp\n\n\n@pytest.mark.parametrize(\"representation\", [\"kraus\", \"superop\", \"raw_choi\", \"operator\"])\n@pytest.mark.parametrize(\"subtract\", [False, True])\ndef test_add_and_subtract_channels_and_nonchannel_operands(\n    representation, subtract\n):\n    atol = 2e-10\n    rtol = 2e-10\n\n    gamma = 0.27\n    left = [\n        np.diag([1.0, np.sqrt(1.0 - gamma)]).astype(complex),\n        np.array([[0.0, np.sqrt(gamma)], [0.0, 0.0]], dtype=complex),\n    ]\n\n    rng = np.random.default_rng(42)\n    matrix = rng.normal(size=(2, 2)) + 1j * rng.normal(size=(2, 2))\n    unitary = np.linalg.qr(matrix)[0]\n    rho = matrix @ matrix.conj().T\n    rho /= np.trace(rho)\n\n    other_channel = Kraus(unitary)\n    unitary_vector = unitary.ravel(order=\"F\")\n    operand = {\n        \"kraus\": lambda: other_channel,\n        \"superop\": lambda: SuperOp(other_channel),\n        \"raw_choi\": lambda: np.outer(unitary_vector, unitary_vector.conj()),\n        \"operator\": lambda: other_channel.to_operator(),\n    }[representation]()\n\n    sign = -1 if subtract else 1\n    result = Kraus(left) - operand if subtract else Kraus(left) + operand\n\n    expected_supermatrix = sum(\n        np.kron(operator.conj(), operator) for operator in left\n    ) + sign * np.kron(unitary.conj(), unitary)\n    np.testing.assert_allclose(\n        SuperOp(result).data,\n        expected_supermatrix,\n        atol=atol,\n        rtol=rtol,\n    )\n\n    expected_evolved = sum(\n        operator @ rho @ operator.conj().T for operator in left\n    ) + sign * unitary @ rho @ unitary.conj().T\n    actual_evolved = result._evolve(rho).data\n    np.testing.assert_allclose(\n        actual_evolved,\n        expected_evolved,\n        atol=atol,\n        rtol=rtol,\n    )\n\n    # Propagate the entrywise error budget through the diagonal sum.\n    # Subtraction can cancel the trace without cancelling diagonal errors.\n    diagonal_scale = np.abs(np.diag(expected_evolved)).sum()\n    trace_atol = (\n        rho.shape[0] * atol\n        + rtol * diagonal_scale\n        + 8 * np.finfo(float).eps * max(1.0, diagonal_scale)\n    )\n    np.testing.assert_allclose(\n        np.trace(actual_evolved),\n        1 + sign,\n        atol=trace_atol,\n        rtol=0.0,\n    )"
+  ],
+  "covered_lines": [
+    17,
+    18,
+    19,
+    20,
+    21,
+    23,
+    24,
+    25,
+    26,
+    27,
+    28,
+    29,
+    30,
+    31,
+    32,
+    33,
+    34,
+    37,
+    65,
+    94,
+    97,
+    99,
+    100,
+    104,
+    106,
+    107,
+    109,
+    110,
+    111,
+    112,
+    113,
+    115,
+    119,
+    120,
+    121,
+    122,
+    123,
+    124,
+    125,
+    126,
+    127,
+    128,
+    130,
+    131,
+    132,
+    133,
+    134,
+    135,
+    136,
+    138,
+    139,
+    143,
+    146,
+    150,
+    151,
+    152,
+    154,
+    155,
+    158,
+    160,
+    163,
+    164,
+    167,
+    169,
+    172,
+    175,
+    177,
+    179,
+    180,
+    181,
+    182,
+    183,
+    184,
+    185,
+    186,
+    187,
+    188,
+    190,
+    191,
+    197,
+    198,
+    199,
+    200,
+    201,
+    202,
+    203,
+    204,
+    206,
+    207,
+    208,
+    209,
+    210,
+    211,
+    212,
+    213,
+    214,
+    216,
+    217,
+    218,
+    219,
+    220,
+    221,
+    222,
+    223,
+    224,
+    226,
+    227,
+    228,
+    229,
+    230,
+    232,
+    233,
+    234,
+    235,
+    236,
+    238,
+    239,
+    240,
+    242,
+    243,
+    245,
+    246,
+    247,
+    248,
+    249,
+    250,
+    251,
+    253,
+    254,
+    255,
+    256,
+    258,
+    259,
+    260,
+    261,
+    263,
+    264,
+    265,
+    266,
+    269,
+    270,
+    271,
+    274,
+    275,
+    276,
+    277,
+    278,
+    280,
+    281,
+    282,
+    283,
+    284,
+    285,
+    286,
+    288,
+    289,
+    290,
+    291,
+    292,
+    294,
+    295,
+    296,
+    297,
+    298,
+    300,
+    304,
+    306,
+    307,
+    308,
+    310,
+    313,
+    315,
+    316,
+    319,
+    320,
+    321,
+    322,
+    323,
+    324,
+    325,
+    328,
+    330,
+    331,
+    333,
+    337
+  ],
+  "fp_cache": {
+    "_is_matrix": [
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "ndarray(shape=(2, 2), norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=2+0j)"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "True"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 1.0,
+            "summary": "list(len=2, [list(len=2, [1, complex(0+1j)]), list(len=2, [complex(-0-1j), 2])])"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "True"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [tuple(len=2, [1, 0]), tuple(len=2, [0, 1])])"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "True"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "ndarray(shape=(3, 2), norm=0, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "True"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.709451,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(2, 2), norm=1.414, imag_ratio=0.709, herm=False, sym=False, unit=True, tr=-1.062+0.7571j)"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "True"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "list(len=2, [ndarray(shape=(2, 2), norm=1.315, imag_ratio=0, herm=True, sym=True, unit=False, tr=1.854+0j), ndarray(shape=(2, 2), norm=0.5196, imag_ratio=0, her"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "False"
+        }
+      }
+    ],
+    "Kraus._evolve": [
+      {
+        "args": [
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.789853,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(1, 2, 2), norm=2.573, imag_ratio=0.79)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.530507,
+            "is_hermitian": true,
+            "is_symmetric": false,
+            "is_unitary": false,
+            "is_diagonal": false,
+            "purity": 0.97777,
+            "summary": "ndarray(shape=(2, 2), norm=0.9888, imag_ratio=0.531, herm=True, sym=False, unit=False, tr=1+0j, purity=0.9778, min_eig=0.0112)"
+          }
+        ],
+        "return": {
+          "type": "DensityMatrix",
+          "is_matrix_like": true,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.514352,
+          "is_hermitian": true,
+          "is_symmetric": false,
+          "is_unitary": false,
+          "is_diagonal": false,
+          "purity": null,
+          "summary": "DensityMatrix(shape=(2, 2), norm=5.235, imag_ratio=0.514, herm=True, sym=False, unit=False, tr=5.243+0j)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.789853,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(1, 2, 2), norm=2.573, imag_ratio=0.79)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.530507,
+            "is_hermitian": true,
+            "is_symmetric": false,
+            "is_unitary": false,
+            "is_diagonal": false,
+            "purity": 0.97777,
+            "summary": "ndarray(shape=(2, 2), norm=0.9888, imag_ratio=0.531, herm=True, sym=False, unit=False, tr=1+0j, purity=0.9778, min_eig=0.0112)"
+          }
+        ],
+        "return": {
+          "type": "DensityMatrix",
+          "is_matrix_like": true,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.514352,
+          "is_hermitian": true,
+          "is_symmetric": false,
+          "is_unitary": false,
+          "is_diagonal": false,
+          "purity": null,
+          "summary": "DensityMatrix(shape=(2, 2), norm=5.235, imag_ratio=0.514, herm=True, sym=False, unit=False, tr=5.243+0j)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.789853,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(1, 2, 2), norm=2.573, imag_ratio=0.79)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.530507,
+            "is_hermitian": true,
+            "is_symmetric": false,
+            "is_unitary": false,
+            "is_diagonal": false,
+            "purity": 0.97777,
+            "summary": "ndarray(shape=(2, 2), norm=0.9888, imag_ratio=0.531, herm=True, sym=False, unit=False, tr=1+0j, purity=0.9778, min_eig=0.0112)"
+          }
+        ],
+        "return": {
+          "type": "DensityMatrix",
+          "is_matrix_like": true,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.514352,
+          "is_hermitian": true,
+          "is_symmetric": false,
+          "is_unitary": false,
+          "is_diagonal": false,
+          "purity": null,
+          "summary": "DensityMatrix(shape=(2, 2), norm=5.235, imag_ratio=0.514, herm=True, sym=False, unit=False, tr=5.243+0j)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(2, 2, 2), norm=1.414, imag_ratio=0)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.530507,
+            "is_hermitian": true,
+            "is_symmetric": false,
+            "is_unitary": false,
+            "is_diagonal": false,
+            "purity": 0.97777,
+            "summary": "ndarray(shape=(2, 2), norm=0.9888, imag_ratio=0.531, herm=True, sym=False, unit=False, tr=1+0j, purity=0.9778, min_eig=0.0112)"
+          }
+        ],
+        "return": {
+          "type": "DensityMatrix",
+          "is_matrix_like": true,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.455178,
+          "is_hermitian": true,
+          "is_symmetric": false,
+          "is_unitary": false,
+          "is_diagonal": false,
+          "purity": 0.96957,
+          "summary": "DensityMatrix(shape=(2, 2), norm=0.9847, imag_ratio=0.455, herm=True, sym=False, unit=False, tr=1+0j, purity=0.9696, min_eig=0.0155)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 3,
+            "imag_ratio": 0.571124,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(3, 2, 2), norm=2, imag_ratio=0.571)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.530507,
+            "is_hermitian": true,
+            "is_symmetric": false,
+            "is_unitary": false,
+            "is_diagonal": false,
+            "purity": 0.97777,
+            "summary": "ndarray(shape=(2, 2), norm=0.9888, imag_ratio=0.531, herm=True, sym=False, unit=False, tr=1+0j, purity=0.9778, min_eig=0.0112)"
+          }
+        ],
+        "return": {
+          "type": "DensityMatrix",
+          "is_matrix_like": true,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.344987,
+          "is_hermitian": true,
+          "is_symmetric": false,
+          "is_unitary": false,
+          "is_diagonal": false,
+          "purity": null,
+          "summary": "DensityMatrix(shape=(2, 2), norm=1.905, imag_ratio=0.345, herm=True, sym=False, unit=False, tr=2-1.388e-17j)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 3,
+            "imag_ratio": 0.571124,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(3, 2, 2), norm=2, imag_ratio=0.571)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.530507,
+            "is_hermitian": true,
+            "is_symmetric": false,
+            "is_unitary": false,
+            "is_diagonal": false,
+            "purity": 0.97777,
+            "summary": "ndarray(shape=(2, 2), norm=0.9888, imag_ratio=0.531, herm=True, sym=False, unit=False, tr=1+0j, purity=0.9778, min_eig=0.0112)"
+          }
+        ],
+        "return": {
+          "type": "DensityMatrix",
+          "is_matrix_like": true,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.344987,
+          "is_hermitian": true,
+          "is_symmetric": false,
+          "is_unitary": false,
+          "is_diagonal": false,
+          "purity": null,
+          "summary": "DensityMatrix(shape=(2, 2), norm=1.905, imag_ratio=0.345, herm=True, sym=False, unit=False, tr=2+0j)"
+        }
+      }
+    ],
+    "Kraus.is_cptp": [
+      {
+        "args": [
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(2, 2, 2), norm=1.414, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "True"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(2, 2, 2), norm=1.414, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "True"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(2, 2, 2), norm=1.414, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "True"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(2, 2, 2), norm=1.414, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "True"
+        }
+      }
+    ],
+    "Kraus.conjugate": [
+      {
+        "args": [
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.55246,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(2, 3, 2), norm=1.433, imag_ratio=0.552)"
+          }
+        ],
+        "return": {
+          "type": "Kraus",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.55246,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "Kraus(shape=(2, 3, 2), norm=1.433, imag_ratio=0.552)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.55246,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(2, 3, 2), norm=1.433, imag_ratio=0.552)"
+          }
+        ],
+        "return": {
+          "type": "Kraus",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.55246,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "Kraus(shape=(2, 3, 2), norm=1.433, imag_ratio=0.552)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.689118,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(2, 2, 3, 2), norm=1.9, imag_ratio=0.689)"
+          }
+        ],
+        "return": {
+          "type": "Kraus",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.689118,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "Kraus(shape=(2, 2, 3, 2), norm=1.9, imag_ratio=0.689)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.689118,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(2, 2, 3, 2), norm=1.9, imag_ratio=0.689)"
+          }
+        ],
+        "return": {
+          "type": "Kraus",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.689118,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "Kraus(shape=(2, 2, 3, 2), norm=1.9, imag_ratio=0.689)"
+        }
+      }
+    ],
+    "Kraus.transpose": [
+      {
+        "args": [
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.55246,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(2, 3, 2), norm=1.433, imag_ratio=0.552)"
+          }
+        ],
+        "return": {
+          "type": "Kraus",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.55246,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "Kraus(shape=(2, 2, 3), norm=1.433, imag_ratio=0.552)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.55246,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(2, 2, 3), norm=1.433, imag_ratio=0.552)"
+          }
+        ],
+        "return": {
+          "type": "Kraus",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.55246,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "Kraus(shape=(2, 3, 2), norm=1.433, imag_ratio=0.552)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.689118,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(2, 2, 3, 2), norm=1.9, imag_ratio=0.689)"
+          }
+        ],
+        "return": {
+          "type": "Kraus",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.689118,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "Kraus(shape=(2, 2, 2, 3), norm=1.9, imag_ratio=0.689)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.689118,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(2, 2, 2, 3), norm=1.9, imag_ratio=0.689)"
+          }
+        ],
+        "return": {
+          "type": "Kraus",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.689118,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "Kraus(shape=(2, 2, 3, 2), norm=1.9, imag_ratio=0.689)"
+        }
+      }
+    ],
+    "Kraus.adjoint": [
+      {
+        "args": [
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.55246,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(2, 3, 2), norm=1.433, imag_ratio=0.552)"
+          }
+        ],
+        "return": {
+          "type": "Kraus",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.55246,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "Kraus(shape=(2, 2, 3), norm=1.433, imag_ratio=0.552)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.55246,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(2, 2, 3), norm=1.433, imag_ratio=0.552)"
+          }
+        ],
+        "return": {
+          "type": "Kraus",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.55246,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "Kraus(shape=(2, 3, 2), norm=1.433, imag_ratio=0.552)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.689118,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(2, 2, 3, 2), norm=1.9, imag_ratio=0.689)"
+          }
+        ],
+        "return": {
+          "type": "Kraus",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.689118,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "Kraus(shape=(2, 2, 2, 3), norm=1.9, imag_ratio=0.689)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.689118,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(2, 2, 2, 3), norm=1.9, imag_ratio=0.689)"
+          }
+        ],
+        "return": {
+          "type": "Kraus",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.689118,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "Kraus(shape=(2, 2, 3, 2), norm=1.9, imag_ratio=0.689)"
+        }
+      }
+    ],
+    "Kraus.compose": [
+      {
+        "args": [
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.789997,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(2, 2, 2), norm=1.254, imag_ratio=0.79)"
+          },
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.749237,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(2, 2, 2), norm=1.159, imag_ratio=0.749)"
+          }
+        ],
+        "return": {
+          "type": "Kraus",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 4,
+          "imag_ratio": 0.637313,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "Kraus(shape=(4, 2, 2), norm=1.049, imag_ratio=0.637)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.820245,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(2, 2, 2, 2), norm=1.668, imag_ratio=0.82)"
+          },
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.749237,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(2, 2, 2), norm=1.159, imag_ratio=0.749)"
+          }
+        ],
+        "return": {
+          "type": "Kraus",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.699911,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "Kraus(shape=(2, 4, 2, 2), norm=1.336, imag_ratio=0.7)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.789997,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(2, 2, 2), norm=1.254, imag_ratio=0.79)"
+          },
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.770942,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(2, 2, 2, 2), norm=1.845, imag_ratio=0.771)"
+          }
+        ],
+        "return": {
+          "type": "Kraus",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.691286,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "Kraus(shape=(2, 4, 2, 2), norm=1.662, imag_ratio=0.691)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.820245,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(2, 2, 2, 2), norm=1.668, imag_ratio=0.82)"
+          },
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.770942,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(2, 2, 2, 2), norm=1.845, imag_ratio=0.771)"
+          }
+        ],
+        "return": {
+          "type": "Kraus",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.584566,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "Kraus(shape=(2, 4, 2, 2), norm=1.46, imag_ratio=0.585)"
+        }
+      }
+    ],
+    "Kraus.tensor": [
+      {
+        "args": [
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.55246,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(2, 3, 2), norm=1.433, imag_ratio=0.552)"
+          },
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.749237,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(2, 2, 2), norm=1.159, imag_ratio=0.749)"
+          }
+        ],
+        "return": {
+          "type": "Kraus",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 4,
+          "imag_ratio": 0.736428,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "Kraus(shape=(4, 6, 4), norm=1.66, imag_ratio=0.736)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.689118,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(2, 2, 3, 2), norm=1.9, imag_ratio=0.689)"
+          },
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.749237,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(2, 2, 2), norm=1.159, imag_ratio=0.749)"
+          }
+        ],
+        "return": {
+          "type": "Kraus",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.716308,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "Kraus(shape=(2, 4, 6, 4), norm=2.201, imag_ratio=0.716)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.55246,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(2, 3, 2), norm=1.433, imag_ratio=0.552)"
+          },
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.770942,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(2, 2, 2, 2), norm=1.845, imag_ratio=0.771)"
+          }
+        ],
+        "return": {
+          "type": "Kraus",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.74339,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "Kraus(shape=(2, 4, 6, 4), norm=2.643, imag_ratio=0.743)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.689118,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(2, 2, 3, 2), norm=1.9, imag_ratio=0.689)"
+          },
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.770942,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(2, 2, 2, 2), norm=1.845, imag_ratio=0.771)"
+          }
+        ],
+        "return": {
+          "type": "Kraus",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.703102,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "Kraus(shape=(2, 4, 6, 4), norm=2.442, imag_ratio=0.703)"
+        }
+      }
+    ],
+    "Kraus.expand": [
+      {
+        "args": [
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.55246,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(2, 3, 2), norm=1.433, imag_ratio=0.552)"
+          },
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.749237,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(2, 2, 2), norm=1.159, imag_ratio=0.749)"
+          }
+        ],
+        "return": {
+          "type": "Kraus",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 4,
+          "imag_ratio": 0.736428,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "Kraus(shape=(4, 6, 4), norm=1.66, imag_ratio=0.736)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.689118,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(2, 2, 3, 2), norm=1.9, imag_ratio=0.689)"
+          },
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.749237,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(2, 2, 2), norm=1.159, imag_ratio=0.749)"
+          }
+        ],
+        "return": {
+          "type": "Kraus",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.716308,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "Kraus(shape=(2, 4, 6, 4), norm=2.201, imag_ratio=0.716)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.55246,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(2, 3, 2), norm=1.433, imag_ratio=0.552)"
+          },
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.770942,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(2, 2, 2, 2), norm=1.845, imag_ratio=0.771)"
+          }
+        ],
+        "return": {
+          "type": "Kraus",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.74339,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "Kraus(shape=(2, 4, 6, 4), norm=2.643, imag_ratio=0.743)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.689118,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(2, 2, 3, 2), norm=1.9, imag_ratio=0.689)"
+          },
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.770942,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(2, 2, 2, 2), norm=1.845, imag_ratio=0.771)"
+          }
+        ],
+        "return": {
+          "type": "Kraus",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.703102,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "Kraus(shape=(2, 4, 6, 4), norm=2.442, imag_ratio=0.703)"
+        }
+      }
+    ],
+    "Kraus._add": [
+      {
+        "args": [
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(2, 2, 2), norm=1.414, imag_ratio=0)"
+          },
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.709451,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(1, 2, 2), norm=1.414, imag_ratio=0.709)"
+          }
+        ],
+        "return": {
+          "type": "Kraus",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.571124,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "Kraus(shape=(3, 2, 2), norm=2, imag_ratio=0.571)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(2, 2, 2), norm=1.414, imag_ratio=0)"
+          },
+          {
+            "type": "SuperOp",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.70696,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "SuperOp(shape=(4, 4), norm=2, imag_ratio=0.707, herm=False, sym=False, unit=True, tr=1.702+0j)"
+          }
+        ],
+        "return": {
+          "type": "Kraus",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.571124,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "Kraus(shape=(3, 2, 2), norm=2, imag_ratio=0.571)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(2, 2, 2), norm=1.414, imag_ratio=0)"
+          },
+          {
+            "type": "Choi",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.70696,
+            "is_hermitian": true,
+            "is_symmetric": false,
+            "is_unitary": false,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "Choi(shape=(4, 4), norm=2, imag_ratio=0.707, herm=True, sym=False, unit=False, tr=2+1.75e-17j)"
+          }
+        ],
+        "return": {
+          "type": "Kraus",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.571124,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "Kraus(shape=(3, 2, 2), norm=2, imag_ratio=0.571)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(2, 2, 2), norm=1.414, imag_ratio=0)"
+          },
+          {
+            "type": "Choi",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.70696,
+            "is_hermitian": true,
+            "is_symmetric": false,
+            "is_unitary": false,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "Choi(shape=(4, 4), norm=2, imag_ratio=0.707, herm=True, sym=False, unit=False, tr=2+1.75e-17j)"
+          }
+        ],
+        "return": {
+          "type": "Kraus",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.571124,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "Kraus(shape=(3, 2, 2), norm=2, imag_ratio=0.571)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(2, 2, 2), norm=1.414, imag_ratio=0)"
+          },
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.709451,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(1, 2, 2), norm=1.414, imag_ratio=0.709)"
+          }
+        ],
+        "return": {
+          "type": "Kraus",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.571124,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "Kraus(shape=(3, 2, 2), norm=2, imag_ratio=0.571)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(2, 2, 2), norm=1.414, imag_ratio=0)"
+          },
+          {
+            "type": "SuperOp",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.70696,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "SuperOp(shape=(4, 4), norm=2, imag_ratio=0.707, herm=False, sym=False, unit=True, tr=1.702+0j)"
+          }
+        ],
+        "return": {
+          "type": "Kraus",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.571124,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "Kraus(shape=(3, 2, 2), norm=2, imag_ratio=0.571)"
+        }
+      }
+    ],
+    "Kraus._multiply": [
+      {
+        "args": [
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.709451,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(1, 2, 2), norm=1.414, imag_ratio=0.709)"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "-1"
+          }
+        ],
+        "return": {
+          "type": "Kraus",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.706944,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "Kraus(shape=(2, 4, 2, 2), norm=2, imag_ratio=0.707)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(2, 2, 2), norm=1.414, imag_ratio=0)"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "-1"
+          }
+        ],
+        "return": {
+          "type": "Kraus",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "Kraus(shape=(2, 4, 2, 2), norm=2, imag_ratio=0)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(2, 2, 2), norm=1.414, imag_ratio=0)"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "-1"
+          }
+        ],
+        "return": {
+          "type": "Kraus",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "Kraus(shape=(2, 4, 2, 2), norm=2, imag_ratio=0)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(2, 2, 2), norm=1.414, imag_ratio=0)"
+          },
+          {
+            "type": "float",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0.37"
+          }
+        ],
+        "return": {
+          "type": "Kraus",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "Kraus(shape=(2, 2, 2), norm=0.8602, imag_ratio=0)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "Kraus",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.709451,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "Kraus(shape=(1, 2, 2), norm=1.414, imag_ratio=0.709)"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "-1"
+          }
+        ],
+        "return": {
+          "type": "Kraus",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.706944,
+          "is_hermitian": null,
+          "is_symmetric": null,
+          "is_unitary": null,
+          "is_diagonal": null,
+          "purity": null,
+          "summary": "Kraus(shape=(2, 4, 2, 2), norm=2, imag_ratio=0.707)"
+        }
+      }
+    ]
+  },
+  "exc_cache": {
+    "Kraus.compose": [
+      {
+        "exc_type": "QiskitError",
+        "msg": "\"Left and right compose dimensions don't match ((2,) != (3,))\"",
+        "args": [
+          "Kraus(shape=(1, 2, 2), norm=1.414, imag_ratio=0)",
+          "Kraus(shape=(1, 3, 3), norm=1.732, imag_ratio=0)"
+        ]
+      },
+      {
+        "exc_type": "QiskitError",
+        "msg": "'Number of qargs does not match (2 != 1)'",
+        "args": [
+          "Kraus(shape=(1, 4, 4), norm=2, imag_ratio=0)",
+          "Kraus(shape=(1, 2, 2), norm=1.414, imag_ratio=0)"
+        ]
+      }
+    ],
+    "Kraus._add": [
+      {
+        "exc_type": "QiskitError",
+        "msg": "'Cannot add shapes with different total left dimension 2 != 3'",
+        "args": [
+          "Kraus(shape=(1, 2, 2), norm=1.414, imag_ratio=0)",
+          "Kraus(shape=(1, 3, 3), norm=1.732, imag_ratio=0)"
+        ]
+      },
+      {
+        "exc_type": "QiskitError",
+        "msg": "'Cannot add shapes with different total left dimension 2 != 3'",
+        "args": [
+          "Kraus(shape=(1, 2, 2), norm=1.414, imag_ratio=0)",
+          "Kraus(shape=(2, 9, 3, 3), norm=2.449, imag_ratio=0)"
+        ]
+      }
+    ],
+    "Kraus._multiply": [
+      {
+        "exc_type": "QiskitError",
+        "msg": "'other is not a number'",
+        "args": [
+          "Kraus(shape=(1, 2, 2), norm=1.414, imag_ratio=0)",
+          "'invalid'"
+        ]
+      },
+      {
+        "exc_type": "QiskitError",
+        "msg": "'other is not a number'",
+        "args": [
+          "Kraus(shape=(1, 2, 2), norm=1.414, imag_ratio=0)",
+          "None"
+        ]
+      }
+    ],
+    "Kraus._evolve": [
+      {
+        "exc_type": "QiskitError",
+        "msg": "'Operator input dimension is not equal to density matrix dimension.'",
+        "args": [
+          "Kraus(shape=(2, 2, 2), norm=1.414, imag_ratio=0)",
+          "ndarray(shape=(3, 3), norm=0.5774, imag_ratio=0, herm=True, sym=True, unit=False, tr=1+0j, purity=0.3333, min_eig=0.333)"
+        ]
+      },
+      {
+        "exc_type": "QiskitError",
+        "msg": "'Operator input dimensions are not equal to statevector subsystem dimensions.'",
+        "args": [
+          "Kraus(shape=(1, 4, 4), norm=2, imag_ratio=0)",
+          "ndarray(shape=(4, 4), norm=0.5, imag_ratio=0, herm=True, sym=True, unit=False, tr=1+0j, purity=0.25, min_eig=0.25)"
+        ]
+      }
+    ]
+  },
+  "base_meta": {
+    "profile": "gpt_astra",
+    "family": "GPT",
+    "protocol": "responses",
+    "endpoint_url": "https://drc.totokens.cc/responses",
+    "requested_model": "gpt-6-astra",
+    "api_calls": 2,
+    "max_calls": 8,
+    "input_tokens": 6067,
+    "output_tokens": 18162,
+    "reasoning_tokens": 8640,
+    "cached_tokens": 0,
+    "cache_write_tokens": 0,
+    "total_tokens": 24229,
+    "base_tokens": 24229,
+    "p3_tokens": 0,
+    "p3_input_tokens": 0,
+    "p3_output_tokens": 0,
+    "p3_reasoning_tokens": 0,
+    "p3_cached_tokens": 0,
+    "llm_error_count": 0,
+    "llm_errors": [],
+    "length_truncations": 0,
+    "finish_reasons": [
+      "completed",
+      "completed"
+    ],
+    "temperature_echoes": [
+      "1.0"
+    ],
+    "reasoning_echo_sample": {
+      "effort": "xhigh",
+      "context": "all_turns",
+      "summary": null,
+      "mode": "standard"
+    },
+    "call_records": [
+      {
+        "call_idx": 1,
+        "timestamp": "2026-12-24T21:27:04",
+        "returned_model": "gpt-6-astra",
+        "finish_reason": "completed",
+        "truncated": false,
+        "input_tokens": 3218,
+        "output_tokens": 15977,
+        "reasoning_tokens": 7088,
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "temperature_echo": 1.0,
+        "reasoning_echo": {
+          "effort": "xhigh",
+          "context": "all_turns",
+          "summary": null,
+          "mode": "standard"
+        },
+        "wall_sec": 327.84,
+        "retries": 0
+      },
+      {
+        "call_idx": 2,
+        "timestamp": "2026-12-24T21:27:59",
+        "returned_model": "gpt-6-astra",
+        "finish_reason": "completed",
+        "truncated": false,
+        "input_tokens": 2849,
+        "output_tokens": 2185,
+        "reasoning_tokens": 1552,
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "temperature_echo": 1.0,
+        "reasoning_echo": {
+          "effort": "xhigh",
+          "context": "all_turns",
+          "summary": null,
+          "mode": "standard"
+        },
+        "wall_sec": 47.18,
+        "retries": 0
+      }
+    ],
+    "gen_wall_sec": 390.15,
+    "base_wall_sec": 390.15,
+    "p3_wall_sec": 0.0,
+    "diag_probe_wall_sec": 0.0,
+    "returned_models": [
+      "gpt-6-astra"
+    ],
+    "token_usage_complete": true,
+    "infra_retry_count": 0,
+    "shared_base": "gpt_astra/qiskit.quantum_info.operators.channel.kraus/seed42"
+  },
+  "base_cov_pct": 100.0,
+  "generation_sha256": "9fb7a7abc7b0c0e24ecbcf2db0626c5247043874e900d1ece6faac9461c0ffde"
+}

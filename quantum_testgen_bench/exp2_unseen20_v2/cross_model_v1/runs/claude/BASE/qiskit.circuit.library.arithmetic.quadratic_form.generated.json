@@ -1,0 +1,519 @@
+{
+  "schema": 1,
+  "generation_id": "91c7da1e016949e1b20573980b56344a",
+  "method": "BASE",
+  "module_import": "qiskit.circuit.library.arithmetic.quadratic_form",
+  "freeze_id": "f91aa234037820b79427120a5d072d1749bb178b9a219741942dc66d592f8679",
+  "base_id": null,
+  "codes": {
+    "BASE": "# === Segment 0 ===\n\"\"\"\nThorough pytest unit test suite for\nqiskit.circuit.library.arithmetic.quadratic_form\n\nCovers:\n    - QuadraticForm.required_result_qubits (static)\n    - QuadraticFormGate.required_result_qubits (static)\n    - QuadraticFormGate.validate_parameter\n    - QuadraticFormGate._define / numerical correctness via statevector simulation\n    - QuadraticForm (deprecated circuit) numerical correctness\n    - Edge cases: offsets only, linear only, quadratic only, negative values,\n      little/big endian behavior, invalid parameter types, mismatched sizes.\n\"\"\"\nimport math\nimport warnings\nimport numpy as np\nimport pytest\nfrom qiskit.circuit import CircuitError, Parameter\nfrom qiskit.quantum_info import Statevector\nfrom qiskit.circuit.library.arithmetic.quadratic_form import QuadraticForm, QuadraticFormGate\n\ndef _bits_to_int_little_endian(bits):\n    \"\"\"bits is a list like [b0, b1, ...] with b0 the least significant bit.\"\"\"\n    value = 0\n    for i, b in enumerate(bits):\n        value += b * 2 ** i\n    return value\n\ndef _expected_q_value(x_bits, quadratic, linear, offset, num_result_qubits):\n    \"\"\"Compute Q(x) mod 2^num_result_qubits, mapped into signed twos-complement range.\"\"\"\n    n = len(x_bits)\n    value = offset\n    for i in range(n):\n        if linear is not None:\n            value += linear[i] * x_bits[i]\n    for i in range(n):\n        for j in range(n):\n            if quadratic is not None:\n                value += quadratic[i][j] * x_bits[i] * x_bits[j]\n    modulus = 2 ** num_result_qubits\n    value_mod = value % modulus\n    half = modulus // 2\n    if value_mod >= half:\n        value_mod -= modulus\n    return value_mod\n\ndef _simulate_gate_on_basis_state(gate, num_input_qubits, num_result_qubits, input_bits):\n    \"\"\"\n    Build a circuit: prepare |input_bits> on input register (result register starts |0>),\n    apply gate, return the statevector. Qubit ordering in Statevector:\n    qubit 0 is least significant in Qiskit's little-endian convention.\n\n    Register layout in the gate: qr_input (first num_input_qubits qubits),\n    then qr_result (last num_result_qubits qubits), with qubit 0 = first input qubit.\n    \"\"\"\n    from qiskit import QuantumCircuit\n    total_qubits = num_input_qubits + num_result_qubits\n    qc = QuantumCircuit(total_qubits)\n    for idx, b in enumerate(input_bits):\n        if b:\n            qc.x(idx)\n    qc.append(gate, range(total_qubits))\n    return Statevector.from_instruction(qc)\n\ndef _extract_result_register_distribution(sv, num_input_qubits, num_result_qubits, input_bits):\n    \"\"\"\n    Given statevector after gate application (starting from classical basis state on input\n    register), return the probability distribution over the result register (marginal),\n    verifying input register remains in the same classical basis state (since no gate acts\n    back on input qubits after... actually controlled gates don't change control qubits).\n    \"\"\"\n    probs = sv.probabilities_dict()\n    total_qubits = num_input_qubits + num_result_qubits\n    result_dist = {}\n    for bitstring, p in probs.items():\n        if p < 1e-10:\n            continue\n        bits = [int(c) for c in bitstring[::-1]]\n        input_part = bits[:num_input_qubits]\n        result_part = bits[num_input_qubits:num_input_qubits + num_result_qubits]\n        assert input_part == list(input_bits), f'Input register changed: expected {input_bits}, got {input_part}'\n        result_value = _bits_to_int_little_endian(result_part)\n        result_dist[result_value] = result_dist.get(result_value, 0) + p\n    return result_dist\n\ndef _signed_value_from_unsigned(u, num_result_qubits):\n    modulus = 2 ** num_result_qubits\n    half = modulus // 2\n    if u >= half:\n        return u - modulus\n    return u\n\ndef _check_quadratic_form_gate_numerically(quadratic, linear, offset, num_result_qubits=None, atol=1e-06):\n    \"\"\"\n    Build the QuadraticFormGate, apply it to every computational basis input state,\n    and verify the result register collapses deterministically (probability 1) to the\n    bitstring encoding Q(x) mod 2^num_result_qubits (in little-endian two's complement).\n    \"\"\"\n    gate = QuadraticFormGate(num_result_qubits=num_result_qubits, quadratic=quadratic, linear=linear, offset=offset)\n    num_input_qubits = gate.num_input_qubits\n    num_res = gate.num_result_qubits\n    for x in range(2 ** num_input_qubits):\n        input_bits = [x >> i & 1 for i in range(num_input_qubits)]\n        sv = _simulate_gate_on_basis_state(gate, num_input_qubits, num_res, input_bits)\n        dist = _extract_result_register_distribution(sv, num_input_qubits, num_res, input_bits)\n        expected_signed = _expected_q_value(input_bits, quadratic, linear, offset, num_res)\n        expected_unsigned = expected_signed % 2 ** num_res\n        assert len(dist) == 1, f'Expected deterministic result register state for x={input_bits}, got {dist}'\n        got_unsigned = next(iter(dist.keys()))\n        got_prob = dist[got_unsigned]\n        assert got_prob == pytest.approx(1.0, abs=atol)\n        assert got_unsigned == expected_unsigned, f'x={input_bits}: expected result {expected_unsigned} (signed {expected_signed}), got {got_unsigned} (signed {_signed_value_from_unsigned(got_unsigned, num_res)})'\n    return gate\n\ndef test_required_result_qubits_all_zero_s0_1():\n    n = QuadraticFormGate.required_result_qubits([], [], 0)\n    assert n == 1\n\ndef test_required_result_qubits_positive_offset_s0_2():\n    n = QuadraticFormGate.required_result_qubits([], [], 3)\n    assert n == 3\n\ndef test_required_result_qubits_negative_offset_s0_3():\n    n = QuadraticFormGate.required_result_qubits([], [], -3)\n    assert n == 3\n\ndef test_required_result_qubits_linear_only_s0_4():\n    n = QuadraticFormGate.required_result_qubits([], [1, 2], 0)\n    assert n == 3\n\ndef test_required_result_qubits_quadratic_only_s0_5():\n    quadratic = [[1, 0], [0, 1]]\n    n = QuadraticFormGate.required_result_qubits(quadratic, [], 0)\n    assert n == 3\n\ndef test_required_result_qubits_mixed_negative_and_positive_s0_6():\n    quadratic = [[-2, 1], [1, 3]]\n    linear = [-1, 2]\n    offset = 1\n    n = QuadraticFormGate.required_result_qubits(quadratic, linear, offset)\n    num_qubits_for_min = math.ceil(math.log2(max(3, 1)))\n    num_qubits_for_max = math.ceil(math.log2(8 + 1))\n    expected = 1 + max(num_qubits_for_min, num_qubits_for_max)\n    assert n == expected\n    assert n == 5\n\ndef test_required_result_qubits_matches_circuit_wrapper_s0_7():\n    quadratic = [[1, -1], [-1, 2]]\n    linear = [1, -2]\n    offset = 0.5\n    n_gate = QuadraticFormGate.required_result_qubits(quadratic, linear, offset)\n    n_circuit = QuadraticForm.required_result_qubits(quadratic, linear, offset)\n    assert n_gate == n_circuit\n\ndef test_gate_default_construction_sizes_s0_8():\n    quadratic = [[1, 0], [0, -1]]\n    linear = [1, 1]\n    offset = 0\n    gate = QuadraticFormGate(quadratic=quadratic, linear=linear, offset=offset)\n    assert gate.num_input_qubits == 2\n    expected_result_qubits = QuadraticFormGate.required_result_qubits(quadratic, linear, offset)\n    assert gate.num_result_qubits == expected_result_qubits\n    assert gate.num_qubits == 2 + expected_result_qubits\n    assert gate.name == 'QuadraticForm'\n\ndef test_gate_explicit_num_result_qubits_overrides_default_s0_9():\n    quadratic = [[1, 0], [0, 1]]\n    gate = QuadraticFormGate(num_result_qubits=5, quadratic=quadratic)\n    assert gate.num_result_qubits == 5\n    assert gate.num_input_qubits == 2\n    assert gate.num_qubits == 7\n\ndef test_gate_empty_everything_defaults_to_single_input_qubit_s0_10():\n    gate = QuadraticFormGate()\n    assert gate.num_input_qubits == 1\n    assert gate.num_result_qubits == 1\n    assert gate.num_qubits == 2\n\ndef test_gate_mismatched_quadratic_linear_sizes_raises_s0_11():\n    with pytest.raises(ValueError):\n        QuadraticFormGate(quadratic=[[1, 0], [0, 1]], linear=[1, 2, 3])\n\ndef test_gate_definition_is_built_lazily_and_has_expected_qubit_count_s0_12():\n    quadratic = [[1, 0], [0, 1]]\n    linear = [1, -1]\n    offset = 1\n    gate = QuadraticFormGate(quadratic=quadratic, linear=linear, offset=offset)\n    defn = gate.definition\n    assert defn.num_qubits == gate.num_qubits\n    assert defn.num_clbits == 0\n\ndef test_validate_parameter_scalar_numeric_types_accepted_s0_13():\n    gate = QuadraticFormGate()\n    assert gate.validate_parameter(3) == 3\n    assert gate.validate_parameter(2.5) == 2.5\n    assert gate.validate_parameter(np.int64(4)) == np.int64(4)\n    assert gate.validate_parameter(np.float32(1.5)) == np.float32(1.5)\n\ndef test_validate_parameter_parameter_expression_accepted_s0_14():\n    gate = QuadraticFormGate()\n    theta = Parameter('theta')\n    result = gate.validate_parameter(theta)\n    assert result is theta\n\ndef test_validate_parameter_flat_sequence_of_valid_values_s0_15():\n    gate = QuadraticFormGate()\n    seq = [1, 2.5, 3]\n    result = gate.validate_parameter(seq)\n    assert list(result) == seq\n\ndef test_validate_parameter_nested_sequence_of_valid_values_s0_16():\n    gate = QuadraticFormGate()\n    nested = [[1, 2], [3, 4]]\n    result = gate.validate_parameter(nested)\n    assert result == nested\n\ndef test_validate_parameter_nested_sequence_with_invalid_inner_element_raises_s0_17():\n    gate = QuadraticFormGate()\n    nested = [[1, 2], [3, 'bad']]\n    with pytest.raises(CircuitError):\n        gate.validate_parameter(nested)\n\ndef test_validate_parameter_invalid_scalar_type_falls_through_to_super_s0_18():\n    gate = QuadraticFormGate()\n    with pytest.raises(CircuitError):\n        gate.validate_parameter('abc')\n\ndef test_gate_offset_only_positive_s0_19():\n    _check_quadratic_form_gate_numerically(quadratic=None, linear=None, offset=2)\n\ndef test_gate_offset_only_negative_s0_20():\n    _check_quadratic_form_gate_numerically(quadratic=None, linear=None, offset=-2)\n\ndef test_gate_linear_only_s0_21():\n    linear = [1, 2]\n    _check_quadratic_form_gate_numerically(quadratic=None, linear=linear, offset=0)\n\ndef test_gate_linear_with_negative_coefficients_s0_22():\n    linear = [-1, 2]\n    _check_quadratic_form_gate_numerically(quadratic=None, linear=linear, offset=0)\n\ndef test_gate_quadratic_diagonal_only_s0_23():\n    quadratic = [[1, 0], [0, 1]]\n    _check_quadratic_form_gate_numerically(quadratic=quadratic, linear=None, offset=0)\n\ndef test_gate_quadratic_with_cross_terms_s0_24():\n    quadratic = [[0, 1], [1, 0]]\n    _check_quadratic_form_gate_numerically(quadratic=quadratic, linear=None, offset=0)\n\ndef test_gate_full_quadratic_linear_offset_combo_s0_25():\n    quadratic = [[1, -1], [-1, 2]]\n    linear = [1, -2]\n    offset = 1\n    _check_quadratic_form_gate_numerically(quadratic=quadratic, linear=linear, offset=offset)\n\ndef test_gate_three_input_variables_s0_26():\n    quadratic = [[1, 1, 0], [1, -1, 1], [0, 1, 2]]\n    linear = [1, 0, -1]\n    offset = -1\n    _check_quadratic_form_gate_numerically(quadratic=quadratic, linear=linear, offset=offset)\n\ndef test_gate_explicit_small_num_result_qubits_wraps_modulo_s0_27():\n    quadratic = [[3, 0], [0, 3]]\n    num_result_qubits = 2\n    _check_quadratic_form_gate_numerically(quadratic=quadratic, linear=None, offset=0, num_result_qubits=num_result_qubits)\n\ndef test_gate_all_zero_value_maps_to_zero_result_s0_28():\n    gate = QuadraticFormGate(quadratic=[[0, 0], [0, 0]], linear=[0, 0], offset=0)\n    num_input_qubits = gate.num_input_qubits\n    num_res = gate.num_result_qubits\n    for x in range(2 ** num_input_qubits):\n        input_bits = [x >> i & 1 for i in range(num_input_qubits)]\n        sv = _simulate_gate_on_basis_state(gate, num_input_qubits, num_res, input_bits)\n        dist = _extract_result_register_distribution(sv, num_input_qubits, num_res, input_bits)\n        assert dist == pytest.approx({0: 1.0}, abs=1e-06)\n\ndef _build_quadratic_form_circuit(**kwargs):\n    with warnings.catch_warnings():\n        warnings.simplefilter('ignore', DeprecationWarning)\n        return QuadraticForm(**kwargs)\n\ndef test_circuit_matches_gate_numerically_little_endian_default_s0_29():\n    quadratic = [[1, -1], [-1, 2]]\n    linear = [1, -2]\n    offset = 1\n    circuit = _build_quadratic_form_circuit(quadratic=quadratic, linear=linear, offset=offset, little_endian=True)\n    gate_from_circuit = circuit.to_gate()\n    num_input_qubits = 2\n    num_result_qubits = QuadraticFormGate.required_result_qubits(quadratic, linear, offset)\n    for x in range(2 ** num_input_qubits):\n        input_bits = [x >> i & 1 for i in range(num_input_qubits)]\n        sv = _simulate_gate_on_basis_state(gate_from_circuit, num_input_qubits, num_result_qubits, input_bits)\n        dist = _extract_result_register_distribution(sv, num_input_qubits, num_result_qubits, input_bits)\n        expected_signed = _expected_q_value(input_bits, quadratic, linear, offset, num_result_qubits)\n        expected_unsigned = expected_signed % 2 ** num_result_qubits\n        assert len(dist) == 1\n        got_unsigned = next(iter(dist.keys()))\n        assert dist[got_unsigned] == pytest.approx(1.0, abs=1e-06)\n        assert got_unsigned == expected_unsigned\n\ndef test_circuit_offset_only_s0_30():\n    circuit = _build_quadratic_form_circuit(quadratic=None, linear=None, offset=3)\n    gate = circuit.to_gate()\n    num_input_qubits = 1\n    num_result_qubits = QuadraticFormGate.required_result_qubits([], [], 3)\n    for x in range(2 ** num_input_qubits):\n        input_bits = [x >> i & 1 for i in range(num_input_qubits)]\n        sv = _simulate_gate_on_basis_state(gate, num_input_qubits, num_result_qubits, input_bits)\n        dist = _extract_result_register_distribution(sv, num_input_qubits, num_result_qubits, input_bits)\n        expected_signed = _expected_q_value(input_bits, None, None, 3, num_result_qubits)\n        expected_unsigned = expected_signed % 2 ** num_result_qubits\n        assert len(dist) == 1\n        got_unsigned = next(iter(dist.keys()))\n        assert got_unsigned == expected_unsigned\n\ndef test_circuit_raises_on_mismatched_quadratic_linear_s0_31():\n    with pytest.raises(ValueError):\n        _build_quadratic_form_circuit(quadratic=[[1, 0], [0, 1]], linear=[1, 2, 3])\n\ndef test_circuit_raises_when_parameterized_without_explicit_result_qubits_s0_32():\n    theta = Parameter('theta')\n    with pytest.raises(ValueError):\n        _build_quadratic_form_circuit(linear=[theta, 1], offset=0)\n\ndef test_circuit_parameterized_allowed_with_explicit_num_result_qubits_s0_33():\n    theta = Parameter('theta')\n    circuit = _build_quadratic_form_circuit(num_result_qubits=3, linear=[theta, 1], offset=0)\n    assert circuit.num_qubits == 2 + 3\n    bound = circuit.assign_parameters({theta: 1.0})\n    gate = bound.to_gate()\n    num_input_qubits = 2\n    num_result_qubits = 3\n    for x in range(2 ** num_input_qubits):\n        input_bits = [x >> i & 1 for i in range(num_input_qubits)]\n        sv = _simulate_gate_on_basis_state(gate, num_input_qubits, num_result_qubits, input_bits)\n        dist = _extract_result_register_distribution(sv, num_input_qubits, num_result_qubits, input_bits)\n        expected_signed = _expected_q_value(input_bits, None, [1.0, 1.0], 0, num_result_qubits)\n        expected_unsigned = expected_signed % 2 ** num_result_qubits\n        assert len(dist) == 1\n        got_unsigned = next(iter(dist.keys()))\n        assert got_unsigned == expected_unsigned\n\ndef test_circuit_emits_deprecation_warning_s0_34():\n    with pytest.warns(DeprecationWarning):\n        QuadraticForm(quadratic=[[1, 0], [0, 1]], linear=[1, 1], offset=0)\n\ndef test_circuit_has_expected_registers_and_name_s0_35():\n    circuit = _build_quadratic_form_circuit(quadratic=[[1, 0], [0, 1]], linear=[1, 1], offset=0)\n    assert circuit.name == 'Q(x)'\n    assert len(circuit.qregs) == 2\n    num_result_qubits = QuadraticFormGate.required_result_qubits([[1, 0], [0, 1]], [1, 1], 0)\n    assert circuit.qregs[0].size == 2\n    assert circuit.qregs[1].size == num_result_qubits\n\ndef test_gate_unitary_preserves_norm_on_superposition_input_s0_36():\n    from qiskit import QuantumCircuit\n    quadratic = [[1, 0], [0, -1]]\n    linear = [1, 0]\n    offset = 0\n    gate = QuadraticFormGate(quadratic=quadratic, linear=linear, offset=offset)\n    num_input_qubits = gate.num_input_qubits\n    num_res = gate.num_result_qubits\n    total_qubits = num_input_qubits + num_res\n    qc = QuantumCircuit(total_qubits)\n    for i in range(num_input_qubits):\n        qc.h(i)\n    qc.append(gate, range(total_qubits))\n    sv = Statevector.from_instruction(qc)\n    norm = np.sum(np.abs(sv.data) ** 2)\n    assert norm == pytest.approx(1.0, abs=1e-08)\n    probs = sv.probabilities_dict()\n    input_marginal = {}\n    for bitstring, p in probs.items():\n        bits = [int(c) for c in bitstring[::-1]]\n        input_part = tuple(bits[:num_input_qubits])\n        input_marginal[input_part] = input_marginal.get(input_part, 0) + p\n    expected_each = 1.0 / 2 ** num_input_qubits\n    for input_state, total_p in input_marginal.items():\n        assert total_p == pytest.approx(expected_each, abs=1e-06)\n    assert len(input_marginal) == 2 ** num_input_qubits\n"
+  },
+  "gen_meta": {
+    "profile": "claude",
+    "family": "Claude",
+    "protocol": "messages",
+    "endpoint_url": "https://drc.totokens.cc/v1/messages",
+    "requested_model": "claude-sonnet-5",
+    "api_calls": 1,
+    "max_calls": 8,
+    "input_tokens": 9798,
+    "output_tokens": 5298,
+    "reasoning_tokens": 0,
+    "cached_tokens": 0,
+    "cache_write_tokens": 0,
+    "total_tokens": 15096,
+    "base_tokens": 15096,
+    "p3_tokens": 0,
+    "p3_input_tokens": 0,
+    "p3_output_tokens": 0,
+    "p3_reasoning_tokens": 0,
+    "p3_cached_tokens": 0,
+    "llm_error_count": 0,
+    "llm_errors": [],
+    "length_truncations": 0,
+    "finish_reasons": [
+      "end_turn"
+    ],
+    "temperature_echoes": [],
+    "reasoning_echo_sample": null,
+    "call_records": [
+      {
+        "call_idx": 1,
+        "timestamp": "2026-12-24T04:18:41",
+        "returned_model": "claude-sonnet-5",
+        "finish_reason": "end_turn",
+        "truncated": false,
+        "input_tokens": 9798,
+        "output_tokens": 5298,
+        "reasoning_tokens": 0,
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "temperature_echo": null,
+        "reasoning_echo": null,
+        "wall_sec": 69.85,
+        "retries": 0
+      }
+    ],
+    "gen_wall_sec": 97.74,
+    "base_wall_sec": 97.74,
+    "p3_wall_sec": 0.0,
+    "diag_probe_wall_sec": 0.0,
+    "returned_models": [
+      "claude-sonnet-5"
+    ],
+    "token_usage_complete": true,
+    "infra_retry_count": 0,
+    "shared_base": "claude/qiskit.circuit.library.arithmetic.quadratic_form/seed42"
+  },
+  "base_state": {
+    "module_import": "qiskit.circuit.library.arithmetic.quadratic_form",
+    "base_code": "# === Segment 0 ===\n\"\"\"\nThorough pytest unit test suite for\nqiskit.circuit.library.arithmetic.quadratic_form\n\nCovers:\n    - QuadraticForm.required_result_qubits (static)\n    - QuadraticFormGate.required_result_qubits (static)\n    - QuadraticFormGate.validate_parameter\n    - QuadraticFormGate._define / numerical correctness via statevector simulation\n    - QuadraticForm (deprecated circuit) numerical correctness\n    - Edge cases: offsets only, linear only, quadratic only, negative values,\n      little/big endian behavior, invalid parameter types, mismatched sizes.\n\"\"\"\nimport math\nimport warnings\nimport numpy as np\nimport pytest\nfrom qiskit.circuit import CircuitError, Parameter\nfrom qiskit.quantum_info import Statevector\nfrom qiskit.circuit.library.arithmetic.quadratic_form import QuadraticForm, QuadraticFormGate\n\ndef _bits_to_int_little_endian(bits):\n    \"\"\"bits is a list like [b0, b1, ...] with b0 the least significant bit.\"\"\"\n    value = 0\n    for i, b in enumerate(bits):\n        value += b * 2 ** i\n    return value\n\ndef _expected_q_value(x_bits, quadratic, linear, offset, num_result_qubits):\n    \"\"\"Compute Q(x) mod 2^num_result_qubits, mapped into signed twos-complement range.\"\"\"\n    n = len(x_bits)\n    value = offset\n    for i in range(n):\n        if linear is not None:\n            value += linear[i] * x_bits[i]\n    for i in range(n):\n        for j in range(n):\n            if quadratic is not None:\n                value += quadratic[i][j] * x_bits[i] * x_bits[j]\n    modulus = 2 ** num_result_qubits\n    value_mod = value % modulus\n    half = modulus // 2\n    if value_mod >= half:\n        value_mod -= modulus\n    return value_mod\n\ndef _simulate_gate_on_basis_state(gate, num_input_qubits, num_result_qubits, input_bits):\n    \"\"\"\n    Build a circuit: prepare |input_bits> on input register (result register starts |0>),\n    apply gate, return the statevector. Qubit ordering in Statevector:\n    qubit 0 is least significant in Qiskit's little-endian convention.\n\n    Register layout in the gate: qr_input (first num_input_qubits qubits),\n    then qr_result (last num_result_qubits qubits), with qubit 0 = first input qubit.\n    \"\"\"\n    from qiskit import QuantumCircuit\n    total_qubits = num_input_qubits + num_result_qubits\n    qc = QuantumCircuit(total_qubits)\n    for idx, b in enumerate(input_bits):\n        if b:\n            qc.x(idx)\n    qc.append(gate, range(total_qubits))\n    return Statevector.from_instruction(qc)\n\ndef _extract_result_register_distribution(sv, num_input_qubits, num_result_qubits, input_bits):\n    \"\"\"\n    Given statevector after gate application (starting from classical basis state on input\n    register), return the probability distribution over the result register (marginal),\n    verifying input register remains in the same classical basis state (since no gate acts\n    back on input qubits after... actually controlled gates don't change control qubits).\n    \"\"\"\n    probs = sv.probabilities_dict()\n    total_qubits = num_input_qubits + num_result_qubits\n    result_dist = {}\n    for bitstring, p in probs.items():\n        if p < 1e-10:\n            continue\n        bits = [int(c) for c in bitstring[::-1]]\n        input_part = bits[:num_input_qubits]\n        result_part = bits[num_input_qubits:num_input_qubits + num_result_qubits]\n        assert input_part == list(input_bits), f'Input register changed: expected {input_bits}, got {input_part}'\n        result_value = _bits_to_int_little_endian(result_part)\n        result_dist[result_value] = result_dist.get(result_value, 0) + p\n    return result_dist\n\ndef _signed_value_from_unsigned(u, num_result_qubits):\n    modulus = 2 ** num_result_qubits\n    half = modulus // 2\n    if u >= half:\n        return u - modulus\n    return u\n\ndef _check_quadratic_form_gate_numerically(quadratic, linear, offset, num_result_qubits=None, atol=1e-06):\n    \"\"\"\n    Build the QuadraticFormGate, apply it to every computational basis input state,\n    and verify the result register collapses deterministically (probability 1) to the\n    bitstring encoding Q(x) mod 2^num_result_qubits (in little-endian two's complement).\n    \"\"\"\n    gate = QuadraticFormGate(num_result_qubits=num_result_qubits, quadratic=quadratic, linear=linear, offset=offset)\n    num_input_qubits = gate.num_input_qubits\n    num_res = gate.num_result_qubits\n    for x in range(2 ** num_input_qubits):\n        input_bits = [x >> i & 1 for i in range(num_input_qubits)]\n        sv = _simulate_gate_on_basis_state(gate, num_input_qubits, num_res, input_bits)\n        dist = _extract_result_register_distribution(sv, num_input_qubits, num_res, input_bits)\n        expected_signed = _expected_q_value(input_bits, quadratic, linear, offset, num_res)\n        expected_unsigned = expected_signed % 2 ** num_res\n        assert len(dist) == 1, f'Expected deterministic result register state for x={input_bits}, got {dist}'\n        got_unsigned = next(iter(dist.keys()))\n        got_prob = dist[got_unsigned]\n        assert got_prob == pytest.approx(1.0, abs=atol)\n        assert got_unsigned == expected_unsigned, f'x={input_bits}: expected result {expected_unsigned} (signed {expected_signed}), got {got_unsigned} (signed {_signed_value_from_unsigned(got_unsigned, num_res)})'\n    return gate\n\ndef test_required_result_qubits_all_zero_s0_1():\n    n = QuadraticFormGate.required_result_qubits([], [], 0)\n    assert n == 1\n\ndef test_required_result_qubits_positive_offset_s0_2():\n    n = QuadraticFormGate.required_result_qubits([], [], 3)\n    assert n == 3\n\ndef test_required_result_qubits_negative_offset_s0_3():\n    n = QuadraticFormGate.required_result_qubits([], [], -3)\n    assert n == 3\n\ndef test_required_result_qubits_linear_only_s0_4():\n    n = QuadraticFormGate.required_result_qubits([], [1, 2], 0)\n    assert n == 3\n\ndef test_required_result_qubits_quadratic_only_s0_5():\n    quadratic = [[1, 0], [0, 1]]\n    n = QuadraticFormGate.required_result_qubits(quadratic, [], 0)\n    assert n == 3\n\ndef test_required_result_qubits_mixed_negative_and_positive_s0_6():\n    quadratic = [[-2, 1], [1, 3]]\n    linear = [-1, 2]\n    offset = 1\n    n = QuadraticFormGate.required_result_qubits(quadratic, linear, offset)\n    num_qubits_for_min = math.ceil(math.log2(max(3, 1)))\n    num_qubits_for_max = math.ceil(math.log2(8 + 1))\n    expected = 1 + max(num_qubits_for_min, num_qubits_for_max)\n    assert n == expected\n    assert n == 5\n\ndef test_required_result_qubits_matches_circuit_wrapper_s0_7():\n    quadratic = [[1, -1], [-1, 2]]\n    linear = [1, -2]\n    offset = 0.5\n    n_gate = QuadraticFormGate.required_result_qubits(quadratic, linear, offset)\n    n_circuit = QuadraticForm.required_result_qubits(quadratic, linear, offset)\n    assert n_gate == n_circuit\n\ndef test_gate_default_construction_sizes_s0_8():\n    quadratic = [[1, 0], [0, -1]]\n    linear = [1, 1]\n    offset = 0\n    gate = QuadraticFormGate(quadratic=quadratic, linear=linear, offset=offset)\n    assert gate.num_input_qubits == 2\n    expected_result_qubits = QuadraticFormGate.required_result_qubits(quadratic, linear, offset)\n    assert gate.num_result_qubits == expected_result_qubits\n    assert gate.num_qubits == 2 + expected_result_qubits\n    assert gate.name == 'QuadraticForm'\n\ndef test_gate_explicit_num_result_qubits_overrides_default_s0_9():\n    quadratic = [[1, 0], [0, 1]]\n    gate = QuadraticFormGate(num_result_qubits=5, quadratic=quadratic)\n    assert gate.num_result_qubits == 5\n    assert gate.num_input_qubits == 2\n    assert gate.num_qubits == 7\n\ndef test_gate_empty_everything_defaults_to_single_input_qubit_s0_10():\n    gate = QuadraticFormGate()\n    assert gate.num_input_qubits == 1\n    assert gate.num_result_qubits == 1\n    assert gate.num_qubits == 2\n\ndef test_gate_mismatched_quadratic_linear_sizes_raises_s0_11():\n    with pytest.raises(ValueError):\n        QuadraticFormGate(quadratic=[[1, 0], [0, 1]], linear=[1, 2, 3])\n\ndef test_gate_definition_is_built_lazily_and_has_expected_qubit_count_s0_12():\n    quadratic = [[1, 0], [0, 1]]\n    linear = [1, -1]\n    offset = 1\n    gate = QuadraticFormGate(quadratic=quadratic, linear=linear, offset=offset)\n    defn = gate.definition\n    assert defn.num_qubits == gate.num_qubits\n    assert defn.num_clbits == 0\n\ndef test_validate_parameter_scalar_numeric_types_accepted_s0_13():\n    gate = QuadraticFormGate()\n    assert gate.validate_parameter(3) == 3\n    assert gate.validate_parameter(2.5) == 2.5\n    assert gate.validate_parameter(np.int64(4)) == np.int64(4)\n    assert gate.validate_parameter(np.float32(1.5)) == np.float32(1.5)\n\ndef test_validate_parameter_parameter_expression_accepted_s0_14():\n    gate = QuadraticFormGate()\n    theta = Parameter('theta')\n    result = gate.validate_parameter(theta)\n    assert result is theta\n\ndef test_validate_parameter_flat_sequence_of_valid_values_s0_15():\n    gate = QuadraticFormGate()\n    seq = [1, 2.5, 3]\n    result = gate.validate_parameter(seq)\n    assert list(result) == seq\n\ndef test_validate_parameter_nested_sequence_of_valid_values_s0_16():\n    gate = QuadraticFormGate()\n    nested = [[1, 2], [3, 4]]\n    result = gate.validate_parameter(nested)\n    assert result == nested\n\ndef test_validate_parameter_nested_sequence_with_invalid_inner_element_raises_s0_17():\n    gate = QuadraticFormGate()\n    nested = [[1, 2], [3, 'bad']]\n    with pytest.raises(CircuitError):\n        gate.validate_parameter(nested)\n\ndef test_validate_parameter_invalid_scalar_type_falls_through_to_super_s0_18():\n    gate = QuadraticFormGate()\n    with pytest.raises(CircuitError):\n        gate.validate_parameter('abc')\n\ndef test_gate_offset_only_positive_s0_19():\n    _check_quadratic_form_gate_numerically(quadratic=None, linear=None, offset=2)\n\ndef test_gate_offset_only_negative_s0_20():\n    _check_quadratic_form_gate_numerically(quadratic=None, linear=None, offset=-2)\n\ndef test_gate_linear_only_s0_21():\n    linear = [1, 2]\n    _check_quadratic_form_gate_numerically(quadratic=None, linear=linear, offset=0)\n\ndef test_gate_linear_with_negative_coefficients_s0_22():\n    linear = [-1, 2]\n    _check_quadratic_form_gate_numerically(quadratic=None, linear=linear, offset=0)\n\ndef test_gate_quadratic_diagonal_only_s0_23():\n    quadratic = [[1, 0], [0, 1]]\n    _check_quadratic_form_gate_numerically(quadratic=quadratic, linear=None, offset=0)\n\ndef test_gate_quadratic_with_cross_terms_s0_24():\n    quadratic = [[0, 1], [1, 0]]\n    _check_quadratic_form_gate_numerically(quadratic=quadratic, linear=None, offset=0)\n\ndef test_gate_full_quadratic_linear_offset_combo_s0_25():\n    quadratic = [[1, -1], [-1, 2]]\n    linear = [1, -2]\n    offset = 1\n    _check_quadratic_form_gate_numerically(quadratic=quadratic, linear=linear, offset=offset)\n\ndef test_gate_three_input_variables_s0_26():\n    quadratic = [[1, 1, 0], [1, -1, 1], [0, 1, 2]]\n    linear = [1, 0, -1]\n    offset = -1\n    _check_quadratic_form_gate_numerically(quadratic=quadratic, linear=linear, offset=offset)\n\ndef test_gate_explicit_small_num_result_qubits_wraps_modulo_s0_27():\n    quadratic = [[3, 0], [0, 3]]\n    num_result_qubits = 2\n    _check_quadratic_form_gate_numerically(quadratic=quadratic, linear=None, offset=0, num_result_qubits=num_result_qubits)\n\ndef test_gate_all_zero_value_maps_to_zero_result_s0_28():\n    gate = QuadraticFormGate(quadratic=[[0, 0], [0, 0]], linear=[0, 0], offset=0)\n    num_input_qubits = gate.num_input_qubits\n    num_res = gate.num_result_qubits\n    for x in range(2 ** num_input_qubits):\n        input_bits = [x >> i & 1 for i in range(num_input_qubits)]\n        sv = _simulate_gate_on_basis_state(gate, num_input_qubits, num_res, input_bits)\n        dist = _extract_result_register_distribution(sv, num_input_qubits, num_res, input_bits)\n        assert dist == pytest.approx({0: 1.0}, abs=1e-06)\n\ndef _build_quadratic_form_circuit(**kwargs):\n    with warnings.catch_warnings():\n        warnings.simplefilter('ignore', DeprecationWarning)\n        return QuadraticForm(**kwargs)\n\ndef test_circuit_matches_gate_numerically_little_endian_default_s0_29():\n    quadratic = [[1, -1], [-1, 2]]\n    linear = [1, -2]\n    offset = 1\n    circuit = _build_quadratic_form_circuit(quadratic=quadratic, linear=linear, offset=offset, little_endian=True)\n    gate_from_circuit = circuit.to_gate()\n    num_input_qubits = 2\n    num_result_qubits = QuadraticFormGate.required_result_qubits(quadratic, linear, offset)\n    for x in range(2 ** num_input_qubits):\n        input_bits = [x >> i & 1 for i in range(num_input_qubits)]\n        sv = _simulate_gate_on_basis_state(gate_from_circuit, num_input_qubits, num_result_qubits, input_bits)\n        dist = _extract_result_register_distribution(sv, num_input_qubits, num_result_qubits, input_bits)\n        expected_signed = _expected_q_value(input_bits, quadratic, linear, offset, num_result_qubits)\n        expected_unsigned = expected_signed % 2 ** num_result_qubits\n        assert len(dist) == 1\n        got_unsigned = next(iter(dist.keys()))\n        assert dist[got_unsigned] == pytest.approx(1.0, abs=1e-06)\n        assert got_unsigned == expected_unsigned\n\ndef test_circuit_offset_only_s0_30():\n    circuit = _build_quadratic_form_circuit(quadratic=None, linear=None, offset=3)\n    gate = circuit.to_gate()\n    num_input_qubits = 1\n    num_result_qubits = QuadraticFormGate.required_result_qubits([], [], 3)\n    for x in range(2 ** num_input_qubits):\n        input_bits = [x >> i & 1 for i in range(num_input_qubits)]\n        sv = _simulate_gate_on_basis_state(gate, num_input_qubits, num_result_qubits, input_bits)\n        dist = _extract_result_register_distribution(sv, num_input_qubits, num_result_qubits, input_bits)\n        expected_signed = _expected_q_value(input_bits, None, None, 3, num_result_qubits)\n        expected_unsigned = expected_signed % 2 ** num_result_qubits\n        assert len(dist) == 1\n        got_unsigned = next(iter(dist.keys()))\n        assert got_unsigned == expected_unsigned\n\ndef test_circuit_raises_on_mismatched_quadratic_linear_s0_31():\n    with pytest.raises(ValueError):\n        _build_quadratic_form_circuit(quadratic=[[1, 0], [0, 1]], linear=[1, 2, 3])\n\ndef test_circuit_raises_when_parameterized_without_explicit_result_qubits_s0_32():\n    theta = Parameter('theta')\n    with pytest.raises(ValueError):\n        _build_quadratic_form_circuit(linear=[theta, 1], offset=0)\n\ndef test_circuit_parameterized_allowed_with_explicit_num_result_qubits_s0_33():\n    theta = Parameter('theta')\n    circuit = _build_quadratic_form_circuit(num_result_qubits=3, linear=[theta, 1], offset=0)\n    assert circuit.num_qubits == 2 + 3\n    bound = circuit.assign_parameters({theta: 1.0})\n    gate = bound.to_gate()\n    num_input_qubits = 2\n    num_result_qubits = 3\n    for x in range(2 ** num_input_qubits):\n        input_bits = [x >> i & 1 for i in range(num_input_qubits)]\n        sv = _simulate_gate_on_basis_state(gate, num_input_qubits, num_result_qubits, input_bits)\n        dist = _extract_result_register_distribution(sv, num_input_qubits, num_result_qubits, input_bits)\n        expected_signed = _expected_q_value(input_bits, None, [1.0, 1.0], 0, num_result_qubits)\n        expected_unsigned = expected_signed % 2 ** num_result_qubits\n        assert len(dist) == 1\n        got_unsigned = next(iter(dist.keys()))\n        assert got_unsigned == expected_unsigned\n\ndef test_circuit_emits_deprecation_warning_s0_34():\n    with pytest.warns(DeprecationWarning):\n        QuadraticForm(quadratic=[[1, 0], [0, 1]], linear=[1, 1], offset=0)\n\ndef test_circuit_has_expected_registers_and_name_s0_35():\n    circuit = _build_quadratic_form_circuit(quadratic=[[1, 0], [0, 1]], linear=[1, 1], offset=0)\n    assert circuit.name == 'Q(x)'\n    assert len(circuit.qregs) == 2\n    num_result_qubits = QuadraticFormGate.required_result_qubits([[1, 0], [0, 1]], [1, 1], 0)\n    assert circuit.qregs[0].size == 2\n    assert circuit.qregs[1].size == num_result_qubits\n\ndef test_gate_unitary_preserves_norm_on_superposition_input_s0_36():\n    from qiskit import QuantumCircuit\n    quadratic = [[1, 0], [0, -1]]\n    linear = [1, 0]\n    offset = 0\n    gate = QuadraticFormGate(quadratic=quadratic, linear=linear, offset=offset)\n    num_input_qubits = gate.num_input_qubits\n    num_res = gate.num_result_qubits\n    total_qubits = num_input_qubits + num_res\n    qc = QuantumCircuit(total_qubits)\n    for i in range(num_input_qubits):\n        qc.h(i)\n    qc.append(gate, range(total_qubits))\n    sv = Statevector.from_instruction(qc)\n    norm = np.sum(np.abs(sv.data) ** 2)\n    assert norm == pytest.approx(1.0, abs=1e-08)\n    probs = sv.probabilities_dict()\n    input_marginal = {}\n    for bitstring, p in probs.items():\n        bits = [int(c) for c in bitstring[::-1]]\n        input_part = tuple(bits[:num_input_qubits])\n        input_marginal[input_part] = input_marginal.get(input_part, 0) + p\n    expected_each = 1.0 / 2 ** num_input_qubits\n    for input_state, total_p in input_marginal.items():\n        assert total_p == pytest.approx(expected_each, abs=1e-06)\n    assert len(input_marginal) == 2 ** num_input_qubits\n",
+    "base_test_names": [
+      "test_circuit_emits_deprecation_warning_s0_34",
+      "test_circuit_has_expected_registers_and_name_s0_35",
+      "test_circuit_matches_gate_numerically_little_endian_default_s0_29",
+      "test_circuit_offset_only_s0_30",
+      "test_circuit_parameterized_allowed_with_explicit_num_result_qubits_s0_33",
+      "test_circuit_raises_on_mismatched_quadratic_linear_s0_31",
+      "test_circuit_raises_when_parameterized_without_explicit_result_qubits_s0_32",
+      "test_gate_all_zero_value_maps_to_zero_result_s0_28",
+      "test_gate_default_construction_sizes_s0_8",
+      "test_gate_definition_is_built_lazily_and_has_expected_qubit_count_s0_12",
+      "test_gate_empty_everything_defaults_to_single_input_qubit_s0_10",
+      "test_gate_explicit_num_result_qubits_overrides_default_s0_9",
+      "test_gate_explicit_small_num_result_qubits_wraps_modulo_s0_27",
+      "test_gate_full_quadratic_linear_offset_combo_s0_25",
+      "test_gate_linear_only_s0_21",
+      "test_gate_linear_with_negative_coefficients_s0_22",
+      "test_gate_mismatched_quadratic_linear_sizes_raises_s0_11",
+      "test_gate_offset_only_negative_s0_20",
+      "test_gate_offset_only_positive_s0_19",
+      "test_gate_quadratic_diagonal_only_s0_23",
+      "test_gate_quadratic_with_cross_terms_s0_24",
+      "test_gate_three_input_variables_s0_26",
+      "test_gate_unitary_preserves_norm_on_superposition_input_s0_36",
+      "test_required_result_qubits_all_zero_s0_1",
+      "test_required_result_qubits_linear_only_s0_4",
+      "test_required_result_qubits_matches_circuit_wrapper_s0_7",
+      "test_required_result_qubits_mixed_negative_and_positive_s0_6",
+      "test_required_result_qubits_negative_offset_s0_3",
+      "test_required_result_qubits_positive_offset_s0_2",
+      "test_required_result_qubits_quadratic_only_s0_5",
+      "test_validate_parameter_flat_sequence_of_valid_values_s0_15",
+      "test_validate_parameter_invalid_scalar_type_falls_through_to_super_s0_18",
+      "test_validate_parameter_nested_sequence_of_valid_values_s0_16",
+      "test_validate_parameter_nested_sequence_with_invalid_inner_element_raises_s0_17",
+      "test_validate_parameter_parameter_expression_accepted_s0_14",
+      "test_validate_parameter_scalar_numeric_types_accepted_s0_13"
+    ],
+    "accepted_snippets": [
+      "\"\"\"\nThorough pytest unit test suite for\nqiskit.circuit.library.arithmetic.quadratic_form\n\nCovers:\n    - QuadraticForm.required_result_qubits (static)\n    - QuadraticFormGate.required_result_qubits (static)\n    - QuadraticFormGate.validate_parameter\n    - QuadraticFormGate._define / numerical correctness via statevector simulation\n    - QuadraticForm (deprecated circuit) numerical correctness\n    - Edge cases: offsets only, linear only, quadratic only, negative values,\n      little/big endian behavior, invalid parameter types, mismatched sizes.\n\"\"\"\n\nimport math\nimport warnings\n\nimport numpy as np\nimport pytest\n\nfrom qiskit.circuit import CircuitError, Parameter\nfrom qiskit.quantum_info import Statevector\n\nfrom qiskit.circuit.library.arithmetic.quadratic_form import (\n    QuadraticForm,\n    QuadraticFormGate,\n)\n\n\n# --------------------------------------------------------------------------\n# Helpers\n# --------------------------------------------------------------------------\n\ndef _bits_to_int_little_endian(bits):\n    \"\"\"bits is a list like [b0, b1, ...] with b0 the least significant bit.\"\"\"\n    value = 0\n    for i, b in enumerate(bits):\n        value += b * (2**i)\n    return value\n\n\ndef _expected_q_value(x_bits, quadratic, linear, offset, num_result_qubits):\n    \"\"\"Compute Q(x) mod 2^num_result_qubits, mapped into signed twos-complement range.\"\"\"\n    n = len(x_bits)\n    value = offset\n    for i in range(n):\n        if linear is not None:\n            value += linear[i] * x_bits[i]\n    for i in range(n):\n        for j in range(n):\n            if quadratic is not None:\n                value += quadratic[i][j] * x_bits[i] * x_bits[j]\n    modulus = 2**num_result_qubits\n    value_mod = value % modulus\n    # map into signed range [-modulus/2, modulus/2)\n    half = modulus // 2\n    if value_mod >= half:\n        value_mod -= modulus\n    return value_mod\n\n\ndef _simulate_gate_on_basis_state(gate, num_input_qubits, num_result_qubits, input_bits):\n    \"\"\"\n    Build a circuit: prepare |input_bits> on input register (result register starts |0>),\n    apply gate, return the statevector. Qubit ordering in Statevector:\n    qubit 0 is least significant in Qiskit's little-endian convention.\n\n    Register layout in the gate: qr_input (first num_input_qubits qubits),\n    then qr_result (last num_result_qubits qubits), with qubit 0 = first input qubit.\n    \"\"\"\n    from qiskit import QuantumCircuit\n\n    total_qubits = num_input_qubits + num_result_qubits\n    qc = QuantumCircuit(total_qubits)\n    # input_bits[0] -> qubit 0 (LSB of input), matches x_bits indexing used in classical calc\n    for idx, b in enumerate(input_bits):\n        if b:\n            qc.x(idx)\n    qc.append(gate, range(total_qubits))\n    return Statevector.from_instruction(qc)\n\n\ndef _extract_result_register_distribution(sv, num_input_qubits, num_result_qubits, input_bits):\n    \"\"\"\n    Given statevector after gate application (starting from classical basis state on input\n    register), return the probability distribution over the result register (marginal),\n    verifying input register remains in the same classical basis state (since no gate acts\n    back on input qubits after... actually controlled gates don't change control qubits).\n    \"\"\"\n    probs = sv.probabilities_dict()\n    total_qubits = num_input_qubits + num_result_qubits\n    # Determine expected input bitstring (Qiskit statevector bit ordering: rightmost char = qubit 0)\n    result_dist = {}\n    for bitstring, p in probs.items():\n        if p < 1e-10:\n            continue\n        # bitstring has length total_qubits, bitstring[-1] is qubit 0\n        bits = [int(c) for c in bitstring[::-1]]  # bits[i] = qubit i\n        input_part = bits[:num_input_qubits]\n        result_part = bits[num_input_qubits:num_input_qubits + num_result_qubits]\n        assert input_part == list(input_bits), (\n            f\"Input register changed: expected {input_bits}, got {input_part}\"\n        )\n        result_value = _bits_to_int_little_endian(result_part)\n        result_dist[result_value] = result_dist.get(result_value, 0) + p\n    return result_dist\n\n\ndef _signed_value_from_unsigned(u, num_result_qubits):\n    modulus = 2**num_result_qubits\n    half = modulus // 2\n    if u >= half:\n        return u - modulus\n    return u\n\n\ndef _check_quadratic_form_gate_numerically(\n    quadratic, linear, offset, num_result_qubits=None, atol=1e-6\n):\n    \"\"\"\n    Build the QuadraticFormGate, apply it to every computational basis input state,\n    and verify the result register collapses deterministically (probability 1) to the\n    bitstring encoding Q(x) mod 2^num_result_qubits (in little-endian two's complement).\n    \"\"\"\n    gate = QuadraticFormGate(\n        num_result_qubits=num_result_qubits,\n        quadratic=quadratic,\n        linear=linear,\n        offset=offset,\n    )\n    num_input_qubits = gate.num_input_qubits\n    num_res = gate.num_result_qubits\n\n    for x in range(2**num_input_qubits):\n        input_bits = [(x >> i) & 1 for i in range(num_input_qubits)]\n        sv = _simulate_gate_on_basis_state(gate, num_input_qubits, num_res, input_bits)\n        dist = _extract_result_register_distribution(sv, num_input_qubits, num_res, input_bits)\n\n        expected_signed = _expected_q_value(input_bits, quadratic, linear, offset, num_res)\n        expected_unsigned = expected_signed % (2**num_res)\n\n        # Must be a deterministic outcome (probability ~1 on exactly one basis state)\n        assert len(dist) == 1, (\n            f\"Expected deterministic result register state for x={input_bits}, got {dist}\"\n        )\n        got_unsigned = next(iter(dist.keys()))\n        got_prob = dist[got_unsigned]\n        assert got_prob == pytest.approx(1.0, abs=atol)\n        assert got_unsigned == expected_unsigned, (\n            f\"x={input_bits}: expected result {expected_unsigned} \"\n            f\"(signed {expected_signed}), got {got_unsigned} \"\n            f\"(signed {_signed_value_from_unsigned(got_unsigned, num_res)})\"\n        )\n    return gate\n\n\n# --------------------------------------------------------------------------\n# QuadraticFormGate.required_result_qubits\n# --------------------------------------------------------------------------\n\ndef test_required_result_qubits_all_zero():\n    # quadratic=[], linear=[], offset=0 -> bounds = [0, 0]\n    # num_qubits_for_min = ceil(log2(max(0,1))) = 0\n    # num_qubits_for_max = ceil(log2(0+1)) = 0\n    # result = 1 + max(0,0) = 1\n    n = QuadraticFormGate.required_result_qubits([], [], 0)\n    assert n == 1\n\n\ndef test_required_result_qubits_positive_offset():\n    # offset=3 -> max bound = 3, min bound = 0\n    # num_qubits_for_max = ceil(log2(4)) = 2\n    # num_qubits_for_min = ceil(log2(1)) = 0\n    # result = 1 + 2 = 3\n    n = QuadraticFormGate.required_result_qubits([], [], 3)\n    assert n == 3\n\n\ndef test_required_result_qubits_negative_offset():\n    # offset=-3 -> min bound = -3, max bound = 0\n    # num_qubits_for_min = ceil(log2(3)) = 2\n    # num_qubits_for_max = ceil(log2(1)) = 0\n    # result = 1 + 2 = 3\n    n = QuadraticFormGate.required_result_qubits([], [], -3)\n    assert n == 3\n\n\ndef test_required_result_qubits_linear_only():\n    # linear = [1, 2] -> max bound = 3, min bound = 0\n    # num_qubits_for_max = ceil(log2(4)) = 2, num_qubits_for_min = 0\n    # result = 1 + 2 = 3\n    n = QuadraticFormGate.required_result_qubits([], [1, 2], 0)\n    assert n == 3\n\n\ndef test_required_result_qubits_quadratic_only():\n    quadratic = [[1, 0], [0, 1]]  # x0^2 + x1^2, diag sums to max=2\n    # max bound = 2 -> ceil(log2(3)) = 2 ; min bound = 0 -> 0\n    # result = 1 + 2 = 3\n    n = QuadraticFormGate.required_result_qubits(quadratic, [], 0)\n    assert n == 3\n\n\ndef test_required_result_qubits_mixed_negative_and_positive():\n    quadratic = [[-2, 1], [1, 3]]\n    linear = [-1, 2]\n    offset = 1\n    # negative terms: quadratic entries <0: -2 ; linear entries <0: -1 => bound_min = -3\n    # positive terms: quadratic entries >0: 1+3+1=5; linear >0: 2; offset>0: 1 => bound_max=8\n    n = QuadraticFormGate.required_result_qubits(quadratic, linear, offset)\n    num_qubits_for_min = math.ceil(math.log2(max(3, 1)))  # ceil(log2(3)) = 2\n    num_qubits_for_max = math.ceil(math.log2(8 + 1))  # ceil(log2(9)) = 4\n    expected = 1 + max(num_qubits_for_min, num_qubits_for_max)\n    assert n == expected\n    assert n == 5\n\n\ndef test_required_result_qubits_matches_circuit_wrapper():\n    # QuadraticForm.required_result_qubits should just delegate to the Gate's static method\n    quadratic = [[1, -1], [-1, 2]]\n    linear = [1, -2]\n    offset = 0.5\n    n_gate = QuadraticFormGate.required_result_qubits(quadratic, linear, offset)\n    n_circuit = QuadraticForm.required_result_qubits(quadratic, linear, offset)\n    assert n_gate == n_circuit\n\n\n# --------------------------------------------------------------------------\n# QuadraticFormGate construction and basic attributes\n# --------------------------------------------------------------------------\n\ndef test_gate_default_construction_sizes():\n    quadratic = [[1, 0], [0, -1]]\n    linear = [1, 1]\n    offset = 0\n    gate = QuadraticFormGate(quadratic=quadratic, linear=linear, offset=offset)\n    assert gate.num_input_qubits == 2\n    expected_result_qubits = QuadraticFormGate.required_result_qubits(quadratic, linear, offset)\n    assert gate.num_result_qubits == expected_result_qubits\n    assert gate.num_qubits == 2 + expected_result_qubits\n    assert gate.name == \"QuadraticForm\"\n\n\ndef test_gate_explicit_num_result_qubits_overrides_default():\n    quadratic = [[1, 0], [0, 1]]\n    gate = QuadraticFormGate(num_result_qubits=5, quadratic=quadratic)\n    assert gate.num_result_qubits == 5\n    assert gate.num_input_qubits == 2\n    assert gate.num_qubits == 7\n\n\ndef test_gate_empty_everything_defaults_to_single_input_qubit():\n    gate = QuadraticFormGate()\n    assert gate.num_input_qubits == 1\n    assert gate.num_result_qubits == 1  # all-zero case\n    assert gate.num_qubits == 2\n\n\ndef test_gate_mismatched_quadratic_linear_sizes_raises():\n    with pytest.raises(ValueError):\n        QuadraticFormGate(quadratic=[[1, 0], [0, 1]], linear=[1, 2, 3])\n\n\ndef test_gate_definition_is_built_lazily_and_has_expected_qubit_count():\n    quadratic = [[1, 0], [0, 1]]\n    linear = [1, -1]\n    offset = 1\n    gate = QuadraticFormGate(quadratic=quadratic, linear=linear, offset=offset)\n    defn = gate.definition\n    assert defn.num_qubits == gate.num_qubits\n    assert defn.num_clbits == 0\n\n\n# --------------------------------------------------------------------------\n# QuadraticFormGate.validate_parameter\n# --------------------------------------------------------------------------\n\ndef test_validate_parameter_scalar_numeric_types_accepted():\n    gate = QuadraticFormGate()\n    assert gate.validate_parameter(3) == 3\n    assert gate.validate_parameter(2.5) == 2.5\n    assert gate.validate_parameter(np.int64(4)) == np.int64(4)\n    assert gate.validate_parameter(np.float32(1.5)) == np.float32(1.5)\n\n\ndef test_validate_parameter_parameter_expression_accepted():\n    gate = QuadraticFormGate()\n    theta = Parameter(\"theta\")\n    result = gate.validate_parameter(theta)\n    assert result is theta\n\n\ndef test_validate_parameter_flat_sequence_of_valid_values():\n    gate = QuadraticFormGate()\n    seq = [1, 2.5, 3]\n    result = gate.validate_parameter(seq)\n    assert list(result) == seq\n\n\ndef test_validate_parameter_nested_sequence_of_valid_values():\n    gate = QuadraticFormGate()\n    nested = [[1, 2], [3, 4]]\n    result = gate.validate_parameter(nested)\n    assert result == nested\n\n\ndef test_validate_parameter_nested_sequence_with_invalid_inner_element_raises():\n    gate = QuadraticFormGate()\n    nested = [[1, 2], [3, \"bad\"]]\n    with pytest.raises(CircuitError):\n        gate.validate_parameter(nested)\n\n\ndef test_validate_parameter_invalid_scalar_type_falls_through_to_super():\n    gate = QuadraticFormGate()\n    # A plain string is not a _ValueType and not a Sequence of numbers handled above;\n    # strings ARE Sequences of characters, so they go through the nested-sequence path\n    # and raise CircuitError because characters aren't _ValueType.\n    with pytest.raises(CircuitError):\n        gate.validate_parameter(\"abc\")\n\n\n# --------------------------------------------------------------------------\n# Numerical correctness of QuadraticFormGate via statevector simulation\n# --------------------------------------------------------------------------\n\ndef test_gate_offset_only_positive():\n    _check_quadratic_form_gate_numerically(quadratic=None, linear=None, offset=2)\n\n\ndef test_gate_offset_only_negative():\n    _check_quadratic_form_gate_numerically(quadratic=None, linear=None, offset=-2)\n\n\ndef test_gate_linear_only():\n    linear = [1, 2]\n    _check_quadratic_form_gate_numerically(quadratic=None, linear=linear, offset=0)\n\n\ndef test_gate_linear_with_negative_coefficients():\n    linear = [-1, 2]\n    _check_quadratic_form_gate_numerically(quadratic=None, linear=linear, offset=0)\n\n\ndef test_gate_quadratic_diagonal_only():\n    quadratic = [[1, 0], [0, 1]]\n    _check_quadratic_form_gate_numerically(quadratic=quadratic, linear=None, offset=0)\n\n\ndef test_gate_quadratic_with_cross_terms():\n    # x0*x1 cross term: quadratic[0][1] + quadratic[1][0] combine\n    quadratic = [[0, 1], [1, 0]]\n    _check_quadratic_form_gate_numerically(quadratic=quadratic, linear=None, offset=0)\n\n\ndef test_gate_full_quadratic_linear_offset_combo():\n    quadratic = [[1, -1], [-1, 2]]\n    linear = [1, -2]\n    offset = 1\n    _check_quadratic_form_gate_numerically(quadratic=quadratic, linear=linear, offset=offset)\n\n\ndef test_gate_three_input_variables():\n    quadratic = [[1, 1, 0], [1, -1, 1], [0, 1, 2]]\n    linear = [1, 0, -1]\n    offset = -1\n    _check_quadratic_form_gate_numerically(quadratic=quadratic, linear=linear, offset=offset)\n\n\ndef test_gate_explicit_small_num_result_qubits_wraps_modulo():\n    # Force modular wraparound by giving fewer result qubits than required\n    quadratic = [[3, 0], [0, 3]]  # x0^2*3 + x1^2*3, max value 6 needs >=4 result qubits normally\n    num_result_qubits = 2  # too few -> forces wraparound, test correctness of mod arithmetic\n    _check_quadratic_form_gate_numerically(\n        quadratic=quadratic, linear=None, offset=0, num_result_qubits=num_result_qubits\n    )\n\n\ndef test_gate_all_zero_value_maps_to_zero_result():\n    # With everything zero, Q(x) = 0 for all x -> result register always |0>\n    gate = QuadraticFormGate(quadratic=[[0, 0], [0, 0]], linear=[0, 0], offset=0)\n    num_input_qubits = gate.num_input_qubits\n    num_res = gate.num_result_qubits\n    for x in range(2**num_input_qubits):\n        input_bits = [(x >> i) & 1 for i in range(num_input_qubits)]\n        sv = _simulate_gate_on_basis_state(gate, num_input_qubits, num_res, input_bits)\n        dist = _extract_result_register_distribution(sv, num_input_qubits, num_res, input_bits)\n        assert dist == pytest.approx({0: 1.0}, abs=1e-6)\n\n\n# --------------------------------------------------------------------------\n# Deprecated QuadraticForm circuit: same numerical semantics\n# --------------------------------------------------------------------------\n\ndef _build_quadratic_form_circuit(**kwargs):\n    with warnings.catch_warnings():\n        warnings.simplefilter(\"ignore\", DeprecationWarning)\n        return QuadraticForm(**kwargs)\n\n\ndef test_circuit_matches_gate_numerically_little_endian_default():\n    quadratic = [[1, -1], [-1, 2]]\n    linear = [1, -2]\n    offset = 1\n\n    circuit = _build_quadratic_form_circuit(\n        quadratic=quadratic, linear=linear, offset=offset, little_endian=True\n    )\n    gate_from_circuit = circuit.to_gate()\n\n    num_input_qubits = 2\n    num_result_qubits = QuadraticFormGate.required_result_qubits(quadratic, linear, offset)\n\n    for x in range(2**num_input_qubits):\n        input_bits = [(x >> i) & 1 for i in range(num_input_qubits)]\n        sv = _simulate_gate_on_basis_state(\n            gate_from_circuit, num_input_qubits, num_result_qubits, input_bits\n        )\n        dist = _extract_result_register_distribution(\n            sv, num_input_qubits, num_result_qubits, input_bits\n        )\n        expected_signed = _expected_q_value(\n            input_bits, quadratic, linear, offset, num_result_qubits\n        )\n        expected_unsigned = expected_signed % (2**num_result_qubits)\n\n        assert len(dist) == 1\n        got_unsigned = next(iter(dist.keys()))\n        assert dist[got_unsigned] == pytest.approx(1.0, abs=1e-6)\n        assert got_unsigned == expected_unsigned\n\n\ndef test_circuit_offset_only():\n    circuit = _build_quadratic_form_circuit(quadratic=None, linear=None, offset=3)\n    gate = circuit.to_gate()\n    num_input_qubits = 1\n    num_result_qubits = QuadraticFormGate.required_result_qubits([], [], 3)\n\n    for x in range(2**num_input_qubits):\n        input_bits = [(x >> i) & 1 for i in range(num_input_qubits)]\n        sv = _simulate_gate_on_basis_state(gate, num_input_qubits, num_result_qubits, input_bits)\n        dist = _extract_result_register_distribution(\n            sv, num_input_qubits, num_result_qubits, input_bits\n        )\n        expected_signed = _expected_q_value(input_bits, None, None, 3, num_result_qubits)\n        expected_unsigned = expected_signed % (2**num_result_qubits)\n        assert len(dist) == 1\n        got_unsigned = next(iter(dist.keys()))\n        assert got_unsigned == expected_unsigned\n\n\ndef test_circuit_raises_on_mismatched_quadratic_linear():\n    with pytest.raises(ValueError):\n        _build_quadratic_form_circuit(quadratic=[[1, 0], [0, 1]], linear=[1, 2, 3])\n\n\ndef test_circuit_raises_when_parameterized_without_explicit_result_qubits():\n    theta = Parameter(\"theta\")\n    with pytest.raises(ValueError):\n        _build_quadratic_form_circuit(linear=[theta, 1], offset=0)\n\n\ndef test_circuit_parameterized_allowed_with_explicit_num_result_qubits():\n    theta = Parameter(\"theta\")\n    # Should not raise since num_result_qubits is explicitly given\n    circuit = _build_quadratic_form_circuit(\n        num_result_qubits=3, linear=[theta, 1], offset=0\n    )\n    assert circuit.num_qubits == 2 + 3\n    # Bind the parameter and verify numerical behavior matches unparameterized case\n    bound = circuit.assign_parameters({theta: 1.0})\n    gate = bound.to_gate()\n    num_input_qubits = 2\n    num_result_qubits = 3\n    for x in range(2**num_input_qubits):\n        input_bits = [(x >> i) & 1 for i in range(num_input_qubits)]\n        sv = _simulate_gate_on_basis_state(gate, num_input_qubits, num_result_qubits, input_bits)\n        dist = _extract_result_register_distribution(\n            sv, num_input_qubits, num_result_qubits, input_bits\n        )\n        expected_signed = _expected_q_value(\n            input_bits, None, [1.0, 1.0], 0, num_result_qubits\n        )\n        expected_unsigned = expected_signed % (2**num_result_qubits)\n        assert len(dist) == 1\n        got_unsigned = next(iter(dist.keys()))\n        assert got_unsigned == expected_unsigned\n\n\ndef test_circuit_emits_deprecation_warning():\n    with pytest.warns(DeprecationWarning):\n        QuadraticForm(quadratic=[[1, 0], [0, 1]], linear=[1, 1], offset=0)\n\n\ndef test_circuit_has_expected_registers_and_name():\n    circuit = _build_quadratic_form_circuit(quadratic=[[1, 0], [0, 1]], linear=[1, 1], offset=0)\n    assert circuit.name == \"Q(x)\"\n    assert len(circuit.qregs) == 2\n    num_result_qubits = QuadraticFormGate.required_result_qubits([[1, 0], [0, 1]], [1, 1], 0)\n    assert circuit.qregs[0].size == 2  # input register\n    assert circuit.qregs[1].size == num_result_qubits  # result register\n\n\n# --------------------------------------------------------------------------\n# Structural property: full unitary on gate must be unitary (norm-preserving)\n# --------------------------------------------------------------------------\n\ndef test_gate_unitary_preserves_norm_on_superposition_input():\n    from qiskit import QuantumCircuit\n\n    quadratic = [[1, 0], [0, -1]]\n    linear = [1, 0]\n    offset = 0\n    gate = QuadraticFormGate(quadratic=quadratic, linear=linear, offset=offset)\n    num_input_qubits = gate.num_input_qubits\n    num_res = gate.num_result_qubits\n    total_qubits = num_input_qubits + num_res\n\n    qc = QuantumCircuit(total_qubits)\n    # put input qubits into uniform superposition\n    for i in range(num_input_qubits):\n        qc.h(i)\n    qc.append(gate, range(total_qubits))\n    sv = Statevector.from_instruction(qc)\n\n    # Norm conservation (unitarity)\n    norm = np.sum(np.abs(sv.data) ** 2)\n    assert norm == pytest.approx(1.0, abs=1e-8)\n\n    # Each input branch should still have probability 1/2^num_input_qubits total\n    # when marginalizing result qubits, since the gate doesn't change input-register amplitude.\n    probs = sv.probabilities_dict()\n    input_marginal = {}\n    for bitstring, p in probs.items():\n        bits = [int(c) for c in bitstring[::-1]]\n        input_part = tuple(bits[:num_input_qubits])\n        input_marginal[input_part] = input_marginal.get(input_part, 0) + p\n\n    expected_each = 1.0 / (2**num_input_qubits)\n    for input_state, total_p in input_marginal.items():\n        assert total_p == pytest.approx(expected_each, abs=1e-6)\n    assert len(input_marginal) == 2**num_input_qubits"
+    ],
+    "covered_lines": [
+      15,
+      18,
+      19,
+      21,
+      23,
+      24,
+      25,
+      27,
+      30,
+      74,
+      97,
+      98,
+      99,
+      102,
+      103,
+      105,
+      106,
+      108,
+      111,
+      114,
+      121,
+      125,
+      127,
+      128,
+      129,
+      132,
+      133,
+      135,
+      136,
+      138,
+      141,
+      143,
+      144,
+      147,
+      148,
+      149,
+      153,
+      154,
+      155,
+      156,
+      157,
+      158,
+      161,
+      162,
+      163,
+      164,
+      165,
+      166,
+      167,
+      170,
+      171,
+      173,
+      174,
+      177,
+      193,
+      196,
+      235,
+      244,
+      245,
+      246,
+      249,
+      250,
+      252,
+      253,
+      255,
+      256,
+      258,
+      261,
+      262,
+      264,
+      265,
+      266,
+      267,
+      269,
+      270,
+      273,
+      290,
+      291,
+      292,
+      293,
+      294,
+      295,
+      296,
+      300,
+      301,
+      302,
+      304,
+      306,
+      307,
+      308,
+      310,
+      311,
+      312,
+      313,
+      314,
+      315,
+      319,
+      323,
+      324,
+      326,
+      327,
+      328,
+      331,
+      332,
+      334,
+      335,
+      337,
+      340,
+      341,
+      344,
+      345,
+      346,
+      350,
+      351,
+      352,
+      353,
+      354,
+      355,
+      358,
+      359,
+      360,
+      361,
+      362,
+      363,
+      364,
+      367,
+      368,
+      370
+    ],
+    "fp_cache": {
+      "QuadraticFormGate._define": [
+        {
+          "args": [
+            {
+              "type": "QuadraticFormGate",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "QuadraticFormGate(Instruction(name='QuadraticForm', num_qubits=6, num_clbits=0, params=[)"
+            }
+          ],
+          "return": {
+            "type": "NoneType",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "None"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "QuadraticFormGate",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "QuadraticFormGate(Instruction(name='QuadraticForm', num_qubits=4, num_clbits=0, params=[)"
+            }
+          ],
+          "return": {
+            "type": "NoneType",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "None"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "QuadraticFormGate",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "QuadraticFormGate(Instruction(name='QuadraticForm', num_qubits=4, num_clbits=0, params=[)"
+            }
+          ],
+          "return": {
+            "type": "NoneType",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "None"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "QuadraticFormGate",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "QuadraticFormGate(Instruction(name='QuadraticForm', num_qubits=3, num_clbits=0, params=[)"
+            }
+          ],
+          "return": {
+            "type": "NoneType",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "None"
+          }
+        }
+      ],
+      "QuadraticFormGate.validate_parameter": [
+        {
+          "args": [
+            {
+              "type": "QuadraticFormGate",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "QuadraticFormGate(Instruction(name='QuadraticForm', num_qubits=2, num_clbits=0, params=[)"
+            },
+            {
+              "type": "int",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "3"
+            }
+          ],
+          "return": {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "3"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "QuadraticFormGate",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "QuadraticFormGate(Instruction(name='QuadraticForm', num_qubits=2, num_clbits=0, params=[)"
+            },
+            {
+              "type": "float",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "2.5"
+            }
+          ],
+          "return": {
+            "type": "float",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "2.5"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "QuadraticFormGate",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "QuadraticFormGate(Instruction(name='QuadraticForm', num_qubits=2, num_clbits=0, params=[)"
+            },
+            {
+              "type": "int64",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "int64(np.int64(4))"
+            }
+          ],
+          "return": {
+            "type": "int64",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "int64(np.int64(4))"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "QuadraticFormGate",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "QuadraticFormGate(Instruction(name='QuadraticForm', num_qubits=2, num_clbits=0, params=[)"
+            },
+            {
+              "type": "float32",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "float32(np.float32(1.5))"
+            }
+          ],
+          "return": {
+            "type": "float32",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "float32(np.float32(1.5))"
+          }
+        }
+      ]
+    },
+    "exc_cache": {
+      "QuadraticFormGate.validate_parameter": [
+        {
+          "exc_type": "CircuitError",
+          "msg": "\"Invalid parameter type <class 'list'> for QuadraticFormGate\"",
+          "args": [
+            "QuadraticFormGate(Instruction(name='QuadraticForm', num_qubits=2, num_clbits=0, params=[)",
+            "list(len=2, [list(len=2, [1, 2]), list(len=2, [3, 'bad'])])"
+          ]
+        },
+        {
+          "exc_type": "CircuitError",
+          "msg": "\"Invalid parameter type <class 'str'> for QuadraticFormGate\"",
+          "args": [
+            "QuadraticFormGate(Instruction(name='QuadraticForm', num_qubits=2, num_clbits=0, params=[)",
+            "'abc'"
+          ]
+        }
+      ]
+    },
+    "base_meta": {
+      "profile": "claude",
+      "family": "Claude",
+      "protocol": "messages",
+      "endpoint_url": "https://drc.totokens.cc/v1/messages",
+      "requested_model": "claude-sonnet-5",
+      "api_calls": 1,
+      "max_calls": 8,
+      "input_tokens": 9798,
+      "output_tokens": 5298,
+      "reasoning_tokens": 0,
+      "cached_tokens": 0,
+      "cache_write_tokens": 0,
+      "total_tokens": 15096,
+      "base_tokens": 15096,
+      "p3_tokens": 0,
+      "p3_input_tokens": 0,
+      "p3_output_tokens": 0,
+      "p3_reasoning_tokens": 0,
+      "p3_cached_tokens": 0,
+      "llm_error_count": 0,
+      "llm_errors": [],
+      "length_truncations": 0,
+      "finish_reasons": [
+        "end_turn"
+      ],
+      "temperature_echoes": [],
+      "reasoning_echo_sample": null,
+      "call_records": [
+        {
+          "call_idx": 1,
+          "timestamp": "2026-12-24T04:18:41",
+          "returned_model": "claude-sonnet-5",
+          "finish_reason": "end_turn",
+          "truncated": false,
+          "input_tokens": 9798,
+          "output_tokens": 5298,
+          "reasoning_tokens": 0,
+          "cached_tokens": 0,
+          "cache_write_tokens": 0,
+          "temperature_echo": null,
+          "reasoning_echo": null,
+          "wall_sec": 69.85,
+          "retries": 0
+        }
+      ],
+      "gen_wall_sec": 97.74,
+      "base_wall_sec": 97.74,
+      "p3_wall_sec": 0.0,
+      "diag_probe_wall_sec": 0.0,
+      "returned_models": [
+        "claude-sonnet-5"
+      ],
+      "token_usage_complete": true,
+      "infra_retry_count": 0,
+      "shared_base": "claude/qiskit.circuit.library.arithmetic.quadratic_form/seed42"
+    }
+  },
+  "sha256": "f50945e5f68edc359cb19ea11d9ebe4fb1445262baed1fb3ef6b3ac3f91cf78e"
+}

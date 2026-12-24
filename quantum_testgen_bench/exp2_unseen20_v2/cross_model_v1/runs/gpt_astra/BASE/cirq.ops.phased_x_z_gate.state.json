@@ -1,0 +1,2893 @@
+{
+  "module_import": "cirq.ops.phased_x_z_gate",
+  "base_code": "# === Segment 0 ===\nimport itertools\nimport json\nfrom fractions import Fraction\nimport cirq\nimport numpy as np\nimport pytest\nimport sympy\nfrom cirq.ops.phased_x_z_gate import PhasedXZGate, _canonical_xza_mod_2, _clifford_as_phasedzx_params\nATOL = 1e-12\nPAULIS = {'I': np.eye(2, dtype=complex), 'X': np.array([[0, 1], [1, 0]], dtype=complex), 'Y': np.array([[0, -1j], [1j, 0]], dtype=complex), 'Z': np.array([[1, 0], [0, -1]], dtype=complex)}\nNUMERIC_CASES = [(0.0, 0.0, 0.375), (0.0, -0.625, 1.125), (0.5, 0.25, -0.375), (-0.5, -0.25, 0.625), (1.5, -0.375, 0.125), (-1.5, 0.625, -1.25), (1.0, 0.75, -0.125), (2.0, -1.25, 0.375), (0.317, -0.829, 0.271), (-2.375, 3.125, -4.625)]\nCANONICAL_CASES = [((0.0, 3.5, 0.375), (0.0, -0.5, 0.0)), ((2.0, -3.0, 17.0), (0.0, 1.0, 0.0)), ((-0.25, 0.5, 0.125), (0.25, 0.5, -0.875)), ((1.75, 0.5, -0.25), (0.25, 0.5, 0.75)), ((4.25, 2.5, 4.75), (0.25, 0.5, 0.75)), ((-1.0, 0.5, 0.125), (1.0, 0.0, -0.625)), ((1.0, 0.5, 0.125), (1.0, 0.0, 0.375)), ((1.0, 0.0, 1.25), (1.0, 0.0, -0.75)), ((0.5, -1.0, -1.0), (0.5, 1.0, 1.0)), ((0.5, 1.25, 1.75), (0.5, -0.75, -0.25)), ((-2.5, -4.25, -2.25), (0.5, -0.25, 0.75))]\n\ndef _gate(x, z, a):\n    return PhasedXZGate(x_exponent=x, z_exponent=z, axis_phase_exponent=a)\n\ndef _fields(gate):\n    return (gate.x_exponent, gate.z_exponent, gate.axis_phase_exponent)\n\ndef _z_matrix(exponent):\n    return np.diag([1.0, np.exp(1j * np.pi * exponent)])\n\ndef _reference_unitary(x, z, a):\n    phase = np.exp(1j * np.pi * x)\n    x_power = ((1 + phase) * PAULIS['I'] + (1 - phase) * PAULIS['X']) / 2\n    return _z_matrix(a + z) @ x_power @ _z_matrix(-a)\n\ndef _assert_up_to_global_phase(actual, expected, atol=ATOL):\n    actual = np.asarray(actual, dtype=complex)\n    expected = np.asarray(expected, dtype=complex)\n    assert actual.shape == expected.shape\n    phase = np.vdot(expected, actual) / np.vdot(expected, expected)\n    assert abs(phase) == pytest.approx(1.0, abs=atol, rel=0)\n    np.testing.assert_allclose(actual, phase * expected, atol=atol, rtol=0)\n\ndef test_constructor_properties_qubit_shape_and_read_only_properties_s0_1():\n    gate = _gate(-2.375, 3.125, -4.625)\n    assert _fields(gate) == (-2.375, 3.125, -4.625)\n    assert cirq.num_qubits(gate) == 1\n    assert cirq.qid_shape(gate) == (2,)\n    assert cirq.parameter_names(gate) == set()\n    assert not cirq.is_parameterized(gate)\n    q = cirq.LineQubit(0)\n    operation = gate.on(q)\n    assert operation.qubits == (q,)\n    assert operation.gate is gate\n    for name in ('x_exponent', 'z_exponent', 'axis_phase_exponent'):\n        with pytest.raises(AttributeError):\n            setattr(gate, name, 0.0)\n    x, z, a = sympy.symbols('x z a')\n    symbolic = _gate(2 * x + z, z - a, a / 2)\n    assert _fields(symbolic) == (2 * x + z, z - a, a / 2)\n    assert cirq.parameter_names(symbolic) == {'x', 'z', 'a'}\n\ndef test_constructor_requires_all_keyword_arguments_s0_2():\n    with pytest.raises(TypeError):\n        PhasedXZGate(0.1, 0.2, 0.3)\n    kwargs = {'x_exponent': 0.1, 'z_exponent': 0.2, 'axis_phase_exponent': 0.3}\n    for missing in kwargs:\n        with pytest.raises(TypeError):\n            PhasedXZGate(**{k: v for k, v in kwargs.items() if k != missing})\n    with pytest.raises(TypeError):\n        PhasedXZGate(**kwargs, unexpected=1)\n\ndef test_operation_rejects_wrong_qubit_count_and_dimension_s0_3():\n    gate = _gate(0.375, -0.25, 0.125)\n    q0, q1 = cirq.LineQubit.range(2)\n    with pytest.raises(ValueError):\n        gate.on()\n    with pytest.raises(ValueError):\n        gate.on(q0, q1)\n    with pytest.raises(ValueError):\n        gate.on(cirq.LineQid(0, dimension=3))\n\n@pytest.mark.parametrize('x,z,a', NUMERIC_CASES)\ndef test_unitary_matches_independent_reference_and_preserves_inner_products_s0_4(x, z, a):\n    gate = _gate(x, z, a)\n    actual = cirq.unitary(gate)\n    expected = _reference_unitary(x, z, a)\n    assert cirq.has_unitary(gate)\n    np.testing.assert_allclose(actual, expected, atol=ATOL, rtol=0)\n    np.testing.assert_allclose(actual.conj().T @ actual, PAULIS['I'], atol=ATOL, rtol=0)\n    assert np.linalg.det(actual) == pytest.approx(np.exp(1j * np.pi * (x + z)), abs=ATOL, rel=0)\n    rng = np.random.default_rng(42)\n    states = rng.normal(size=(2, 3)) + 1j * rng.normal(size=(2, 3))\n    states /= np.linalg.norm(states, axis=0)\n    evolved = actual @ states\n    np.testing.assert_allclose(evolved, expected @ states, atol=ATOL, rtol=0)\n    np.testing.assert_allclose(np.sum(np.abs(evolved) ** 2, axis=0), np.ones(3), atol=ATOL, rtol=0)\n    np.testing.assert_allclose(evolved.conj().T @ evolved, states.conj().T @ states, atol=ATOL, rtol=0)\n\n@pytest.mark.parametrize('x', [0.5, 1.5, -0.5, -1.5, 2.5, -2.5])\ndef test_half_integer_x_unitaries_have_exact_entries_s0_5(x):\n    diagonal = 0.5 + (0.5j if x % 2 == 0.5 else -0.5j)\n    off_diagonal = diagonal.conjugate()\n    expected = np.array([[diagonal, off_diagonal], [off_diagonal, diagonal]])\n    np.testing.assert_array_equal(cirq.unitary(_gate(x, 0, 0)), expected)\n\n@pytest.mark.parametrize('parameters,expected', [((0.0, 0.0, 0.375), PAULIS['I']), ((1.0, 0.0, 0.0), PAULIS['X']), ((1.0, 0.0, 0.5), PAULIS['Y']), ((0.0, 1.0, -0.625), PAULIS['Z']), ((0.0, 0.5, 0.375), np.diag([1, 1j]))])\ndef test_known_gates_have_correct_global_phase_s0_6(parameters, expected):\n    np.testing.assert_allclose(cirq.unitary(_gate(*parameters)), expected, atol=ATOL, rtol=0)\n\n@pytest.mark.parametrize('axis', [0, 1, 2])\n@pytest.mark.parametrize('parameters', [(0.5, -0.25, 0.375), (0.317, 0.829, -0.271)])\ndef test_apply_unitary_on_each_axis_of_general_three_qubit_state_s0_7(axis, parameters):\n    rng = np.random.default_rng(42)\n    state = rng.normal(size=8) + 1j * rng.normal(size=8)\n    state /= np.linalg.norm(state)\n    original = state.copy()\n    local = _reference_unitary(*parameters)\n    full_matrix = np.kron(np.eye(2 ** axis), np.kron(local, np.eye(2 ** (2 - axis))))\n    expected = full_matrix @ state\n    tensor = state.reshape(2, 2, 2).copy()\n    result = cirq.apply_unitary(_gate(*parameters), cirq.ApplyUnitaryArgs(target_tensor=tensor, available_buffer=np.empty_like(tensor), axes=(axis,)))\n    np.testing.assert_allclose(result.reshape(8), expected, atol=ATOL, rtol=0)\n    assert np.vdot(result.reshape(8), result.reshape(8)) == pytest.approx(1, abs=ATOL, rel=0)\n    np.testing.assert_array_equal(state, original)\n\n@pytest.mark.parametrize('field', ['x_exponent', 'z_exponent', 'axis_phase_exponent'])\ndef test_parameterized_gate_reports_missing_numeric_protocols_s0_8(field):\n    t = sympy.Symbol('t')\n    kwargs = {'x_exponent': 0.375, 'z_exponent': -0.25, 'axis_phase_exponent': 0.125}\n    kwargs[field] = t + 2\n    gate = PhasedXZGate(**kwargs)\n    assert cirq.is_parameterized(gate)\n    assert cirq.parameter_names(gate) == {'t'}\n    assert not cirq.has_unitary(gate)\n    assert gate._unitary_() is None\n    assert cirq.unitary(gate, default=None) is None\n    with pytest.raises(TypeError):\n        cirq.unitary(gate)\n    assert gate._pauli_expansion_() is NotImplemented\n    assert cirq.pauli_expansion(gate, default=None) is None\n    assert not cirq.has_stabilizer_effect(gate)\n    assert gate.canonical_clifford() is None\n\n@pytest.mark.parametrize('parameters', [(0.317, -0.829, 0.271), (0.0, 0.5, -0.25), (sympy.Symbol('x'), 2 * sympy.Symbol('z'), sympy.Symbol('a') + sympy.Rational(1, 4))])\ndef test_decomposition_has_exact_order_exponents_and_unitary_s0_9(parameters):\n    x, z, a = parameters\n    q = cirq.LineQubit(0)\n    gate = _gate(x, z, a)\n    operations = cirq.decompose_once(gate.on(q))\n    assert operations == [cirq.Z(q) ** (-a), cirq.X(q) ** x, cirq.Z(q) ** (a + z)]\n    assert [op.qubits for op in operations] == [(q,), (q,), (q,)]\n    assert [op.gate.exponent for op in operations] == [-a, x, a + z]\n    resolver = {'x': 0.375, 'z': -0.125, 'a': 0.625}\n    resolved_gate = cirq.resolve_parameters(gate, resolver)\n    resolved_circuit = cirq.resolve_parameters(cirq.Circuit(operations), resolver)\n    np.testing.assert_allclose(cirq.unitary(resolved_circuit), _reference_unitary(*_fields(resolved_gate)), atol=ATOL, rtol=0)\n\n@pytest.mark.parametrize('x,z,a', NUMERIC_CASES)\ndef test_inverse_and_identity_power_s0_10(x, z, a):\n    gate = _gate(x, z, a)\n    assert gate ** 1 is gate\n    assert gate ** 1.0 is gate\n    inverse = gate ** (-1)\n    assert _fields(inverse) == (-x, -z, a + z)\n    assert cirq.inverse(gate) == inverse\n    unitary = _reference_unitary(x, z, a)\n    np.testing.assert_allclose(cirq.unitary(inverse), unitary.conj().T, atol=ATOL, rtol=0)\n    np.testing.assert_allclose(cirq.unitary(inverse) @ unitary, PAULIS['I'], atol=ATOL, rtol=0)\n    np.testing.assert_allclose(_fields(inverse ** (-1)), _fields(gate), atol=ATOL, rtol=0)\n\ndef test_symbolic_inverse_resolves_to_conjugate_transpose_s0_11():\n    x, z, a = sympy.symbols('x z a')\n    gate = _gate(x, z, a)\n    inverse = gate ** (-1)\n    assert _fields(inverse) == (-x, -z, z + a)\n    assert inverse ** (-1) == gate\n    assert cirq.parameter_names(inverse) == {'x', 'z', 'a'}\n    resolver = {'x': 0.317, 'z': -0.829, 'a': 0.271}\n    np.testing.assert_allclose(cirq.unitary(cirq.resolve_parameters(inverse, resolver)), _reference_unitary(0.317, -0.829, 0.271).conj().T, atol=ATOL, rtol=0)\n\n@pytest.mark.parametrize('exponent', [-2, 0, 0.5, 2])\ndef test_unsupported_powers_return_not_implemented_and_raise_s0_12(exponent):\n    gate = _gate(0.375, -0.25, 0.125)\n    assert gate.__pow__(exponent) is NotImplemented\n    with pytest.raises(TypeError):\n        _ = gate ** exponent\n\n@pytest.mark.parametrize('z0,y,z1', [(0, 0, 0), (0.2, 0.37, -0.8), (-1.25, 1.5, 2.75), (0.5, -0.25, -0.5)])\ndef test_zyz_constructors_match_time_order_and_angle_units_s0_13(z0, y, z1):\n    from_exponents = PhasedXZGate.from_zyz_exponents(z0=z0, y=y, z1=z1)\n    from_angles = PhasedXZGate.from_zyz_angles(z0 * np.pi, y * np.pi, z1 * np.pi)\n    expected_fields = (y, z0 + z1, 0.5 - z0)\n    np.testing.assert_allclose(_fields(from_exponents), expected_fields, atol=ATOL, rtol=0)\n    np.testing.assert_allclose(_fields(from_angles), expected_fields, atol=ATOL, rtol=0)\n    phase = np.exp(1j * np.pi * y)\n    y_power = ((1 + phase) * PAULIS['I'] + (1 - phase) * PAULIS['Y']) / 2\n    expected = _z_matrix(z1) @ y_power @ _z_matrix(z0)\n    for gate in (from_exponents, from_angles):\n        np.testing.assert_allclose(cirq.unitary(gate), expected, atol=ATOL, rtol=0)\n\ndef test_from_zyz_exponents_preserves_symbolic_expressions_s0_14():\n    z0, y, z1 = sympy.symbols('z0 y z1')\n    gate = PhasedXZGate.from_zyz_exponents(z0=z0, y=y, z1=z1)\n    assert _fields(gate) == (y, z0 + z1, 0.5 - z0)\n    assert cirq.parameter_names(gate) == {'z0', 'y', 'z1'}\n    resolved = cirq.resolve_parameters(gate, {'z0': 0.25, 'y': -0.375, 'z1': 0.625})\n    np.testing.assert_allclose(cirq.unitary(resolved), _reference_unitary(-0.375, 0.875, 0.25), atol=ATOL, rtol=0)\n\ndef test_from_matrix_reconstructs_known_and_general_complex_unitaries_s0_15():\n    matrices = [PAULIS['I'], PAULIS['X'], PAULIS['Y'], PAULIS['Z'], np.array([[1, 1], [1, -1]], dtype=complex) / np.sqrt(2), np.diag([1, 1j]), np.diag([1, np.exp(1j * np.pi / 4)])]\n    rng = np.random.default_rng(42)\n    for _ in range(6):\n        raw = rng.normal(size=(2, 2)) + 1j * rng.normal(size=(2, 2))\n        unitary, _ = np.linalg.qr(raw)\n        matrices.append(unitary)\n    for matrix, phase in itertools.product(matrices, [1, np.exp(0.713j)]):\n        supplied = phase * matrix\n        original = supplied.copy()\n        gate = PhasedXZGate.from_matrix(supplied)\n        np.testing.assert_array_equal(supplied, original)\n        _assert_up_to_global_phase(cirq.unitary(gate), supplied)\n        np.testing.assert_allclose(cirq.unitary(gate).conj().T @ cirq.unitary(gate), PAULIS['I'], atol=ATOL, rtol=0)\n        x, z, a = _fields(gate)\n        assert 0 <= x <= 1\n        assert -1 < z <= 1\n        assert -1 < a <= 1\n        if x == 0:\n            assert a == 0\n        if x == 1:\n            assert z == 0\n        np.testing.assert_allclose(_fields(gate._canonical()), (x, z, a), atol=ATOL, rtol=0)\n\n@pytest.mark.parametrize('parameters,expected', CANONICAL_CASES)\ndef test_canonicalization_equality_hash_and_modulo_two_helper_s0_16(parameters, expected):\n    gate = _gate(*parameters)\n    canonical = gate._canonical()\n    expected_gate = _gate(*expected)\n    assert _fields(canonical) == expected\n    assert _fields(canonical._canonical()) == expected\n    assert gate == canonical == expected_gate\n    assert hash(gate) == hash(canonical) == hash(expected_gate)\n    assert len({gate, canonical, expected_gate}) == 1\n    assert cirq.approx_eq(gate, expected_gate, atol=ATOL)\n    _assert_up_to_global_phase(_reference_unitary(*parameters), _reference_unitary(*expected))\n    expected_mod_two = (expected[0], expected[1] % 2, expected[2] % 2)\n    actual_mod_two = _canonical_xza_mod_2(*parameters)\n    assert actual_mod_two == expected_mod_two\n    assert _canonical_xza_mod_2(*actual_mod_two) == expected_mod_two\n    assert 0 <= actual_mod_two[0] <= 1\n    assert 0 <= actual_mod_two[1] < 2\n    assert 0 <= actual_mod_two[2] < 2\n\ndef test_symbolic_canonicalization_branches_without_numeric_coercion_s0_17():\n    x, z, a = sympy.symbols('x z a')\n    cases = [((x, z, a), (x, z, a)), ((0, z, a), (0, z, 0)), ((1, z, a), (1, 0, a + z / 2)), ((x, 3, -3), (x, 1, 1)), ((-0.5, z, a), (0.5, z, a + 1))]\n    resolver = {'x': 0.375, 'z': -0.625, 'a': 0.125}\n    for parameters, expected in cases:\n        gate = _gate(*parameters)\n        canonical = gate._canonical()\n        assert _fields(canonical) == expected\n        _assert_up_to_global_phase(cirq.unitary(cirq.resolve_parameters(gate, resolver)), cirq.unitary(cirq.resolve_parameters(canonical, resolver)))\n\ndef test_parameterized_equality_uses_raw_expressions_s0_18():\n    t = sympy.Symbol('t')\n    gate = _gate(t, 0.5, 0.125)\n    identical = _gate(t, 0.5, 0.125)\n    assert gate == identical\n    assert hash(gate) == hash(identical)\n    assert cirq.approx_eq(gate, identical, atol=ATOL)\n    assert gate != _gate(t + 2, 0.5, 0.125)\n    assert gate != _gate(t, 2.5, 0.125)\n    assert gate != _gate(t, 0.5, 2.125)\n    assert gate != cirq.X\n    assert gate != object()\n    assert _gate(0, t, sympy.Symbol('a')) != _gate(0, t, 0)\n\ndef test_approximate_equality_tolerance_and_periodic_boundaries_s0_19():\n    base = _gate(0.375, 0.25, -0.125)\n    nearby = _gate(0.375 + 2e-09, 0.25 - 2e-09, -0.125 + 2e-09)\n    assert base != nearby\n    assert cirq.approx_eq(base, nearby, atol=1e-08)\n    assert not cirq.approx_eq(base, nearby, atol=1e-11)\n    assert not cirq.approx_eq(base, _gate(0.5, 0.25, -0.125), atol=0.001)\n    for index in (1, 2):\n        left = [0.375, 0.25, 0.125]\n        right = left.copy()\n        left[index] = 1 - 1e-09\n        right[index] = -1 + 1e-09\n        assert _gate(*left) != _gate(*right)\n        assert cirq.approx_eq(_gate(*left), _gate(*right), atol=3e-09)\n        assert not cirq.approx_eq(_gate(*left), _gate(*right), atol=1e-10)\n\n@pytest.mark.parametrize('replacement', [-0.625, sympy.Symbol('z') + sympy.Rational(1, 4)])\ndef test_with_z_exponent_preserves_other_fields_and_original_s0_20(replacement):\n    original = _gate(0.375, 0.125, -0.25)\n    modified = original.with_z_exponent(replacement)\n    assert modified is not original\n    assert _fields(original) == (0.375, 0.125, -0.25)\n    assert _fields(modified) == (0.375, replacement, -0.25)\n    resolved = cirq.resolve_parameters(modified, {'z': 0.5})\n    expected_z = -0.625 if replacement == -0.625 else 0.75\n    np.testing.assert_allclose(cirq.unitary(resolved), _reference_unitary(0.375, expected_z, -0.25), atol=ATOL, rtol=0)\n\ndef test_parameter_resolution_full_and_partial_expressions_s0_21():\n    t, u, v = sympy.symbols('t u v')\n    gate = _gate(2 * t + u, t - u / 2, v + sympy.Rational(1, 4))\n    original_fields = _fields(gate)\n    assert cirq.parameter_names(gate) == {'t', 'u', 'v'}\n    partial = cirq.resolve_parameters(gate, {'t': 0.125})\n    assert cirq.parameter_names(partial) == {'u', 'v'}\n    expected_partial = (u + sympy.Rational(1, 4), sympy.Rational(1, 8) - u / 2, v + sympy.Rational(1, 4))\n    for actual, expected in zip(_fields(partial), expected_partial):\n        assert sympy.simplify(actual - expected).equals(0)\n    resolved = cirq.resolve_parameters(gate, {'t': 0.125, 'u': 0.5, 'v': -0.75})\n    assert _fields(resolved) == (0.75, -0.125, -0.5)\n    assert cirq.parameter_names(resolved) == set()\n    assert not cirq.is_parameterized(resolved)\n    np.testing.assert_allclose(cirq.unitary(resolved), _reference_unitary(0.75, -0.125, -0.5), atol=ATOL, rtol=0)\n    assert _fields(gate) == original_fields\n\ndef test_recursive_and_single_step_parameter_resolution_s0_22():\n    t, u, v = sympy.symbols('t u v')\n    gate = _gate(t, u, v)\n    resolver = cirq.ParamResolver({'t': u, 'u': v, 'v': 0.25})\n    once = cirq.resolve_parameters(gate, resolver, recursive=False)\n    recursive = cirq.resolve_parameters(gate, resolver, recursive=True)\n    assert _fields(once) == (u, v, 0.25)\n    assert cirq.parameter_names(once) == {'u', 'v'}\n    assert _fields(recursive) == (0.25, 0.25, 0.25)\n    assert cirq.parameter_names(recursive) == set()\n    np.testing.assert_allclose(cirq.unitary(recursive), _reference_unitary(0.25, 0.25, 0.25), atol=ATOL, rtol=0)\n\ndef test_resolution_converts_non_float_real_numbers_to_floats_s0_23():\n    x, z, a = sympy.symbols('x z a')\n    resolved = cirq.resolve_parameters(_gate(x, z, a), {'x': np.int64(2), 'z': -1, 'a': Fraction(3, 4)})\n    assert _fields(resolved) == (2.0, -1.0, 0.75)\n    assert all((isinstance(value, float) for value in _fields(resolved)))\n    np.testing.assert_allclose(cirq.unitary(resolved), _reference_unitary(2.0, -1.0, 0.75), atol=ATOL, rtol=0)\n\n@pytest.mark.parametrize('field', ['x_exponent', 'z_exponent', 'axis_phase_exponent'])\n@pytest.mark.parametrize('value', [0.25 + 0.5j, np.complex128(-0.375j)])\ndef test_resolution_rejects_complex_exponents_in_every_field_s0_24(field, value):\n    t = sympy.Symbol('t')\n    kwargs = {'x_exponent': 0.375, 'z_exponent': -0.25, 'axis_phase_exponent': 0.125}\n    kwargs[field] = t\n    gate = PhasedXZGate(**kwargs)\n    with pytest.raises(ValueError, match='Complex exponent .*not allowed'):\n        cirq.resolve_parameters(gate, {'t': value})\n    assert getattr(gate, field) == t\n    assert cirq.parameter_names(gate) == {'t'}\n\n@pytest.mark.parametrize('turns', [0.0, 0.125, -0.37, 1.25])\ndef test_phase_by_matches_z_conjugation_s0_25(turns):\n    gate = _gate(0.317, -0.829, 0.271)\n    phased = cirq.phase_by(gate, turns, 0)\n    assert _fields(phased) == (0.317, -0.829, 0.271 + 2 * turns)\n    expected = _z_matrix(2 * turns) @ _reference_unitary(0.317, -0.829, 0.271) @ _z_matrix(-2 * turns)\n    np.testing.assert_allclose(cirq.unitary(phased), expected, atol=ATOL, rtol=0)\n    np.testing.assert_allclose(_fields(cirq.phase_by(phased, -turns, 0)), _fields(gate), atol=ATOL, rtol=0)\n    assert _fields(gate) == (0.317, -0.829, 0.271)\n\ndef test_symbolic_phase_by_and_invalid_qubit_index_s0_26():\n    x, z, a, t = sympy.symbols('x z a t')\n    gate = _gate(x, z, a)\n    phased = cirq.phase_by(gate, t, 0)\n    assert _fields(phased) == (x, z, a + 2 * t)\n    assert cirq.parameter_names(phased) == {'x', 'z', 'a', 't'}\n    for invalid_index in (-1, 1, 2):\n        with pytest.raises(AssertionError):\n            gate._phase_by_(0.125, invalid_index)\n\n@pytest.mark.parametrize('x,z,a', NUMERIC_CASES)\ndef test_pauli_expansion_matches_trace_coefficients_and_reconstructs_unitary_s0_27(x, z, a):\n    gate = _gate(x, z, a)\n    expansion = cirq.pauli_expansion(gate)\n    expected = _reference_unitary(x, z, a)\n    assert set(expansion).issubset(PAULIS)\n    reconstructed = np.zeros((2, 2), dtype=complex)\n    squared_coefficients = 0.0\n    for name, pauli in PAULIS.items():\n        coefficient = expansion.get(name, 0)\n        expected_coefficient = np.trace(pauli.conj().T @ expected) / 2\n        assert coefficient == pytest.approx(expected_coefficient, abs=ATOL, rel=0)\n        reconstructed += coefficient * pauli\n        squared_coefficients += abs(coefficient) ** 2\n    np.testing.assert_allclose(reconstructed, expected, atol=ATOL, rtol=0)\n    assert squared_coefficients == pytest.approx(1.0, abs=ATOL, rel=0)\n\ndef test_numeric_repr_str_and_diagram_information_s0_28():\n    gate = _gate(-0.5, 0.25, 0.125)\n    expected_symbol = 'PhXZ(a=0.125,x=-0.5,z=0.25)'\n    expected_repr = 'cirq.PhasedXZGate(axis_phase_exponent=0.125, x_exponent=-0.5, z_exponent=0.25)'\n    assert str(gate) == expected_symbol\n    assert repr(gate) == expected_repr\n    info = cirq.circuit_diagram_info(gate)\n    assert info.wire_symbols == (expected_symbol,)\n    assert info.exponent == 1\n    restored = eval(repr(gate), {'cirq': cirq, 'sympy': sympy, 'np': np})\n    assert _fields(restored) == _fields(gate)\n    np.testing.assert_allclose(cirq.unitary(restored), _reference_unitary(-0.5, 0.25, 0.125), atol=ATOL, rtol=0)\n\ndef test_numeric_json_preserves_raw_noncanonical_parameters_s0_29():\n    gate = _gate(2.5, -3.25, 4.125)\n    expected_fields = {'axis_phase_exponent': 4.125, 'x_exponent': 2.5, 'z_exponent': -3.25}\n    assert gate._json_dict_() == expected_fields\n    text = cirq.to_json(gate)\n    assert json.loads(text) == {'cirq_type': 'PhasedXZGate', **expected_fields}\n    restored = cirq.read_json(json_text=text)\n    assert _fields(restored) == (2.5, -3.25, 4.125)\n    np.testing.assert_allclose(cirq.unitary(restored), _reference_unitary(2.5, -3.25, 4.125), atol=ATOL, rtol=0)\n\ndef test_symbolic_repr_and_json_round_trips_s0_30():\n    theta, phi = sympy.symbols('theta phi')\n    gate = _gate(theta, 0.25, 2 * phi + sympy.Rational(1, 3))\n    restored_values = [eval(repr(gate), {'cirq': cirq, 'sympy': sympy, 'np': np}), cirq.read_json(json_text=cirq.to_json(gate))]\n    for restored in restored_values:\n        assert _fields(restored) == _fields(gate)\n        assert restored == gate\n        assert cirq.parameter_names(restored) == {'theta', 'phi'}\n        numeric = cirq.resolve_parameters(restored, {'theta': 0.375, 'phi': -0.125})\n        np.testing.assert_allclose(cirq.unitary(numeric), _reference_unitary(0.375, 0.25, 1 / 12), atol=ATOL, rtol=0)\n\n@pytest.mark.parametrize('x,z,a', [(0.25, 1.0, 0.125), (0.5, 0.5, 0.5), (0.0, 0.0, 0.5)])\ndef test_qasm_u3_parameters_and_encoded_unitary_s0_31(x, z, a):\n    gate = _gate(x, z, a)\n    q = cirq.LineQubit(0)\n    args = cirq.QasmArgs(version='2.0', precision=10, qubit_id_map={q: 'q[0]'})\n    theta = x\n    phi = z + a - 0.5\n    lmda = 0.5 - a\n    expected_text = args.format('u3({0:half_turns}, {1:half_turns}, {2:half_turns}) {3};\\n', theta, phi, lmda, q)\n    actual_text = cirq.qasm(gate, args=args, qubits=(q,))\n    assert ''.join(actual_text.split()) == ''.join(expected_text.split())\n    assert cirq.qasm(gate.on(q), args=args) == actual_text\n    c = np.cos(np.pi * theta / 2)\n    s = np.sin(np.pi * theta / 2)\n    u3 = np.array([[c, -np.exp(1j * np.pi * lmda) * s], [np.exp(1j * np.pi * phi) * s, np.exp(1j * np.pi * (phi + lmda)) * c]])\n    _assert_up_to_global_phase(u3, _reference_unitary(x, z, a))\n\ndef test_qasm_rejects_unsupported_version_s0_32():\n    q = cirq.LineQubit(0)\n    args = cirq.QasmArgs(version='9.9', qubit_id_map={q: 'q[0]'})\n    with pytest.raises(ValueError):\n        cirq.qasm(_gate(0.25, 1.0, 0.125), args=args, qubits=(q,))\n\ndef test_clifford_parameter_table_cache_and_all_pauli_conjugation_actions_s0_33():\n    expected = {(0.0, j / 2, 0.0) for j in range(4)} | {(0.5, j / 2, k / 2) for j in range(4) for k in range(4)} | {(1.0, 0.0, k / 4) for k in range(8)}\n    table = _clifford_as_phasedzx_params()\n    assert table == frozenset(expected)\n    assert len(table) == 28\n    assert isinstance(table, frozenset)\n    assert _clifford_as_phasedzx_params() is table\n    nonidentity_paulis = [PAULIS[name] for name in ('X', 'Y', 'Z')]\n    distinct_actions = set()\n    for parameters in sorted(table):\n        gate = _gate(*parameters)\n        assert cirq.has_stabilizer_effect(gate)\n        assert gate.canonical_clifford() is gate\n        assert _canonical_xza_mod_2(*parameters) == parameters\n        unitary = cirq.unitary(gate)\n        np.testing.assert_allclose(unitary, _reference_unitary(*parameters), atol=ATOL, rtol=0)\n        transfer = np.array([[np.trace(p @ unitary @ q @ unitary.conj().T) / 2 for q in nonidentity_paulis] for p in nonidentity_paulis])\n        signed_permutation = np.rint(transfer.real)\n        np.testing.assert_allclose(transfer, signed_permutation, atol=ATOL, rtol=0)\n        np.testing.assert_array_equal(np.sum(np.abs(signed_permutation), axis=0), np.ones(3))\n        np.testing.assert_array_equal(np.sum(np.abs(signed_permutation), axis=1), np.ones(3))\n        np.testing.assert_allclose(signed_permutation.T @ signed_permutation, np.eye(3), atol=ATOL, rtol=0)\n        assert np.linalg.det(signed_permutation) == pytest.approx(1.0, abs=ATOL, rel=0)\n        distinct_actions.add(tuple(signed_permutation.astype(int).ravel()))\n    assert len(distinct_actions) == 24\n\n@pytest.mark.parametrize('parameters,expected', [((-0.5, 2.5, -1.5), (0.5, 0.5, 1.5)), ((1.0, 0.5, 0.0), (1.0, 0.0, 0.25)), ((1.0, -0.5, 0.0), (1.0, 0.0, 1.75)), ((1.5, 3.0, -0.5), (0.5, 1.0, 0.5)), ((2.0, -0.5, 1.23), (0.0, 1.5, 0.0))])\ndef test_canonical_clifford_normalizes_noncanonical_parameters_s0_34(parameters, expected):\n    gate = _gate(*parameters)\n    assert cirq.has_stabilizer_effect(gate)\n    canonical = gate.canonical_clifford()\n    assert _fields(canonical) == expected\n    assert canonical is not gate\n    assert canonical.canonical_clifford() is canonical\n    assert _fields(gate) == parameters\n    _assert_up_to_global_phase(cirq.unitary(canonical), _reference_unitary(*parameters))\n\n@pytest.mark.parametrize('field_index', [0, 1, 2])\n@pytest.mark.parametrize('perturbation', [-5e-09, 5e-09])\ndef test_canonical_clifford_snaps_small_errors_in_each_field_s0_35(field_index, perturbation):\n    parameters = [0.5, 0.5, 0.5]\n    parameters[field_index] += perturbation\n    gate = _gate(*parameters)\n    assert cirq.has_stabilizer_effect(gate)\n    canonical = gate.canonical_clifford()\n    assert _fields(canonical) == (0.5, 0.5, 0.5)\n    assert canonical is not gate\n    assert canonical.canonical_clifford() is canonical\n    assert _fields(gate) == tuple(parameters)\n    np.testing.assert_allclose(cirq.unitary(gate), _reference_unitary(*parameters), atol=ATOL, rtol=0)\n    _assert_up_to_global_phase(cirq.unitary(gate), cirq.unitary(canonical), atol=1e-07)\n\n@pytest.mark.parametrize('field_index', [0, 1, 2])\n@pytest.mark.parametrize('perturbation', [-2e-08, 2e-08])\ndef test_clifford_detection_rejects_errors_outside_tolerance_s0_36(field_index, perturbation):\n    parameters = [0.5, 0.5, 0.5]\n    parameters[field_index] += perturbation\n    gate = _gate(*parameters)\n    assert not cirq.has_stabilizer_effect(gate)\n    assert gate.canonical_clifford() is None\n    assert _fields(gate) == tuple(parameters)\n\n@pytest.mark.parametrize('parameters', [(0.25, 0.0, 0.0), (0.5, 0.25, 0.0), (0.5, 0.0, 0.25), (1.0, 0.0, 0.1)])\ndef test_non_clifford_two_decimal_parameters_are_not_in_clifford_table_s0_37(parameters):\n    gate = _gate(*parameters)\n    assert all((round(value, 2) == value for value in parameters))\n    assert _canonical_xza_mod_2(*parameters) not in _clifford_as_phasedzx_params()\n    assert not cirq.has_stabilizer_effect(gate)\n    assert gate.canonical_clifford() is None\n    unitary = _reference_unitary(*parameters)\n    paulis = [PAULIS[name] for name in ('X', 'Y', 'Z')]\n    transfer = np.array([[np.trace(p @ unitary @ q @ unitary.conj().T) / 2 for q in paulis] for p in paulis])\n    assert np.max(np.abs(transfer - np.rint(transfer.real))) > 0.001\n\n# === Segment 1 ===\nimport cirq\nimport pytest\nimport sympy\nfrom cirq.ops.phased_x_z_gate import PhasedXZGate\n\ndef _gate_s1(x, z, a):\n    return PhasedXZGate(x_exponent=x, z_exponent=z, axis_phase_exponent=a)\n\n@pytest.mark.parametrize('use_unicode', [False, True])\ndef test_diagram_precision_and_symbolic_formatting_s1_1(use_unicode):\n    args = cirq.CircuitDiagramInfoArgs(known_qubits=None, known_qubit_count=1, use_unicode_characters=use_unicode, precision=2, label_map=None)\n    gate = _gate_s1(-0.654321, 0.987654, 0.123456)\n    assert cirq.circuit_diagram_info(gate, args=args).wire_symbols == ('PhXZ(a=0.12,x=-0.65,z=0.99)',)\n    x, z, a = sympy.symbols('x z a')\n    symbolic = _gate_s1(x, z, a)\n    assert str(symbolic) == 'PhXZ(a=a,x=x,z=z)'\n    assert cirq.circuit_diagram_info(symbolic, args=args).wire_symbols == ('PhXZ(a=a,x=x,z=z)',)\n",
+  "base_test_names": [
+    "test_apply_unitary_on_each_axis_of_general_three_qubit_state_s0_7",
+    "test_approximate_equality_tolerance_and_periodic_boundaries_s0_19",
+    "test_canonical_clifford_normalizes_noncanonical_parameters_s0_34",
+    "test_canonical_clifford_snaps_small_errors_in_each_field_s0_35",
+    "test_canonicalization_equality_hash_and_modulo_two_helper_s0_16",
+    "test_clifford_detection_rejects_errors_outside_tolerance_s0_36",
+    "test_clifford_parameter_table_cache_and_all_pauli_conjugation_actions_s0_33",
+    "test_constructor_properties_qubit_shape_and_read_only_properties_s0_1",
+    "test_constructor_requires_all_keyword_arguments_s0_2",
+    "test_decomposition_has_exact_order_exponents_and_unitary_s0_9",
+    "test_diagram_precision_and_symbolic_formatting_s1_1",
+    "test_from_matrix_reconstructs_known_and_general_complex_unitaries_s0_15",
+    "test_from_zyz_exponents_preserves_symbolic_expressions_s0_14",
+    "test_half_integer_x_unitaries_have_exact_entries_s0_5",
+    "test_inverse_and_identity_power_s0_10",
+    "test_known_gates_have_correct_global_phase_s0_6",
+    "test_non_clifford_two_decimal_parameters_are_not_in_clifford_table_s0_37",
+    "test_numeric_json_preserves_raw_noncanonical_parameters_s0_29",
+    "test_numeric_repr_str_and_diagram_information_s0_28",
+    "test_operation_rejects_wrong_qubit_count_and_dimension_s0_3",
+    "test_parameter_resolution_full_and_partial_expressions_s0_21",
+    "test_parameterized_equality_uses_raw_expressions_s0_18",
+    "test_parameterized_gate_reports_missing_numeric_protocols_s0_8",
+    "test_pauli_expansion_matches_trace_coefficients_and_reconstructs_unitary_s0_27",
+    "test_phase_by_matches_z_conjugation_s0_25",
+    "test_qasm_rejects_unsupported_version_s0_32",
+    "test_qasm_u3_parameters_and_encoded_unitary_s0_31",
+    "test_recursive_and_single_step_parameter_resolution_s0_22",
+    "test_resolution_converts_non_float_real_numbers_to_floats_s0_23",
+    "test_resolution_rejects_complex_exponents_in_every_field_s0_24",
+    "test_symbolic_canonicalization_branches_without_numeric_coercion_s0_17",
+    "test_symbolic_inverse_resolves_to_conjugate_transpose_s0_11",
+    "test_symbolic_phase_by_and_invalid_qubit_index_s0_26",
+    "test_symbolic_repr_and_json_round_trips_s0_30",
+    "test_unitary_matches_independent_reference_and_preserves_inner_products_s0_4",
+    "test_unsupported_powers_return_not_implemented_and_raise_s0_12",
+    "test_with_z_exponent_preserves_other_fields_and_original_s0_20",
+    "test_zyz_constructors_match_time_order_and_angle_units_s0_13"
+  ],
+  "accepted_snippets": [
+    "import itertools\n\nimport json\n\nfrom fractions import Fraction\n\nimport cirq\n\nimport numpy as np\n\nimport pytest\n\nimport sympy\n\nfrom cirq.ops.phased_x_z_gate import (\n    PhasedXZGate,\n    _canonical_xza_mod_2,\n    _clifford_as_phasedzx_params,\n)\n\nATOL = 1e-12\n\nPAULIS = {\n    \"I\": np.eye(2, dtype=complex),\n    \"X\": np.array([[0, 1], [1, 0]], dtype=complex),\n    \"Y\": np.array([[0, -1j], [1j, 0]], dtype=complex),\n    \"Z\": np.array([[1, 0], [0, -1]], dtype=complex),\n}\n\nNUMERIC_CASES = [\n    (0.0, 0.0, 0.375),\n    (0.0, -0.625, 1.125),\n    (0.5, 0.25, -0.375),\n    (-0.5, -0.25, 0.625),\n    (1.5, -0.375, 0.125),\n    (-1.5, 0.625, -1.25),\n    (1.0, 0.75, -0.125),\n    (2.0, -1.25, 0.375),\n    (0.317, -0.829, 0.271),\n    (-2.375, 3.125, -4.625),\n]\n\nCANONICAL_CASES = [\n    ((0.0, 3.5, 0.375), (0.0, -0.5, 0.0)),\n    ((2.0, -3.0, 17.0), (0.0, 1.0, 0.0)),\n    ((-0.25, 0.5, 0.125), (0.25, 0.5, -0.875)),\n    ((1.75, 0.5, -0.25), (0.25, 0.5, 0.75)),\n    ((4.25, 2.5, 4.75), (0.25, 0.5, 0.75)),\n    ((-1.0, 0.5, 0.125), (1.0, 0.0, -0.625)),\n    ((1.0, 0.5, 0.125), (1.0, 0.0, 0.375)),\n    ((1.0, 0.0, 1.25), (1.0, 0.0, -0.75)),\n    ((0.5, -1.0, -1.0), (0.5, 1.0, 1.0)),\n    ((0.5, 1.25, 1.75), (0.5, -0.75, -0.25)),\n    ((-2.5, -4.25, -2.25), (0.5, -0.25, 0.75)),\n]\n\ndef _gate(x, z, a):\n    return PhasedXZGate(\n        x_exponent=x, z_exponent=z, axis_phase_exponent=a\n    )\n\ndef _fields(gate):\n    return (\n        gate.x_exponent,\n        gate.z_exponent,\n        gate.axis_phase_exponent,\n    )\n\ndef _z_matrix(exponent):\n    return np.diag([1.0, np.exp(1j * np.pi * exponent)])\n\ndef _reference_unitary(x, z, a):\n    # Spectral projectors of X provide an independent reference, including\n    # Cirq's XPowGate global-phase convention.\n    phase = np.exp(1j * np.pi * x)\n    x_power = (\n        (1 + phase) * PAULIS[\"I\"] + (1 - phase) * PAULIS[\"X\"]\n    ) / 2\n    return _z_matrix(a + z) @ x_power @ _z_matrix(-a)\n\ndef _assert_up_to_global_phase(actual, expected, atol=ATOL):\n    actual = np.asarray(actual, dtype=complex)\n    expected = np.asarray(expected, dtype=complex)\n    assert actual.shape == expected.shape\n    phase = np.vdot(expected, actual) / np.vdot(expected, expected)\n    assert abs(phase) == pytest.approx(1.0, abs=atol, rel=0)\n    np.testing.assert_allclose(\n        actual, phase * expected, atol=atol, rtol=0\n    )\n\ndef test_constructor_properties_qubit_shape_and_read_only_properties():\n    gate = _gate(-2.375, 3.125, -4.625)\n\n    assert _fields(gate) == (-2.375, 3.125, -4.625)\n    assert cirq.num_qubits(gate) == 1\n    assert cirq.qid_shape(gate) == (2,)\n    assert cirq.parameter_names(gate) == set()\n    assert not cirq.is_parameterized(gate)\n\n    q = cirq.LineQubit(0)\n    operation = gate.on(q)\n    assert operation.qubits == (q,)\n    assert operation.gate is gate\n\n    for name in (\"x_exponent\", \"z_exponent\", \"axis_phase_exponent\"):\n        with pytest.raises(AttributeError):\n            setattr(gate, name, 0.0)\n\n    x, z, a = sympy.symbols(\"x z a\")\n    symbolic = _gate(2 * x + z, z - a, a / 2)\n    assert _fields(symbolic) == (2 * x + z, z - a, a / 2)\n    assert cirq.parameter_names(symbolic) == {\"x\", \"z\", \"a\"}\n\ndef test_constructor_requires_all_keyword_arguments():\n    with pytest.raises(TypeError):\n        PhasedXZGate(0.1, 0.2, 0.3)\n\n    kwargs = {\n        \"x_exponent\": 0.1,\n        \"z_exponent\": 0.2,\n        \"axis_phase_exponent\": 0.3,\n    }\n    for missing in kwargs:\n        with pytest.raises(TypeError):\n            PhasedXZGate(**{k: v for k, v in kwargs.items() if k != missing})\n\n    with pytest.raises(TypeError):\n        PhasedXZGate(**kwargs, unexpected=1)\n\ndef test_operation_rejects_wrong_qubit_count_and_dimension():\n    gate = _gate(0.375, -0.25, 0.125)\n    q0, q1 = cirq.LineQubit.range(2)\n\n    with pytest.raises(ValueError):\n        gate.on()\n    with pytest.raises(ValueError):\n        gate.on(q0, q1)\n    with pytest.raises(ValueError):\n        gate.on(cirq.LineQid(0, dimension=3))\n\n@pytest.mark.parametrize(\"x,z,a\", NUMERIC_CASES)\ndef test_unitary_matches_independent_reference_and_preserves_inner_products(x, z, a):\n    gate = _gate(x, z, a)\n    actual = cirq.unitary(gate)\n    expected = _reference_unitary(x, z, a)\n\n    assert cirq.has_unitary(gate)\n    np.testing.assert_allclose(actual, expected, atol=ATOL, rtol=0)\n    np.testing.assert_allclose(\n        actual.conj().T @ actual, PAULIS[\"I\"], atol=ATOL, rtol=0\n    )\n    assert np.linalg.det(actual) == pytest.approx(\n        np.exp(1j * np.pi * (x + z)), abs=ATOL, rel=0\n    )\n\n    rng = np.random.default_rng(42)\n    states = rng.normal(size=(2, 3)) + 1j * rng.normal(size=(2, 3))\n    states /= np.linalg.norm(states, axis=0)\n    evolved = actual @ states\n\n    np.testing.assert_allclose(\n        evolved, expected @ states, atol=ATOL, rtol=0\n    )\n    np.testing.assert_allclose(\n        np.sum(np.abs(evolved) ** 2, axis=0),\n        np.ones(3),\n        atol=ATOL,\n        rtol=0,\n    )\n    np.testing.assert_allclose(\n        evolved.conj().T @ evolved,\n        states.conj().T @ states,\n        atol=ATOL,\n        rtol=0,\n    )\n\n@pytest.mark.parametrize(\"x\", [0.5, 1.5, -0.5, -1.5, 2.5, -2.5])\ndef test_half_integer_x_unitaries_have_exact_entries(x):\n    diagonal = 0.5 + (0.5j if x % 2 == 0.5 else -0.5j)\n    off_diagonal = diagonal.conjugate()\n    expected = np.array(\n        [[diagonal, off_diagonal], [off_diagonal, diagonal]]\n    )\n    np.testing.assert_array_equal(cirq.unitary(_gate(x, 0, 0)), expected)\n\n@pytest.mark.parametrize(\n    \"parameters,expected\",\n    [\n        ((0.0, 0.0, 0.375), PAULIS[\"I\"]),\n        ((1.0, 0.0, 0.0), PAULIS[\"X\"]),\n        ((1.0, 0.0, 0.5), PAULIS[\"Y\"]),\n        ((0.0, 1.0, -0.625), PAULIS[\"Z\"]),\n        ((0.0, 0.5, 0.375), np.diag([1, 1j])),\n    ],\n)\ndef test_known_gates_have_correct_global_phase(parameters, expected):\n    np.testing.assert_allclose(\n        cirq.unitary(_gate(*parameters)), expected, atol=ATOL, rtol=0\n    )\n\n@pytest.mark.parametrize(\"axis\", [0, 1, 2])\n@pytest.mark.parametrize(\"parameters\", [(0.5, -0.25, 0.375), (0.317, 0.829, -0.271)])\ndef test_apply_unitary_on_each_axis_of_general_three_qubit_state(axis, parameters):\n    rng = np.random.default_rng(42)\n    state = rng.normal(size=8) + 1j * rng.normal(size=8)\n    state /= np.linalg.norm(state)\n    original = state.copy()\n\n    local = _reference_unitary(*parameters)\n    full_matrix = np.kron(\n        np.eye(2**axis),\n        np.kron(local, np.eye(2 ** (2 - axis))),\n    )\n    expected = full_matrix @ state\n\n    tensor = state.reshape(2, 2, 2).copy()\n    result = cirq.apply_unitary(\n        _gate(*parameters),\n        cirq.ApplyUnitaryArgs(\n            target_tensor=tensor,\n            available_buffer=np.empty_like(tensor),\n            axes=(axis,),\n        ),\n    )\n\n    np.testing.assert_allclose(\n        result.reshape(8), expected, atol=ATOL, rtol=0\n    )\n    assert np.vdot(result.reshape(8), result.reshape(8)) == pytest.approx(\n        1, abs=ATOL, rel=0\n    )\n    np.testing.assert_array_equal(state, original)\n\n@pytest.mark.parametrize(\"field\", [\"x_exponent\", \"z_exponent\", \"axis_phase_exponent\"])\ndef test_parameterized_gate_reports_missing_numeric_protocols(field):\n    t = sympy.Symbol(\"t\")\n    kwargs = {\n        \"x_exponent\": 0.375,\n        \"z_exponent\": -0.25,\n        \"axis_phase_exponent\": 0.125,\n    }\n    kwargs[field] = t + 2\n    gate = PhasedXZGate(**kwargs)\n\n    assert cirq.is_parameterized(gate)\n    assert cirq.parameter_names(gate) == {\"t\"}\n    assert not cirq.has_unitary(gate)\n    assert gate._unitary_() is None\n    assert cirq.unitary(gate, default=None) is None\n    with pytest.raises(TypeError):\n        cirq.unitary(gate)\n\n    assert gate._pauli_expansion_() is NotImplemented\n    assert cirq.pauli_expansion(gate, default=None) is None\n    assert not cirq.has_stabilizer_effect(gate)\n    assert gate.canonical_clifford() is None\n\n@pytest.mark.parametrize(\n    \"parameters\",\n    [\n        (0.317, -0.829, 0.271),\n        (0.0, 0.5, -0.25),\n        (\n            sympy.Symbol(\"x\"),\n            2 * sympy.Symbol(\"z\"),\n            sympy.Symbol(\"a\") + sympy.Rational(1, 4),\n        ),\n    ],\n)\ndef test_decomposition_has_exact_order_exponents_and_unitary(parameters):\n    x, z, a = parameters\n    q = cirq.LineQubit(0)\n    gate = _gate(x, z, a)\n\n    operations = cirq.decompose_once(gate.on(q))\n    assert operations == [\n        cirq.Z(q) ** -a,\n        cirq.X(q) ** x,\n        cirq.Z(q) ** (a + z),\n    ]\n    assert [op.qubits for op in operations] == [(q,), (q,), (q,)]\n    assert [op.gate.exponent for op in operations] == [-a, x, a + z]\n\n    resolver = {\"x\": 0.375, \"z\": -0.125, \"a\": 0.625}\n    resolved_gate = cirq.resolve_parameters(gate, resolver)\n    resolved_circuit = cirq.resolve_parameters(cirq.Circuit(operations), resolver)\n    np.testing.assert_allclose(\n        cirq.unitary(resolved_circuit),\n        _reference_unitary(*_fields(resolved_gate)),\n        atol=ATOL,\n        rtol=0,\n    )\n\n@pytest.mark.parametrize(\"x,z,a\", NUMERIC_CASES)\ndef test_inverse_and_identity_power(x, z, a):\n    gate = _gate(x, z, a)\n    assert gate**1 is gate\n    assert gate**1.0 is gate\n\n    inverse = gate**-1\n    assert _fields(inverse) == (-x, -z, a + z)\n    assert cirq.inverse(gate) == inverse\n\n    unitary = _reference_unitary(x, z, a)\n    np.testing.assert_allclose(\n        cirq.unitary(inverse), unitary.conj().T, atol=ATOL, rtol=0\n    )\n    np.testing.assert_allclose(\n        cirq.unitary(inverse) @ unitary,\n        PAULIS[\"I\"],\n        atol=ATOL,\n        rtol=0,\n    )\n    np.testing.assert_allclose(\n        _fields(inverse**-1), _fields(gate), atol=ATOL, rtol=0\n    )\n\ndef test_symbolic_inverse_resolves_to_conjugate_transpose():\n    x, z, a = sympy.symbols(\"x z a\")\n    gate = _gate(x, z, a)\n    inverse = gate**-1\n\n    assert _fields(inverse) == (-x, -z, z + a)\n    assert inverse**-1 == gate\n    assert cirq.parameter_names(inverse) == {\"x\", \"z\", \"a\"}\n\n    resolver = {\"x\": 0.317, \"z\": -0.829, \"a\": 0.271}\n    np.testing.assert_allclose(\n        cirq.unitary(cirq.resolve_parameters(inverse, resolver)),\n        _reference_unitary(0.317, -0.829, 0.271).conj().T,\n        atol=ATOL,\n        rtol=0,\n    )\n\n@pytest.mark.parametrize(\"exponent\", [-2, 0, 0.5, 2])\ndef test_unsupported_powers_return_not_implemented_and_raise(exponent):\n    gate = _gate(0.375, -0.25, 0.125)\n    assert gate.__pow__(exponent) is NotImplemented\n    with pytest.raises(TypeError):\n        _ = gate**exponent\n\n@pytest.mark.parametrize(\n    \"z0,y,z1\",\n    [(0, 0, 0), (0.2, 0.37, -0.8), (-1.25, 1.5, 2.75), (0.5, -0.25, -0.5)],\n)\ndef test_zyz_constructors_match_time_order_and_angle_units(z0, y, z1):\n    from_exponents = PhasedXZGate.from_zyz_exponents(z0=z0, y=y, z1=z1)\n    from_angles = PhasedXZGate.from_zyz_angles(\n        z0 * np.pi, y * np.pi, z1 * np.pi\n    )\n    expected_fields = (y, z0 + z1, 0.5 - z0)\n\n    np.testing.assert_allclose(\n        _fields(from_exponents), expected_fields, atol=ATOL, rtol=0\n    )\n    np.testing.assert_allclose(\n        _fields(from_angles), expected_fields, atol=ATOL, rtol=0\n    )\n\n    phase = np.exp(1j * np.pi * y)\n    y_power = ((1 + phase) * PAULIS[\"I\"] + (1 - phase) * PAULIS[\"Y\"]) / 2\n    expected = _z_matrix(z1) @ y_power @ _z_matrix(z0)\n\n    for gate in (from_exponents, from_angles):\n        np.testing.assert_allclose(\n            cirq.unitary(gate), expected, atol=ATOL, rtol=0\n        )\n\ndef test_from_zyz_exponents_preserves_symbolic_expressions():\n    z0, y, z1 = sympy.symbols(\"z0 y z1\")\n    gate = PhasedXZGate.from_zyz_exponents(z0=z0, y=y, z1=z1)\n\n    assert _fields(gate) == (y, z0 + z1, 0.5 - z0)\n    assert cirq.parameter_names(gate) == {\"z0\", \"y\", \"z1\"}\n\n    resolved = cirq.resolve_parameters(\n        gate, {\"z0\": 0.25, \"y\": -0.375, \"z1\": 0.625}\n    )\n    np.testing.assert_allclose(\n        cirq.unitary(resolved),\n        _reference_unitary(-0.375, 0.875, 0.25),\n        atol=ATOL,\n        rtol=0,\n    )\n\ndef test_from_matrix_reconstructs_known_and_general_complex_unitaries():\n    matrices = [\n        PAULIS[\"I\"],\n        PAULIS[\"X\"],\n        PAULIS[\"Y\"],\n        PAULIS[\"Z\"],\n        np.array([[1, 1], [1, -1]], dtype=complex) / np.sqrt(2),\n        np.diag([1, 1j]),\n        np.diag([1, np.exp(1j * np.pi / 4)]),\n    ]\n\n    rng = np.random.default_rng(42)\n    for _ in range(6):\n        raw = rng.normal(size=(2, 2)) + 1j * rng.normal(size=(2, 2))\n        unitary, _ = np.linalg.qr(raw)\n        matrices.append(unitary)\n\n    for matrix, phase in itertools.product(matrices, [1, np.exp(0.713j)]):\n        supplied = phase * matrix\n        original = supplied.copy()\n        gate = PhasedXZGate.from_matrix(supplied)\n\n        np.testing.assert_array_equal(supplied, original)\n        _assert_up_to_global_phase(cirq.unitary(gate), supplied)\n        np.testing.assert_allclose(\n            cirq.unitary(gate).conj().T @ cirq.unitary(gate),\n            PAULIS[\"I\"],\n            atol=ATOL,\n            rtol=0,\n        )\n\n        x, z, a = _fields(gate)\n        assert 0 <= x <= 1\n        assert -1 < z <= 1\n        assert -1 < a <= 1\n        if x == 0:\n            assert a == 0\n        if x == 1:\n            assert z == 0\n        np.testing.assert_allclose(\n            _fields(gate._canonical()), (x, z, a), atol=ATOL, rtol=0\n        )\n\n@pytest.mark.parametrize(\"parameters,expected\", CANONICAL_CASES)\ndef test_canonicalization_equality_hash_and_modulo_two_helper(parameters, expected):\n    gate = _gate(*parameters)\n    canonical = gate._canonical()\n    expected_gate = _gate(*expected)\n\n    assert _fields(canonical) == expected\n    assert _fields(canonical._canonical()) == expected\n    assert gate == canonical == expected_gate\n    assert hash(gate) == hash(canonical) == hash(expected_gate)\n    assert len({gate, canonical, expected_gate}) == 1\n    assert cirq.approx_eq(gate, expected_gate, atol=ATOL)\n\n    _assert_up_to_global_phase(\n        _reference_unitary(*parameters), _reference_unitary(*expected)\n    )\n\n    expected_mod_two = (expected[0], expected[1] % 2, expected[2] % 2)\n    actual_mod_two = _canonical_xza_mod_2(*parameters)\n    assert actual_mod_two == expected_mod_two\n    assert _canonical_xza_mod_2(*actual_mod_two) == expected_mod_two\n    assert 0 <= actual_mod_two[0] <= 1\n    assert 0 <= actual_mod_two[1] < 2\n    assert 0 <= actual_mod_two[2] < 2\n\ndef test_symbolic_canonicalization_branches_without_numeric_coercion():\n    x, z, a = sympy.symbols(\"x z a\")\n    cases = [\n        ((x, z, a), (x, z, a)),\n        ((0, z, a), (0, z, 0)),\n        ((1, z, a), (1, 0, a + z / 2)),\n        ((x, 3, -3), (x, 1, 1)),\n        ((-0.5, z, a), (0.5, z, a + 1)),\n    ]\n    resolver = {\"x\": 0.375, \"z\": -0.625, \"a\": 0.125}\n\n    for parameters, expected in cases:\n        gate = _gate(*parameters)\n        canonical = gate._canonical()\n        assert _fields(canonical) == expected\n        _assert_up_to_global_phase(\n            cirq.unitary(cirq.resolve_parameters(gate, resolver)),\n            cirq.unitary(cirq.resolve_parameters(canonical, resolver)),\n        )\n\ndef test_parameterized_equality_uses_raw_expressions():\n    t = sympy.Symbol(\"t\")\n    gate = _gate(t, 0.5, 0.125)\n    identical = _gate(t, 0.5, 0.125)\n\n    assert gate == identical\n    assert hash(gate) == hash(identical)\n    assert cirq.approx_eq(gate, identical, atol=ATOL)\n    assert gate != _gate(t + 2, 0.5, 0.125)\n    assert gate != _gate(t, 2.5, 0.125)\n    assert gate != _gate(t, 0.5, 2.125)\n    assert gate != cirq.X\n    assert gate != object()\n\n    # Symbolic equality deliberately does not discard an irrelevant axis.\n    assert _gate(0, t, sympy.Symbol(\"a\")) != _gate(0, t, 0)\n\ndef test_approximate_equality_tolerance_and_periodic_boundaries():\n    base = _gate(0.375, 0.25, -0.125)\n    nearby = _gate(0.375 + 2e-9, 0.25 - 2e-9, -0.125 + 2e-9)\n\n    assert base != nearby\n    assert cirq.approx_eq(base, nearby, atol=1e-8)\n    assert not cirq.approx_eq(base, nearby, atol=1e-11)\n    assert not cirq.approx_eq(base, _gate(0.5, 0.25, -0.125), atol=1e-3)\n\n    for index in (1, 2):\n        left = [0.375, 0.25, 0.125]\n        right = left.copy()\n        left[index] = 1 - 1e-9\n        right[index] = -1 + 1e-9\n        assert _gate(*left) != _gate(*right)\n        assert cirq.approx_eq(_gate(*left), _gate(*right), atol=3e-9)\n        assert not cirq.approx_eq(_gate(*left), _gate(*right), atol=1e-10)\n\n@pytest.mark.parametrize(\"replacement\", [-0.625, sympy.Symbol(\"z\") + sympy.Rational(1, 4)])\ndef test_with_z_exponent_preserves_other_fields_and_original(replacement):\n    original = _gate(0.375, 0.125, -0.25)\n    modified = original.with_z_exponent(replacement)\n\n    assert modified is not original\n    assert _fields(original) == (0.375, 0.125, -0.25)\n    assert _fields(modified) == (0.375, replacement, -0.25)\n\n    resolved = cirq.resolve_parameters(modified, {\"z\": 0.5})\n    expected_z = -0.625 if replacement == -0.625 else 0.75\n    np.testing.assert_allclose(\n        cirq.unitary(resolved),\n        _reference_unitary(0.375, expected_z, -0.25),\n        atol=ATOL,\n        rtol=0,\n    )\n\ndef test_parameter_resolution_full_and_partial_expressions():\n    t, u, v = sympy.symbols(\"t u v\")\n    gate = _gate(2 * t + u, t - u / 2, v + sympy.Rational(1, 4))\n    original_fields = _fields(gate)\n    assert cirq.parameter_names(gate) == {\"t\", \"u\", \"v\"}\n\n    partial = cirq.resolve_parameters(gate, {\"t\": 0.125})\n    assert cirq.parameter_names(partial) == {\"u\", \"v\"}\n    expected_partial = (\n        u + sympy.Rational(1, 4),\n        sympy.Rational(1, 8) - u / 2,\n        v + sympy.Rational(1, 4),\n    )\n    for actual, expected in zip(_fields(partial), expected_partial):\n        assert sympy.simplify(actual - expected).equals(0)\n\n    resolved = cirq.resolve_parameters(\n        gate, {\"t\": 0.125, \"u\": 0.5, \"v\": -0.75}\n    )\n    assert _fields(resolved) == (0.75, -0.125, -0.5)\n    assert cirq.parameter_names(resolved) == set()\n    assert not cirq.is_parameterized(resolved)\n    np.testing.assert_allclose(\n        cirq.unitary(resolved),\n        _reference_unitary(0.75, -0.125, -0.5),\n        atol=ATOL,\n        rtol=0,\n    )\n    assert _fields(gate) == original_fields\n\ndef test_recursive_and_single_step_parameter_resolution():\n    t, u, v = sympy.symbols(\"t u v\")\n    gate = _gate(t, u, v)\n    resolver = cirq.ParamResolver({\"t\": u, \"u\": v, \"v\": 0.25})\n\n    once = cirq.resolve_parameters(gate, resolver, recursive=False)\n    recursive = cirq.resolve_parameters(gate, resolver, recursive=True)\n\n    assert _fields(once) == (u, v, 0.25)\n    assert cirq.parameter_names(once) == {\"u\", \"v\"}\n    assert _fields(recursive) == (0.25, 0.25, 0.25)\n    assert cirq.parameter_names(recursive) == set()\n    np.testing.assert_allclose(\n        cirq.unitary(recursive),\n        _reference_unitary(0.25, 0.25, 0.25),\n        atol=ATOL,\n        rtol=0,\n    )\n\ndef test_resolution_converts_non_float_real_numbers_to_floats():\n    x, z, a = sympy.symbols(\"x z a\")\n    resolved = cirq.resolve_parameters(\n        _gate(x, z, a),\n        {\"x\": np.int64(2), \"z\": -1, \"a\": Fraction(3, 4)},\n    )\n\n    assert _fields(resolved) == (2.0, -1.0, 0.75)\n    assert all(isinstance(value, float) for value in _fields(resolved))\n    np.testing.assert_allclose(\n        cirq.unitary(resolved),\n        _reference_unitary(2.0, -1.0, 0.75),\n        atol=ATOL,\n        rtol=0,\n    )\n\n@pytest.mark.parametrize(\"field\", [\"x_exponent\", \"z_exponent\", \"axis_phase_exponent\"])\n@pytest.mark.parametrize(\"value\", [0.25 + 0.5j, np.complex128(-0.375j)])\ndef test_resolution_rejects_complex_exponents_in_every_field(field, value):\n    t = sympy.Symbol(\"t\")\n    kwargs = {\n        \"x_exponent\": 0.375,\n        \"z_exponent\": -0.25,\n        \"axis_phase_exponent\": 0.125,\n    }\n    kwargs[field] = t\n    gate = PhasedXZGate(**kwargs)\n\n    with pytest.raises(ValueError, match=r\"Complex exponent .*not allowed\"):\n        cirq.resolve_parameters(gate, {\"t\": value})\n\n    assert getattr(gate, field) == t\n    assert cirq.parameter_names(gate) == {\"t\"}\n\n@pytest.mark.parametrize(\"turns\", [0.0, 0.125, -0.37, 1.25])\ndef test_phase_by_matches_z_conjugation(turns):\n    gate = _gate(0.317, -0.829, 0.271)\n    phased = cirq.phase_by(gate, turns, 0)\n\n    assert _fields(phased) == (0.317, -0.829, 0.271 + 2 * turns)\n    expected = (\n        _z_matrix(2 * turns)\n        @ _reference_unitary(0.317, -0.829, 0.271)\n        @ _z_matrix(-2 * turns)\n    )\n    np.testing.assert_allclose(\n        cirq.unitary(phased), expected, atol=ATOL, rtol=0\n    )\n    np.testing.assert_allclose(\n        _fields(cirq.phase_by(phased, -turns, 0)),\n        _fields(gate),\n        atol=ATOL,\n        rtol=0,\n    )\n    assert _fields(gate) == (0.317, -0.829, 0.271)\n\ndef test_symbolic_phase_by_and_invalid_qubit_index():\n    x, z, a, t = sympy.symbols(\"x z a t\")\n    gate = _gate(x, z, a)\n    phased = cirq.phase_by(gate, t, 0)\n\n    assert _fields(phased) == (x, z, a + 2 * t)\n    assert cirq.parameter_names(phased) == {\"x\", \"z\", \"a\", \"t\"}\n\n    for invalid_index in (-1, 1, 2):\n        with pytest.raises(AssertionError):\n            gate._phase_by_(0.125, invalid_index)\n\n@pytest.mark.parametrize(\"x,z,a\", NUMERIC_CASES)\ndef test_pauli_expansion_matches_trace_coefficients_and_reconstructs_unitary(x, z, a):\n    gate = _gate(x, z, a)\n    expansion = cirq.pauli_expansion(gate)\n    expected = _reference_unitary(x, z, a)\n\n    assert set(expansion).issubset(PAULIS)\n    reconstructed = np.zeros((2, 2), dtype=complex)\n    squared_coefficients = 0.0\n    for name, pauli in PAULIS.items():\n        coefficient = expansion.get(name, 0)\n        expected_coefficient = np.trace(pauli.conj().T @ expected) / 2\n        assert coefficient == pytest.approx(\n            expected_coefficient, abs=ATOL, rel=0\n        )\n        reconstructed += coefficient * pauli\n        squared_coefficients += abs(coefficient) ** 2\n\n    np.testing.assert_allclose(\n        reconstructed, expected, atol=ATOL, rtol=0\n    )\n    assert squared_coefficients == pytest.approx(1.0, abs=ATOL, rel=0)\n\ndef test_numeric_repr_str_and_diagram_information():\n    gate = _gate(-0.5, 0.25, 0.125)\n    expected_symbol = \"PhXZ(a=0.125,x=-0.5,z=0.25)\"\n    expected_repr = (\n        \"cirq.PhasedXZGate(axis_phase_exponent=0.125,\"\n        \" x_exponent=-0.5, z_exponent=0.25)\"\n    )\n\n    assert str(gate) == expected_symbol\n    assert repr(gate) == expected_repr\n    info = cirq.circuit_diagram_info(gate)\n    assert info.wire_symbols == (expected_symbol,)\n    assert info.exponent == 1\n\n    restored = eval(repr(gate), {\"cirq\": cirq, \"sympy\": sympy, \"np\": np})\n    assert _fields(restored) == _fields(gate)\n    np.testing.assert_allclose(\n        cirq.unitary(restored),\n        _reference_unitary(-0.5, 0.25, 0.125),\n        atol=ATOL,\n        rtol=0,\n    )\n\ndef test_numeric_json_preserves_raw_noncanonical_parameters():\n    gate = _gate(2.5, -3.25, 4.125)\n    expected_fields = {\n        \"axis_phase_exponent\": 4.125,\n        \"x_exponent\": 2.5,\n        \"z_exponent\": -3.25,\n    }\n    assert gate._json_dict_() == expected_fields\n\n    text = cirq.to_json(gate)\n    assert json.loads(text) == {\n        \"cirq_type\": \"PhasedXZGate\",\n        **expected_fields,\n    }\n    restored = cirq.read_json(json_text=text)\n    assert _fields(restored) == (2.5, -3.25, 4.125)\n    np.testing.assert_allclose(\n        cirq.unitary(restored),\n        _reference_unitary(2.5, -3.25, 4.125),\n        atol=ATOL,\n        rtol=0,\n    )\n\ndef test_symbolic_repr_and_json_round_trips():\n    theta, phi = sympy.symbols(\"theta phi\")\n    gate = _gate(theta, 0.25, 2 * phi + sympy.Rational(1, 3))\n    restored_values = [\n        eval(repr(gate), {\"cirq\": cirq, \"sympy\": sympy, \"np\": np}),\n        cirq.read_json(json_text=cirq.to_json(gate)),\n    ]\n\n    for restored in restored_values:\n        assert _fields(restored) == _fields(gate)\n        assert restored == gate\n        assert cirq.parameter_names(restored) == {\"theta\", \"phi\"}\n        numeric = cirq.resolve_parameters(\n            restored, {\"theta\": 0.375, \"phi\": -0.125}\n        )\n        np.testing.assert_allclose(\n            cirq.unitary(numeric),\n            _reference_unitary(0.375, 0.25, 1 / 12),\n            atol=ATOL,\n            rtol=0,\n        )\n\n@pytest.mark.parametrize(\n    \"x,z,a\",\n    [(0.25, 1.0, 0.125), (0.5, 0.5, 0.5), (0.0, 0.0, 0.5)],\n)\ndef test_qasm_u3_parameters_and_encoded_unitary(x, z, a):\n    gate = _gate(x, z, a)\n    q = cirq.LineQubit(0)\n    args = cirq.QasmArgs(\n        version=\"2.0\", precision=10, qubit_id_map={q: \"q[0]\"}\n    )\n    theta = x\n    phi = z + a - 0.5\n    lmda = 0.5 - a\n\n    expected_text = args.format(\n        \"u3({0:half_turns}, {1:half_turns}, {2:half_turns}) {3};\\n\",\n        theta,\n        phi,\n        lmda,\n        q,\n    )\n    actual_text = cirq.qasm(gate, args=args, qubits=(q,))\n    assert \"\".join(actual_text.split()) == \"\".join(expected_text.split())\n    assert cirq.qasm(gate.on(q), args=args) == actual_text\n\n    c = np.cos(np.pi * theta / 2)\n    s = np.sin(np.pi * theta / 2)\n    u3 = np.array(\n        [\n            [c, -np.exp(1j * np.pi * lmda) * s],\n            [\n                np.exp(1j * np.pi * phi) * s,\n                np.exp(1j * np.pi * (phi + lmda)) * c,\n            ],\n        ]\n    )\n    _assert_up_to_global_phase(u3, _reference_unitary(x, z, a))\n\ndef test_qasm_rejects_unsupported_version():\n    q = cirq.LineQubit(0)\n    args = cirq.QasmArgs(version=\"9.9\", qubit_id_map={q: \"q[0]\"})\n    with pytest.raises(ValueError):\n        cirq.qasm(_gate(0.25, 1.0, 0.125), args=args, qubits=(q,))\n\ndef test_clifford_parameter_table_cache_and_all_pauli_conjugation_actions():\n    expected = (\n        {(0.0, j / 2, 0.0) for j in range(4)}\n        | {(0.5, j / 2, k / 2) for j in range(4) for k in range(4)}\n        | {(1.0, 0.0, k / 4) for k in range(8)}\n    )\n    table = _clifford_as_phasedzx_params()\n\n    assert table == frozenset(expected)\n    assert len(table) == 28\n    assert isinstance(table, frozenset)\n    assert _clifford_as_phasedzx_params() is table\n\n    nonidentity_paulis = [PAULIS[name] for name in (\"X\", \"Y\", \"Z\")]\n    distinct_actions = set()\n    for parameters in sorted(table):\n        gate = _gate(*parameters)\n        assert cirq.has_stabilizer_effect(gate)\n        assert gate.canonical_clifford() is gate\n        assert _canonical_xza_mod_2(*parameters) == parameters\n\n        unitary = cirq.unitary(gate)\n        np.testing.assert_allclose(\n            unitary,\n            _reference_unitary(*parameters),\n            atol=ATOL,\n            rtol=0,\n        )\n        transfer = np.array(\n            [\n                [\n                    np.trace(p @ unitary @ q @ unitary.conj().T) / 2\n                    for q in nonidentity_paulis\n                ]\n                for p in nonidentity_paulis\n            ]\n        )\n        signed_permutation = np.rint(transfer.real)\n        np.testing.assert_allclose(\n            transfer, signed_permutation, atol=ATOL, rtol=0\n        )\n        np.testing.assert_array_equal(\n            np.sum(np.abs(signed_permutation), axis=0), np.ones(3)\n        )\n        np.testing.assert_array_equal(\n            np.sum(np.abs(signed_permutation), axis=1), np.ones(3)\n        )\n        np.testing.assert_allclose(\n            signed_permutation.T @ signed_permutation,\n            np.eye(3),\n            atol=ATOL,\n            rtol=0,\n        )\n        assert np.linalg.det(signed_permutation) == pytest.approx(\n            1.0, abs=ATOL, rel=0\n        )\n        distinct_actions.add(tuple(signed_permutation.astype(int).ravel()))\n\n    # The table has redundant parameterizations of some pi rotations.\n    assert len(distinct_actions) == 24\n\n@pytest.mark.parametrize(\n    \"parameters,expected\",\n    [\n        ((-0.5, 2.5, -1.5), (0.5, 0.5, 1.5)),\n        ((1.0, 0.5, 0.0), (1.0, 0.0, 0.25)),\n        ((1.0, -0.5, 0.0), (1.0, 0.0, 1.75)),\n        ((1.5, 3.0, -0.5), (0.5, 1.0, 0.5)),\n        ((2.0, -0.5, 1.23), (0.0, 1.5, 0.0)),\n    ],\n)\ndef test_canonical_clifford_normalizes_noncanonical_parameters(parameters, expected):\n    gate = _gate(*parameters)\n    assert cirq.has_stabilizer_effect(gate)\n\n    canonical = gate.canonical_clifford()\n    assert _fields(canonical) == expected\n    assert canonical is not gate\n    assert canonical.canonical_clifford() is canonical\n    assert _fields(gate) == parameters\n    _assert_up_to_global_phase(\n        cirq.unitary(canonical), _reference_unitary(*parameters)\n    )\n\n@pytest.mark.parametrize(\"field_index\", [0, 1, 2])\n@pytest.mark.parametrize(\"perturbation\", [-5e-9, 5e-9])\ndef test_canonical_clifford_snaps_small_errors_in_each_field(field_index, perturbation):\n    parameters = [0.5, 0.5, 0.5]\n    parameters[field_index] += perturbation\n    gate = _gate(*parameters)\n\n    assert cirq.has_stabilizer_effect(gate)\n    canonical = gate.canonical_clifford()\n    assert _fields(canonical) == (0.5, 0.5, 0.5)\n    assert canonical is not gate\n    assert canonical.canonical_clifford() is canonical\n    assert _fields(gate) == tuple(parameters)\n\n    np.testing.assert_allclose(\n        cirq.unitary(gate),\n        _reference_unitary(*parameters),\n        atol=ATOL,\n        rtol=0,\n    )\n    _assert_up_to_global_phase(\n        cirq.unitary(gate), cirq.unitary(canonical), atol=1e-7\n    )\n\n@pytest.mark.parametrize(\"field_index\", [0, 1, 2])\n@pytest.mark.parametrize(\"perturbation\", [-2e-8, 2e-8])\ndef test_clifford_detection_rejects_errors_outside_tolerance(field_index, perturbation):\n    parameters = [0.5, 0.5, 0.5]\n    parameters[field_index] += perturbation\n    gate = _gate(*parameters)\n\n    assert not cirq.has_stabilizer_effect(gate)\n    assert gate.canonical_clifford() is None\n    assert _fields(gate) == tuple(parameters)\n\n@pytest.mark.parametrize(\n    \"parameters\",\n    [\n        (0.25, 0.0, 0.0),\n        (0.5, 0.25, 0.0),\n        (0.5, 0.0, 0.25),\n        (1.0, 0.0, 0.1),\n    ],\n)\ndef test_non_clifford_two_decimal_parameters_are_not_in_clifford_table(parameters):\n    gate = _gate(*parameters)\n    assert all(round(value, 2) == value for value in parameters)\n    assert _canonical_xza_mod_2(*parameters) not in _clifford_as_phasedzx_params()\n    assert not cirq.has_stabilizer_effect(gate)\n    assert gate.canonical_clifford() is None\n\n    unitary = _reference_unitary(*parameters)\n    paulis = [PAULIS[name] for name in (\"X\", \"Y\", \"Z\")]\n    transfer = np.array(\n        [\n            [np.trace(p @ unitary @ q @ unitary.conj().T) / 2 for q in paulis]\n            for p in paulis\n        ]\n    )\n    assert np.max(np.abs(transfer - np.rint(transfer.real))) > 1e-3",
+    "import cirq\nimport pytest\nimport sympy\n\nfrom cirq.ops.phased_x_z_gate import PhasedXZGate\n\n\ndef _gate(x, z, a):\n    return PhasedXZGate(\n        x_exponent=x,\n        z_exponent=z,\n        axis_phase_exponent=a,\n    )\n\n\n@pytest.mark.parametrize(\"use_unicode\", [False, True])\ndef test_diagram_precision_and_symbolic_formatting(use_unicode):\n    args = cirq.CircuitDiagramInfoArgs(\n        known_qubits=None,\n        known_qubit_count=1,\n        use_unicode_characters=use_unicode,\n        precision=2,\n        label_map=None,\n    )\n\n    gate = _gate(-0.654321, 0.987654, 0.123456)\n    assert cirq.circuit_diagram_info(gate, args=args).wire_symbols == (\n        \"PhXZ(a=0.12,x=-0.65,z=0.99)\",\n    )\n\n    x, z, a = sympy.symbols(\"x z a\")\n    symbolic = _gate(x, z, a)\n    assert str(symbolic) == \"PhXZ(a=a,x=x,z=z)\"\n    assert cirq.circuit_diagram_info(symbolic, args=args).wire_symbols == (\n        \"PhXZ(a=a,x=x,z=z)\",\n    )"
+  ],
+  "covered_lines": [
+    15,
+    17,
+    18,
+    19,
+    20,
+    21,
+    23,
+    24,
+    26,
+    27,
+    28,
+    30,
+    35,
+    55,
+    72,
+    73,
+    74,
+    77,
+    82,
+    85,
+    90,
+    92,
+    93,
+    94,
+    95,
+    98,
+    99,
+    100,
+    101,
+    102,
+    103,
+    104,
+    105,
+    106,
+    107,
+    110,
+    111,
+    112,
+    115,
+    116,
+    117,
+    118,
+    121,
+    122,
+    123,
+    124,
+    126,
+    129,
+    130,
+    133,
+    134,
+    137,
+    138,
+    140,
+    141,
+    144,
+    145,
+    146,
+    153,
+    154,
+    155,
+    156,
+    157,
+    158,
+    159,
+    160,
+    164,
+    165,
+    171,
+    172,
+    174,
+    179,
+    181,
+    182,
+    184,
+    185,
+    187,
+    189,
+    190,
+    192,
+    193,
+    194,
+    198,
+    199,
+    200,
+    202,
+    203,
+    204,
+    205,
+    208,
+    210,
+    211,
+    212,
+    213,
+    214,
+    216,
+    217,
+    218,
+    219,
+    220,
+    225,
+    227,
+    229,
+    235,
+    237,
+    243,
+    247,
+    248,
+    249,
+    250,
+    251,
+    252,
+    254,
+    255,
+    256,
+    257,
+    259,
+    260,
+    263,
+    264,
+    266,
+    269,
+    273,
+    275,
+    276,
+    282,
+    283,
+    284,
+    285,
+    286,
+    287,
+    288,
+    290,
+    291,
+    292,
+    301,
+    303,
+    310,
+    311,
+    313,
+    314,
+    321,
+    322,
+    326,
+    327,
+    328,
+    329,
+    330,
+    336,
+    338,
+    341,
+    342,
+    344,
+    345,
+    346,
+    347,
+    348,
+    349,
+    350,
+    353,
+    361,
+    362,
+    363,
+    364,
+    365,
+    366,
+    367,
+    368,
+    369,
+    370,
+    371,
+    372,
+    373,
+    374,
+    375,
+    376,
+    380,
+    381
+  ],
+  "fp_cache": {
+    "PhasedXZGate._num_qubits_": [
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.416364,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.416, herm=False, sym=False, unit=True, tr=-0.1242-0.2997j)"
+          }
+        ],
+        "return": {
+          "type": "int",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "1"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.416364,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.416, herm=False, sym=False, unit=True, tr=-0.1242-0.2997j)"
+          }
+        ],
+        "return": {
+          "type": "int",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "1"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.416364,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.416, herm=False, sym=False, unit=True, tr=-0.1242-0.2997j)"
+          }
+        ],
+        "return": {
+          "type": "int",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "1"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.64557,
+            "is_hermitian": false,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.646, herm=False, sym=True, unit=True, tr=1.507+0.2997j)"
+          }
+        ],
+        "return": {
+          "type": "int",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "1"
+        }
+      }
+    ],
+    "PhasedXZGate._qid_shape_": [
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.416364,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.416, herm=False, sym=False, unit=True, tr=-0.1242-0.2997j)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=1, [2])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.416364,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.416, herm=False, sym=False, unit=True, tr=-0.1242-0.2997j)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=1, [2])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.64557,
+            "is_hermitian": false,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.646, herm=False, sym=True, unit=True, tr=1.507+0.2997j)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=1, [2])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.64557,
+            "is_hermitian": false,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.646, herm=False, sym=True, unit=True, tr=1.507+0.2997j)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=1, [2])"
+        }
+      }
+    ],
+    "PhasedXZGate._parameter_names_": [
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.416364,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.416, herm=False, sym=False, unit=True, tr=-0.1242-0.2997j)"
+          }
+        ],
+        "return": {
+          "type": "set",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "set(set())"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "PhasedXZGate(cirq.PhasedXZGate(axis_phase_exponent=sympy.Mul(sympy.Rational(1, 2), )"
+          }
+        ],
+        "return": {
+          "type": "set",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "set({'a', 'x', 'z'})"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "PhasedXZGate(cirq.PhasedXZGate(axis_phase_exponent=0.125, x_exponent=sympy.Add(symp)"
+          }
+        ],
+        "return": {
+          "type": "set",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "set({'t'})"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "PhasedXZGate(cirq.PhasedXZGate(axis_phase_exponent=0.125, x_exponent=0.375, z_expon)"
+          }
+        ],
+        "return": {
+          "type": "set",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "set({'t'})"
+        }
+      }
+    ],
+    "PhasedXZGate._is_parameterized_": [
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.416364,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.416, herm=False, sym=False, unit=True, tr=-0.1242-0.2997j)"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "False"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=2+0j)"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "False"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=2+0j)"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "False"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.653281,
+            "is_hermitian": false,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.653, herm=False, sym=True, unit=True, tr=0.6173-0.9239j)"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "False"
+        }
+      }
+    ],
+    "PhasedXZGate._unitary_": [
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=2+0j)"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": true,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "is_hermitian": true,
+          "is_symmetric": true,
+          "is_unitary": true,
+          "is_diagonal": true,
+          "purity": null,
+          "summary": "ndarray(shape=(2, 2), norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=2+0j)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.653281,
+            "is_hermitian": false,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.653, herm=False, sym=True, unit=True, tr=0.6173-0.9239j)"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": true,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.653281,
+          "is_hermitian": false,
+          "is_symmetric": true,
+          "is_unitary": true,
+          "is_diagonal": true,
+          "purity": null,
+          "summary": "ndarray(shape=(2, 2), norm=1.414, imag_ratio=0.653, herm=False, sym=True, unit=True, tr=0.6173-0.9239j)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.790569,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.791, herm=False, sym=False, unit=True, tr=0.5+1.207j)"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": true,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.790569,
+          "is_hermitian": false,
+          "is_symmetric": false,
+          "is_unitary": true,
+          "is_diagonal": false,
+          "purity": null,
+          "summary": "ndarray(shape=(2, 2), norm=1.414, imag_ratio=0.791, herm=False, sym=False, unit=True, tr=0.5+1.207j)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.89542,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.895, herm=False, sym=False, unit=True, tr=0.5-1.207j)"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": true,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.89542,
+          "is_hermitian": false,
+          "is_symmetric": false,
+          "is_unitary": true,
+          "is_diagonal": false,
+          "purity": null,
+          "summary": "ndarray(shape=(2, 2), norm=1.414, imag_ratio=0.895, herm=False, sym=False, unit=True, tr=0.5-1.207j)"
+        }
+      }
+    ],
+    "PhasedXZGate._has_unitary_": [
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=2+0j)"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "True"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.653281,
+            "is_hermitian": false,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.653, herm=False, sym=True, unit=True, tr=0.6173-0.9239j)"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "True"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.790569,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.791, herm=False, sym=False, unit=True, tr=0.5+1.207j)"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "True"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.89542,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.895, herm=False, sym=False, unit=True, tr=0.5-1.207j)"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "True"
+        }
+      }
+    ],
+    "PhasedXZGate._pauli_expansion_": [
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "PhasedXZGate(cirq.PhasedXZGate(axis_phase_exponent=0.125, x_exponent=sympy.Add(symp)"
+          }
+        ],
+        "return": {
+          "type": "NotImplementedType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "NotImplementedType(NotImplemented)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "PhasedXZGate(cirq.PhasedXZGate(axis_phase_exponent=0.125, x_exponent=sympy.Add(symp)"
+          }
+        ],
+        "return": {
+          "type": "NotImplementedType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "NotImplementedType(NotImplemented)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "PhasedXZGate(cirq.PhasedXZGate(axis_phase_exponent=0.125, x_exponent=0.375, z_expon)"
+          }
+        ],
+        "return": {
+          "type": "NotImplementedType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "NotImplementedType(NotImplemented)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "PhasedXZGate(cirq.PhasedXZGate(axis_phase_exponent=0.125, x_exponent=0.375, z_expon)"
+          }
+        ],
+        "return": {
+          "type": "NotImplementedType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "NotImplementedType(NotImplemented)"
+        }
+      }
+    ],
+    "PhasedXZGate._has_stabilizer_effect_": [
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "PhasedXZGate(cirq.PhasedXZGate(axis_phase_exponent=0.125, x_exponent=sympy.Add(symp)"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "False"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "PhasedXZGate(cirq.PhasedXZGate(axis_phase_exponent=0.125, x_exponent=sympy.Add(symp)"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "False"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "PhasedXZGate(cirq.PhasedXZGate(axis_phase_exponent=0.125, x_exponent=0.375, z_expon)"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "False"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "PhasedXZGate(cirq.PhasedXZGate(axis_phase_exponent=0.125, x_exponent=0.375, z_expon)"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "False"
+        }
+      }
+    ],
+    "PhasedXZGate.canonical_clifford": [
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "PhasedXZGate(cirq.PhasedXZGate(axis_phase_exponent=0.125, x_exponent=sympy.Add(symp)"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "PhasedXZGate(cirq.PhasedXZGate(axis_phase_exponent=0.125, x_exponent=0.375, z_expon)"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "PhasedXZGate(cirq.PhasedXZGate(axis_phase_exponent=sympy.Add(sympy.Symbol('t'), sym)"
+          }
+        ],
+        "return": {
+          "type": "NoneType",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "None"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=2+0j)"
+          }
+        ],
+        "return": {
+          "type": "PhasedXZGate",
+          "is_matrix_like": true,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "is_hermitian": true,
+          "is_symmetric": true,
+          "is_unitary": true,
+          "is_diagonal": true,
+          "purity": null,
+          "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=2+0j)"
+        }
+      }
+    ],
+    "PhasedXZGate._decompose_": [
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.696302,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.696, herm=False, sym=False, unit=True, tr=0.3235-0.3359j)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=1, [LineQubit(cirq.LineQubit(0))])"
+          }
+        ],
+        "return": {
+          "type": "generator",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "generator(<generator object PhasedXZGate._decompose_ at 0x0000022C68B76DC0>)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.707107,
+            "is_hermitian": false,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.707, herm=False, sym=True, unit=True, tr=1+1j)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=1, [LineQubit(cirq.LineQubit(0))])"
+          }
+        ],
+        "return": {
+          "type": "generator",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "generator(<generator object PhasedXZGate._decompose_ at 0x0000022C68DB75E0>)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "PhasedXZGate(cirq.PhasedXZGate(axis_phase_exponent=sympy.Add(sympy.Symbol('a'), sym)"
+          },
+          {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=1, [LineQubit(cirq.LineQubit(0))])"
+          }
+        ],
+        "return": {
+          "type": "generator",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "generator(<generator object PhasedXZGate._decompose_ at 0x0000022C33A7D2F0>)"
+        }
+      }
+    ],
+    "PhasedXZGate._resolve_parameters_": [
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "PhasedXZGate(cirq.PhasedXZGate(axis_phase_exponent=sympy.Add(sympy.Symbol('a'), sym)"
+          },
+          {
+            "type": "ParamResolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "ParamResolver(cirq.ParamResolver({'x': 0.375, 'z': -0.125, 'a': 0.625}))"
+          },
+          {
+            "type": "bool",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "True"
+          }
+        ],
+        "return": {
+          "type": "PhasedXZGate",
+          "is_matrix_like": true,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.523622,
+          "is_hermitian": false,
+          "is_symmetric": false,
+          "is_unitary": true,
+          "is_diagonal": false,
+          "purity": null,
+          "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.524, herm=False, sym=False, unit=True, tr=1.507+0.2997j)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "PhasedXZGate(cirq.PhasedXZGate(axis_phase_exponent=sympy.Add(sympy.Symbol('a'), sym)"
+          },
+          {
+            "type": "ParamResolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "ParamResolver(cirq.ParamResolver({'x': 0.317, 'z': -0.829, 'a': 0.271}))"
+          },
+          {
+            "type": "bool",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "True"
+          }
+        ],
+        "return": {
+          "type": "PhasedXZGate",
+          "is_matrix_like": true,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.696302,
+          "is_hermitian": false,
+          "is_symmetric": false,
+          "is_unitary": true,
+          "is_diagonal": false,
+          "purity": null,
+          "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.696, herm=False, sym=False, unit=True, tr=0.3235+0.3359j)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "PhasedXZGate(cirq.PhasedXZGate(axis_phase_exponent=sympy.Add(sympy.Float('0.5', pre)"
+          },
+          {
+            "type": "ParamResolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "ParamResolver(cirq.ParamResolver({'z0': 0.25, 'y': -0.375, 'z1': 0.625}))"
+          },
+          {
+            "type": "bool",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "True"
+          }
+        ],
+        "return": {
+          "type": "PhasedXZGate",
+          "is_matrix_like": true,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.707107,
+          "is_hermitian": false,
+          "is_symmetric": false,
+          "is_unitary": true,
+          "is_diagonal": false,
+          "purity": null,
+          "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.707, herm=False, sym=False, unit=True, tr=0.2294+0.2294j)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "PhasedXZGate(cirq.PhasedXZGate(axis_phase_exponent=sympy.Symbol('a'), x_exponent=sy)"
+          },
+          {
+            "type": "ParamResolver",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "ParamResolver(cirq.ParamResolver({'x': 0.375, 'z': -0.625, 'a': 0.125}))"
+          },
+          {
+            "type": "bool",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "True"
+          }
+        ],
+        "return": {
+          "type": "PhasedXZGate",
+          "is_matrix_like": true,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.797056,
+          "is_hermitian": false,
+          "is_symmetric": false,
+          "is_unitary": true,
+          "is_diagonal": false,
+          "purity": null,
+          "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.797, herm=False, sym=False, unit=True, tr=0.8536-0.3536j)"
+        }
+      }
+    ],
+    "PhasedXZGate._value_equality_values_cls_": [
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=2+0j)"
+          }
+        ],
+        "return": {
+          "type": "ABCMetaImplementAnyOneOf",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "ABCMetaImplementAnyOneOf(<class 'cirq.ops.phased_x_z_gate.PhasedXZGate'>)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=2+0j)"
+          }
+        ],
+        "return": {
+          "type": "ABCMetaImplementAnyOneOf",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "ABCMetaImplementAnyOneOf(<class 'cirq.ops.phased_x_z_gate.PhasedXZGate'>)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.653281,
+            "is_hermitian": false,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.653, herm=False, sym=True, unit=True, tr=0.6173+0.9239j)"
+          }
+        ],
+        "return": {
+          "type": "ABCMetaImplementAnyOneOf",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "ABCMetaImplementAnyOneOf(<class 'cirq.ops.phased_x_z_gate.PhasedXZGate'>)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.653281,
+            "is_hermitian": false,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.653, herm=False, sym=True, unit=True, tr=0.6173+0.9239j)"
+          }
+        ],
+        "return": {
+          "type": "ABCMetaImplementAnyOneOf",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "ABCMetaImplementAnyOneOf(<class 'cirq.ops.phased_x_z_gate.PhasedXZGate'>)"
+        }
+      }
+    ],
+    "PhasedXZGate._canonical": [
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=2+0j)"
+          }
+        ],
+        "return": {
+          "type": "PhasedXZGate",
+          "is_matrix_like": true,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "is_hermitian": true,
+          "is_symmetric": true,
+          "is_unitary": true,
+          "is_diagonal": true,
+          "purity": null,
+          "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=2+0j)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=2+0j)"
+          }
+        ],
+        "return": {
+          "type": "PhasedXZGate",
+          "is_matrix_like": true,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "is_hermitian": true,
+          "is_symmetric": true,
+          "is_unitary": true,
+          "is_diagonal": true,
+          "purity": null,
+          "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=2+0j)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.653281,
+            "is_hermitian": false,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.653, herm=False, sym=True, unit=True, tr=0.6173+0.9239j)"
+          }
+        ],
+        "return": {
+          "type": "PhasedXZGate",
+          "is_matrix_like": true,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.653281,
+          "is_hermitian": false,
+          "is_symmetric": true,
+          "is_unitary": true,
+          "is_diagonal": true,
+          "purity": null,
+          "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.653, herm=False, sym=True, unit=True, tr=0.6173+0.9239j)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.653281,
+            "is_hermitian": false,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.653, herm=False, sym=True, unit=True, tr=0.6173+0.9239j)"
+          }
+        ],
+        "return": {
+          "type": "PhasedXZGate",
+          "is_matrix_like": true,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.653281,
+          "is_hermitian": false,
+          "is_symmetric": true,
+          "is_unitary": true,
+          "is_diagonal": true,
+          "purity": null,
+          "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.653, herm=False, sym=True, unit=True, tr=0.6173+0.9239j)"
+        }
+      }
+    ],
+    "PhasedXZGate._value_equality_values_": [
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=2+0j)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=3, [PeriodicValue(cirq.PeriodicValue(0.0, 2)), PeriodicValue(cirq.PeriodicValue(0.0, 2)), PeriodicValue(cirq.PeriodicValue(0, 2))])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=2+0j)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=3, [PeriodicValue(cirq.PeriodicValue(0.0, 2)), PeriodicValue(cirq.PeriodicValue(0.0, 2)), PeriodicValue(cirq.PeriodicValue(0, 2))])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.653281,
+            "is_hermitian": false,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.653, herm=False, sym=True, unit=True, tr=0.6173+0.9239j)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=3, [PeriodicValue(cirq.PeriodicValue(0.0, 2)), PeriodicValue(cirq.PeriodicValue(0.625, 2)), PeriodicValue(cirq.PeriodicValue(0, 2))])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.653281,
+            "is_hermitian": false,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.653, herm=False, sym=True, unit=True, tr=0.6173+0.9239j)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=3, [PeriodicValue(cirq.PeriodicValue(0.0, 2)), PeriodicValue(cirq.PeriodicValue(0.625, 2)), PeriodicValue(cirq.PeriodicValue(0, 2))])"
+        }
+      }
+    ],
+    "PhasedXZGate._value_equality_approximate_values_": [
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.707107,
+            "is_hermitian": false,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.707, herm=False, sym=True, unit=True, tr=1-1j)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=3, [PeriodicValue(cirq.PeriodicValue(0.0, 2)), PeriodicValue(cirq.PeriodicValue(1.5, 2)), PeriodicValue(cirq.PeriodicValue(0, 2))])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.707107,
+            "is_hermitian": false,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.707, herm=False, sym=True, unit=True, tr=1-1j)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=3, [PeriodicValue(cirq.PeriodicValue(0.0, 2)), PeriodicValue(cirq.PeriodicValue(1.5, 2)), PeriodicValue(cirq.PeriodicValue(0, 2))])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=3, [PeriodicValue(cirq.PeriodicValue(0.0, 2)), PeriodicValue(cirq.PeriodicValue(1.0, 2)), PeriodicValue(cirq.PeriodicValue(0, 2))])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=3, [PeriodicValue(cirq.PeriodicValue(0.0, 2)), PeriodicValue(cirq.PeriodicValue(1.0, 2)), PeriodicValue(cirq.PeriodicValue(0, 2))])"
+        }
+      }
+    ],
+    "PhasedXZGate._approx_eq_": [
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.707107,
+            "is_hermitian": false,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.707, herm=False, sym=True, unit=True, tr=1-1j)"
+          },
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.707107,
+            "is_hermitian": false,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.707, herm=False, sym=True, unit=True, tr=1-1j)"
+          },
+          {
+            "type": "float",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "1e-12"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "True"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)"
+          },
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)"
+          },
+          {
+            "type": "float",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "1e-12"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "True"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.680726,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.681, herm=False, sym=False, unit=True, tr=1.207+0.5j)"
+          },
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.732538,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.733, herm=False, sym=False, unit=True, tr=0.5+1.207j)"
+          },
+          {
+            "type": "float",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "1e-12"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "True"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.742817,
+            "is_hermitian": false,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.743, herm=False, sym=True, unit=True, tr=1.207+0.5j)"
+          },
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.669495,
+            "is_hermitian": false,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.669, herm=False, sym=True, unit=True, tr=0.5+1.207j)"
+          },
+          {
+            "type": "float",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "1e-12"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "True"
+        }
+      }
+    ],
+    "_canonical_xza_mod_2": [
+      {
+        "args": [
+          {
+            "type": "float",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          },
+          {
+            "type": "float",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "3.5"
+          },
+          {
+            "type": "float",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0.375"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=3, [0, 1.5, 0])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "float",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          },
+          {
+            "type": "float",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "1.5"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=3, [0, 1.5, 0])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "float",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "2"
+          },
+          {
+            "type": "float",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "-3"
+          },
+          {
+            "type": "float",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "17"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=3, [0, 1, 0])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "float",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          },
+          {
+            "type": "float",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "1"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "summary": "tuple(len=3, [0, 1, 0])"
+        }
+      }
+    ],
+    "PhasedXZGate.with_z_exponent": [
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.707107,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.707, herm=False, sym=False, unit=True, tr=1.153+1.153j)"
+          },
+          {
+            "type": "float",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "-0.625"
+          }
+        ],
+        "return": {
+          "type": "PhasedXZGate",
+          "is_matrix_like": true,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.701938,
+          "is_hermitian": false,
+          "is_symmetric": false,
+          "is_unitary": true,
+          "is_diagonal": false,
+          "purity": null,
+          "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.702, herm=False, sym=False, unit=True, tr=0.8536-0.3536j)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.707107,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.707, herm=False, sym=False, unit=True, tr=1.153+1.153j)"
+          },
+          {
+            "type": "Add",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "Add(z + 1/4)"
+          }
+        ],
+        "return": {
+          "type": "PhasedXZGate",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "PhasedXZGate(cirq.PhasedXZGate(axis_phase_exponent=-0.25, x_exponent=0.375, z_expon)"
+        }
+      }
+    ],
+    "PhasedXZGate._phase_by_": [
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.696302,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.696, herm=False, sym=False, unit=True, tr=0.3235-0.3359j)"
+          },
+          {
+            "type": "float",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "PhasedXZGate",
+          "is_matrix_like": true,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.696302,
+          "is_hermitian": false,
+          "is_symmetric": false,
+          "is_unitary": true,
+          "is_diagonal": false,
+          "purity": null,
+          "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.696, herm=False, sym=False, unit=True, tr=0.3235-0.3359j)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.696302,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.696, herm=False, sym=False, unit=True, tr=0.3235-0.3359j)"
+          },
+          {
+            "type": "float",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "-0"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "PhasedXZGate",
+          "is_matrix_like": true,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.696302,
+          "is_hermitian": false,
+          "is_symmetric": false,
+          "is_unitary": true,
+          "is_diagonal": false,
+          "purity": null,
+          "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.696, herm=False, sym=False, unit=True, tr=0.3235-0.3359j)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.696302,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.696, herm=False, sym=False, unit=True, tr=0.3235-0.3359j)"
+          },
+          {
+            "type": "float",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0.125"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "PhasedXZGate",
+          "is_matrix_like": true,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.695795,
+          "is_hermitian": false,
+          "is_symmetric": false,
+          "is_unitary": true,
+          "is_diagonal": false,
+          "purity": null,
+          "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.696, herm=False, sym=False, unit=True, tr=0.3235-0.3359j)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.695795,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.696, herm=False, sym=False, unit=True, tr=0.3235-0.3359j)"
+          },
+          {
+            "type": "float",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "-0.125"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "PhasedXZGate",
+          "is_matrix_like": true,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.696302,
+          "is_hermitian": false,
+          "is_symmetric": false,
+          "is_unitary": true,
+          "is_diagonal": false,
+          "purity": null,
+          "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.696, herm=False, sym=False, unit=True, tr=0.3235-0.3359j)"
+        }
+      }
+    ],
+    "PhasedXZGate._circuit_diagram_info_": [
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.612372,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.612, herm=False, sym=False, unit=True, tr=1.207-0.5j)"
+          },
+          {
+            "type": "CircuitDiagramInfoArgs",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "CircuitDiagramInfoArgs(cirq.CircuitDiagramInfoArgs(known_qubits=None, known_qubit_count=None,)"
+          }
+        ],
+        "return": {
+          "type": "str",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "'PhXZ(a=0.125,x=-0.5,z=0.25)'"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.612372,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.612, herm=False, sym=False, unit=True, tr=1.207-0.5j)"
+          },
+          {
+            "type": "CircuitDiagramInfoArgs",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "CircuitDiagramInfoArgs(cirq.CircuitDiagramInfoArgs(known_qubits=None, known_qubit_count=None,)"
+          }
+        ],
+        "return": {
+          "type": "str",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "'PhXZ(a=0.125,x=-0.5,z=0.25)'"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.656494,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.656, herm=False, sym=False, unit=True, tr=0.01735+0.01002j)"
+          },
+          {
+            "type": "CircuitDiagramInfoArgs",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "CircuitDiagramInfoArgs(cirq.CircuitDiagramInfoArgs(known_qubits=None, known_qubit_count=1, us)"
+          }
+        ],
+        "return": {
+          "type": "str",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "'PhXZ(a=0.12,x=-0.65,z=0.99)'"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "PhasedXZGate(cirq.PhasedXZGate(axis_phase_exponent=sympy.Symbol('a'), x_exponent=sy)"
+          },
+          {
+            "type": "CircuitDiagramInfoArgs",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "CircuitDiagramInfoArgs(cirq.CircuitDiagramInfoArgs(known_qubits=None, known_qubit_count=None,)"
+          }
+        ],
+        "return": {
+          "type": "str",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "'PhXZ(a=a,x=x,z=z)'"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "PhasedXZGate(cirq.PhasedXZGate(axis_phase_exponent=sympy.Symbol('a'), x_exponent=sy)"
+          },
+          {
+            "type": "CircuitDiagramInfoArgs",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "CircuitDiagramInfoArgs(cirq.CircuitDiagramInfoArgs(known_qubits=None, known_qubit_count=1, us)"
+          }
+        ],
+        "return": {
+          "type": "str",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "'PhXZ(a=a,x=x,z=z)'"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.656494,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.656, herm=False, sym=False, unit=True, tr=0.01735+0.01002j)"
+          },
+          {
+            "type": "CircuitDiagramInfoArgs",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "CircuitDiagramInfoArgs(cirq.CircuitDiagramInfoArgs(known_qubits=None, known_qubit_count=1, us)"
+          }
+        ],
+        "return": {
+          "type": "str",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "'PhXZ(a=0.12,x=-0.65,z=0.99)'"
+        }
+      }
+    ],
+    "PhasedXZGate._json_dict_": [
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.742817,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.743, herm=False, sym=False, unit=True, tr=-0.2071+0.5j)"
+          }
+        ],
+        "return": {
+          "type": "dict",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "summary": "dict(len=3, keys=['axis_phase_exponent', 'x_exponent', 'z_exponent'])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.742817,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.743, herm=False, sym=False, unit=True, tr=-0.2071+0.5j)"
+          }
+        ],
+        "return": {
+          "type": "dict",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "summary": "dict(len=3, keys=['axis_phase_exponent', 'x_exponent', 'z_exponent'])"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "PhasedXZGate(cirq.PhasedXZGate(axis_phase_exponent=sympy.Add(sympy.Mul(sympy.Intege)"
+          }
+        ],
+        "return": {
+          "type": "dict",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "summary": "dict(len=3, keys=['axis_phase_exponent', 'x_exponent', 'z_exponent'])"
+        }
+      }
+    ],
+    "PhasedXZGate._qasm_": [
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.484598,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.485, herm=False, sym=False, unit=True, tr=0+0j)"
+          }
+        ],
+        "return": {
+          "type": "str",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "'u3(pi*0.25,pi*0.625,pi*0.375) q[0];\\n'"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.484598,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.485, herm=False, sym=False, unit=True, tr=0+0j)"
+          }
+        ],
+        "return": {
+          "type": "str",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "'u3(pi*0.25,pi*0.625,pi*0.375) q[0];\\n'"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.707107,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.707, herm=False, sym=False, unit=True, tr=0+1j)"
+          }
+        ],
+        "return": {
+          "type": "str",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "'u3(pi*0.5,pi*0.5,0) q[0];\\n'"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "PhasedXZGate",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.707107,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.707, herm=False, sym=False, unit=True, tr=0+1j)"
+          }
+        ],
+        "return": {
+          "type": "str",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "'u3(pi*0.5,pi*0.5,0) q[0];\\n'"
+        }
+      }
+    ]
+  },
+  "exc_cache": {
+    "PhasedXZGate._resolve_parameters_": [
+      {
+        "exc_type": "ValueError",
+        "msg": "Complex exponent (0.25+0.5j) not allowed in cirq.PhasedXZGate",
+        "args": [
+          "PhasedXZGate(cirq.PhasedXZGate(axis_phase_exponent=0.125, x_exponent=sympy.Symbol(')",
+          "ParamResolver(cirq.ParamResolver({'t': (0.25+0.5j)}))",
+          "True"
+        ]
+      },
+      {
+        "exc_type": "ValueError",
+        "msg": "Complex exponent (0.25+0.5j) not allowed in cirq.PhasedXZGate",
+        "args": [
+          "PhasedXZGate(cirq.PhasedXZGate(axis_phase_exponent=0.125, x_exponent=0.375, z_expon)",
+          "ParamResolver(cirq.ParamResolver({'t': (0.25+0.5j)}))",
+          "True"
+        ]
+      }
+    ],
+    "PhasedXZGate._phase_by_": [
+      {
+        "exc_type": "AssertionError",
+        "msg": "",
+        "args": [
+          "PhasedXZGate(cirq.PhasedXZGate(axis_phase_exponent=sympy.Symbol('a'), x_exponent=sy)",
+          "0.125",
+          "-1"
+        ]
+      },
+      {
+        "exc_type": "AssertionError",
+        "msg": "",
+        "args": [
+          "PhasedXZGate(cirq.PhasedXZGate(axis_phase_exponent=sympy.Symbol('a'), x_exponent=sy)",
+          "0.125",
+          "1"
+        ]
+      }
+    ],
+    "PhasedXZGate._qasm_": [
+      {
+        "exc_type": "ValueError",
+        "msg": "QASM version 9.9 output is not supported.",
+        "args": [
+          "PhasedXZGate(shape=(2, 2), n_q=1, norm=1.414, imag_ratio=0.485, herm=False, sym=False, unit=True, tr=0+0j)"
+        ]
+      }
+    ]
+  },
+  "base_meta": {
+    "profile": "gpt_astra",
+    "family": "GPT",
+    "protocol": "responses",
+    "endpoint_url": "https://drc.totokens.cc/responses",
+    "requested_model": "gpt-6-astra",
+    "api_calls": 2,
+    "max_calls": 8,
+    "input_tokens": 7191,
+    "output_tokens": 21117,
+    "reasoning_tokens": 10922,
+    "cached_tokens": 0,
+    "cache_write_tokens": 0,
+    "total_tokens": 28308,
+    "base_tokens": 28308,
+    "p3_tokens": 0,
+    "p3_input_tokens": 0,
+    "p3_output_tokens": 0,
+    "p3_reasoning_tokens": 0,
+    "p3_cached_tokens": 0,
+    "llm_error_count": 0,
+    "llm_errors": [],
+    "length_truncations": 0,
+    "finish_reasons": [
+      "completed",
+      "completed"
+    ],
+    "temperature_echoes": [
+      "0.0",
+      "1.0"
+    ],
+    "reasoning_echo_sample": {
+      "effort": "xhigh",
+      "summary": null,
+      "context": "all_turns",
+      "mode": "standard"
+    },
+    "call_records": [
+      {
+        "call_idx": 1,
+        "timestamp": "2026-12-24T23:55:41",
+        "returned_model": "gpt-6-astra",
+        "finish_reason": "completed",
+        "truncated": false,
+        "input_tokens": 4825,
+        "output_tokens": 20789,
+        "reasoning_tokens": 10876,
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "temperature_echo": 1.0,
+        "reasoning_echo": {
+          "effort": "xhigh",
+          "context": "all_turns",
+          "summary": null,
+          "mode": "standard"
+        },
+        "wall_sec": 299.4,
+        "retries": 0
+      },
+      {
+        "call_idx": 2,
+        "timestamp": "2026-12-24T23:56:12",
+        "returned_model": "gpt-6-astra",
+        "finish_reason": "completed",
+        "truncated": false,
+        "input_tokens": 2366,
+        "output_tokens": 328,
+        "reasoning_tokens": 46,
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "temperature_echo": 0.0,
+        "reasoning_echo": {
+          "effort": "xhigh",
+          "summary": null,
+          "context": "all_turns",
+          "mode": "standard"
+        },
+        "wall_sec": 9.62,
+        "retries": 0
+      }
+    ],
+    "gen_wall_sec": 347.27,
+    "base_wall_sec": 347.27,
+    "p3_wall_sec": 0.0,
+    "diag_probe_wall_sec": 0.0,
+    "returned_models": [
+      "gpt-6-astra"
+    ],
+    "token_usage_complete": true,
+    "infra_retry_count": 0,
+    "shared_base": "gpt_astra/cirq.ops.phased_x_z_gate/seed42"
+  },
+  "base_cov_pct": 99.44,
+  "generation_sha256": "d36f4b8fd4e1da49a5b7881ab3d355660dc62d10efe3eb373d7b56a8ce7e7abe"
+}

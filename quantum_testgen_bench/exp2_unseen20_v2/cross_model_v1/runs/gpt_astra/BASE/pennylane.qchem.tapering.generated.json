@@ -1,0 +1,2687 @@
+{
+  "schema": 1,
+  "generation_id": "897935f085d44b3b94c5fd612f8c376c",
+  "method": "BASE",
+  "module_import": "pennylane.qchem.tapering",
+  "freeze_id": "13e323f3a705b86f72c1b284fb9cabef9b34d9ff0b8496c1b82abfc6ba1f0a8f",
+  "base_id": null,
+  "codes": {
+    "BASE": "# === Segment 0 ===\nimport itertools\nimport numpy as np\nimport pennylane as qml\nimport pytest\nfrom numpy.testing import assert_allclose, assert_array_equal\nfrom scipy.linalg import expm\nfrom pennylane.pauli import PauliSentence, PauliWord, pauli_sentence\nfrom pennylane.qchem.tapering import _build_callables, _build_generator, _kernel, _split_pauli_sentence, _taper_pauli_sentence, clifford, optimal_sector, paulix_ops, symmetry_generators, taper, taper_hf, taper_operation\nATOL = 1e-09\n_PAULI = {'I': np.eye(2, dtype=complex), 'X': np.array([[0, 1], [1, 0]], dtype=complex), 'Y': np.array([[0, -1j], [1j, 0]], dtype=complex), 'Z': np.diag([1, -1]).astype(complex)}\n_PROBLEMS = {'two_qubit': {'n': 2, 'terms': [('II', 0.23), ('ZI', 0.61), ('IZ', -0.37), ('XX', 0.19), ('YY', -0.11), ('XY', 0.17), ('YX', -0.07), ('ZZ', 0.04)], 'generators': ['ZZ'], 'x_wires': [1], 'discovered': ['ZZ']}, 'three_qubit_one_symmetry': {'n': 3, 'terms': [('III', 0.23), ('ZII', 0.61), ('IIZ', -0.37), ('XIX', 0.19), ('YIY', -0.11), ('XIY', 0.17), ('YIX', -0.07), ('IXI', 0.13), ('IYI', -0.21), ('IZI', 0.09), ('XZX', 0.15), ('ZZI', 0.12)], 'generators': ['ZIZ'], 'x_wires': [2], 'discovered': ['ZIZ']}, 'three_qubit_two_symmetries': {'n': 3, 'terms': [('III', 0.23), ('ZII', 0.61), ('IIZ', -0.37), ('XIX', 0.19), ('YIY', -0.11), ('XIY', 0.17), ('YIX', -0.07), ('IZI', 0.09), ('XZX', 0.15), ('ZZI', 0.12), ('ZIZ', 0.04)], 'generators': ['ZIZ', 'IZI'], 'x_wires': [2, 1], 'discovered': ['IZI', 'ZIZ']}}\n\ndef _kron_all(factors):\n    result = np.array([1.0], dtype=complex)\n    for factor in factors:\n        result = np.kron(result, factor)\n    return result\n\ndef _pauli_matrix(word):\n    return _kron_all([_PAULI[letter] for letter in word])\n\ndef _word_operator(word):\n    constructors = {'X': qml.X, 'Y': qml.Y, 'Z': qml.Z}\n    factors = [constructors[letter](wire) for wire, letter in enumerate(word) if letter != 'I']\n    if not factors:\n        return qml.Identity(wires=list(range(len(word))))\n    if len(factors) == 1:\n        return factors[0]\n    return qml.prod(*factors)\n\ndef _hamiltonian(terms):\n    return qml.Hamiltonian([coefficient for _, coefficient in terms], [_word_operator(word) for word, _ in terms])\n\ndef _dense_hamiltonian(terms):\n    dimension = 2 ** len(terms[0][0])\n    return sum((coefficient * _pauli_matrix(word) for word, coefficient in terms), np.zeros((dimension, dimension), dtype=complex))\n\ndef _reference_clifford(n, generator_words, x_wires):\n    result = np.eye(2 ** n, dtype=complex)\n    for word, wire in zip(generator_words, x_wires):\n        x_word = ''.join(('X' if i == wire else 'I' for i in range(n)))\n        result = result @ ((_pauli_matrix(word) + _pauli_matrix(x_word)) / np.sqrt(2))\n    return result\n\ndef _sector_embedding(n, x_wires, sector):\n    \"\"\"Embed the retained register into the requested joint X eigenspace.\"\"\"\n    kept_wires = [wire for wire in range(n) if wire not in x_wires]\n    eigenvalues = dict(zip(x_wires, sector))\n    columns = []\n    for bits in itertools.product((0, 1), repeat=len(kept_wires)):\n        kept_bits = dict(zip(kept_wires, bits))\n        factors = []\n        for wire in range(n):\n            if wire in eigenvalues:\n                factors.append(np.array([1, eigenvalues[wire]], dtype=complex) / np.sqrt(2))\n            else:\n                factors.append(np.eye(2, dtype=complex)[:, kept_bits[wire]])\n        columns.append(_kron_all(factors))\n    return np.column_stack(columns)\n\ndef _problem(name):\n    specification = _PROBLEMS[name]\n    generators = [_word_operator(word) for word in specification['generators']]\n    x_ops = [qml.X(wire) for wire in specification['x_wires']]\n    return (specification, _hamiltonian(specification['terms']), generators, x_ops)\n\ndef _circuit_matrix(operations, wire_order):\n    result = np.eye(2 ** len(wire_order), dtype=complex)\n    for operation in operations:\n        result = np.asarray(qml.matrix(operation, wire_order=wire_order)) @ result\n    return result\n\ndef _assert_equal_up_to_global_phase(actual, expected, atol=ATOL):\n    actual = np.asarray(actual)\n    expected = np.asarray(expected)\n    overlap = np.vdot(expected, actual) / np.vdot(expected, expected)\n    assert_allclose(abs(overlap), 1.0, atol=atol, rtol=0)\n    assert_allclose(actual, overlap * expected, atol=atol, rtol=0)\n_SECTOR_CASES = [pytest.param(name, sector, id=f'{name}-{sector}') for name, specification in _PROBLEMS.items() for sector in itertools.product((-1, 1), repeat=len(specification['generators']))]\n\n@pytest.mark.parametrize('matrix, expected', [([[1, 0, 1, 1], [0, 1, 1, 0]], [[1, 1, 1, 0], [1, 0, 0, 1]]), ([[0, 1, 0, 1], [0, 0, 1, 1]], [[1, 0, 0, 0], [0, 1, 1, 1]]), ([[1, 0, 0], [0, 1, 0], [0, 0, 1]], []), ([[1, 1]], [[1, 1]])])\ndef test_kernel_exact_basis_and_complete_binary_nullspace_s0_1(matrix, expected):\n    matrix = np.asarray(matrix, dtype=int)\n    original = matrix.copy()\n    basis = _kernel(matrix)\n    expected = np.asarray(expected, dtype=int).reshape(-1, matrix.shape[1])\n    assert_array_equal(basis, expected)\n    assert_array_equal(matrix, original)\n    assert np.issubdtype(basis.dtype, np.integer)\n    assert np.all((basis == 0) | (basis == 1))\n    assert_array_equal(matrix @ basis.T % 2, np.zeros((matrix.shape[0], len(basis)), dtype=int))\n    actual_nullspace = {tuple(vector) for vector in itertools.product((0, 1), repeat=matrix.shape[1]) if np.all(matrix @ np.asarray(vector) % 2 == 0)}\n    span = {tuple(np.asarray(coefficients, dtype=int) @ basis % 2) for coefficients in itertools.product((0, 1), repeat=len(basis))}\n    assert span == actual_nullspace\n    assert len(span) == 2 ** len(basis)\n\n@pytest.mark.parametrize('name', list(_PROBLEMS))\ndef test_symmetry_generators_are_expected_independent_commuting_involutions_s0_2(name):\n    specification, hamiltonian, _, _ = _problem(name)\n    n = specification['n']\n    h_matrix = _dense_hamiltonian(specification['terms'])\n    generators = symmetry_generators(hamiltonian)\n    matrices = [np.asarray(qml.matrix(generator, wire_order=list(range(n)))) for generator in generators]\n    assert len(matrices) == len(specification['discovered'])\n    for actual, word in zip(matrices, specification['discovered']):\n        assert_allclose(actual, _pauli_matrix(word), atol=ATOL, rtol=0)\n        assert_allclose(actual.conj().T, actual, atol=ATOL, rtol=0)\n        assert_allclose(actual @ actual, np.eye(2 ** n), atol=ATOL, rtol=0)\n        assert_allclose(actual @ h_matrix, h_matrix @ actual, atol=ATOL, rtol=0)\n    for first, second in itertools.combinations(matrices, 2):\n        assert_allclose(first @ second, second @ first, atol=ATOL, rtol=0)\n    products = []\n    for exponents in itertools.product((0, 1), repeat=len(matrices)):\n        value = np.eye(2 ** n, dtype=complex)\n        for exponent, matrix in zip(exponents, matrices):\n            if exponent:\n                value = value @ matrix\n        products.append(value)\n    gram = np.array([[np.trace(a.conj().T @ b) / 2 ** n for b in products] for a in products])\n    assert_allclose(gram, np.eye(len(products)), atol=ATOL, rtol=0)\n\n@pytest.mark.parametrize('letter', ['X', 'Y', 'Z'])\ndef test_symmetry_generators_handle_each_single_qubit_pauli_s0_3(letter):\n    generators = symmetry_generators(0.73 * _word_operator(letter))\n    assert len(generators) == 1\n    assert_allclose(qml.matrix(generators[0], wire_order=[0]), _PAULI[letter], atol=ATOL, rtol=0)\n\ndef test_symmetry_generators_return_empty_for_trivial_pauli_centralizer_s0_4():\n    hamiltonian = qml.Hamiltonian([0.31, -0.27, 0.43], [qml.X(0), qml.Y(0), qml.Z(0)])\n    assert symmetry_generators(hamiltonian) == []\n\n@pytest.mark.parametrize('words, expected_wires', [(['ZIZ', 'IZI'], [2, 1]), (['ZZI', 'IZZ'], [0, 2]), (['ZZZ'], [2])])\ndef test_paulix_ops_select_highest_available_wire_with_correct_commutation_s0_5(words, expected_wires):\n    n = len(words[0])\n    generators = [_word_operator(word) for word in words]\n    x_ops = paulix_ops(generators, n)\n    assert [list(operation.wires) for operation in x_ops] == [[wire] for wire in expected_wires]\n    for index, operation in enumerate(x_ops):\n        x_matrix = qml.matrix(operation, wire_order=list(range(n)))\n        expected_word = ''.join(('X' if wire == expected_wires[index] else 'I' for wire in range(n)))\n        assert_allclose(x_matrix, _pauli_matrix(expected_word), atol=ATOL, rtol=0)\n        for other_index, word in enumerate(words):\n            generator_matrix = _pauli_matrix(word)\n            sign = -1 if index == other_index else 1\n            assert_allclose(x_matrix @ generator_matrix, sign * generator_matrix @ x_matrix, atol=ATOL, rtol=0)\n\ndef test_paulix_ops_return_no_candidate_for_an_x_only_generator_s0_6():\n    assert paulix_ops([qml.X(0)], num_qubits=1) == []\n\n@pytest.mark.parametrize('name', list(_PROBLEMS))\ndef test_clifford_matches_explicit_formula_and_exchanges_generators_with_x_s0_7(name):\n    specification, _, generators, x_ops = _problem(name)\n    n = specification['n']\n    wire_order = list(range(n))\n    actual = np.asarray(qml.matrix(clifford(generators, x_ops), wire_order=wire_order))\n    expected = _reference_clifford(n, specification['generators'], specification['x_wires'])\n    assert_allclose(actual, expected, atol=ATOL, rtol=0)\n    assert_allclose(actual.conj().T @ actual, np.eye(2 ** n), atol=ATOL, rtol=0)\n    assert_allclose(actual @ actual, np.eye(2 ** n), atol=ATOL, rtol=0)\n    for generator, x_op in zip(generators, x_ops):\n        g_matrix = qml.matrix(generator, wire_order=wire_order)\n        x_matrix = qml.matrix(x_op, wire_order=wire_order)\n        assert_allclose(actual @ g_matrix @ actual, x_matrix, atol=ATOL, rtol=0)\n        assert_allclose(actual @ x_matrix @ actual, g_matrix, atol=ATOL, rtol=0)\n\n@pytest.mark.parametrize('max_size', [1, 2, 3, 5, 20])\ndef test_split_pauli_sentence_preserves_order_coefficients_and_input_s0_8(max_size):\n    sentence = PauliSentence({PauliWord({}): 0.2, PauliWord({0: 'X'}): -0.3j, PauliWord({1: 'Y'}): 0.7 + 0.1j, PauliWord({0: 'Z', 1: 'X'}): -0.4, PauliWord({0: 'Z', 1: 'Z'}): 0.9})\n    original = list(sentence.items())\n    chunks = list(_split_pauli_sentence(sentence, max_size=max_size))\n    assert [len(chunk) for chunk in chunks] == [min(max_size, len(sentence) - start) for start in range(0, len(sentence), max_size)]\n    assert [item for chunk in chunks for item in chunk.items()] == original\n    assert list(sentence.items()) == original\n    first_word = next(iter(chunks[0]))\n    chunks[0][first_word] = 123.0\n    assert list(sentence.items()) == original\n\ndef test_split_pauli_sentence_empty_input_and_zero_chunk_size_s0_9():\n    assert list(_split_pauli_sentence(PauliSentence({}), max_size=2)) == []\n    with pytest.raises(ValueError):\n        list(_split_pauli_sentence(PauliSentence({PauliWord({0: 'X'}): 1.0}), max_size=0))\n\n@pytest.mark.parametrize('name, sector', _SECTOR_CASES)\ndef test_taper_equals_independent_sector_projection_and_preserves_dynamics_s0_10(name, sector):\n    specification, hamiltonian, generators, x_ops = _problem(name)\n    n = specification['n']\n    original_sentence = dict(pauli_sentence(hamiltonian))\n    retained_wires = list(range(n - len(x_ops)))\n    result = taper(hamiltonian, generators, x_ops, sector)\n    actual = np.asarray(qml.matrix(result, wire_order=retained_wires))\n    clifford_matrix = _reference_clifford(n, specification['generators'], specification['x_wires'])\n    embedding = clifford_matrix @ _sector_embedding(n, specification['x_wires'], sector)\n    h_matrix = _dense_hamiltonian(specification['terms'])\n    expected = embedding.conj().T @ h_matrix @ embedding\n    assert set(result.wires) == set(retained_wires)\n    assert dict(pauli_sentence(hamiltonian)) == original_sentence\n    assert_allclose(actual, expected, atol=ATOL, rtol=0)\n    assert_allclose(actual.conj().T, actual, atol=ATOL, rtol=0)\n    assert_allclose(embedding.conj().T @ embedding, np.eye(actual.shape[0]), atol=ATOL, rtol=0)\n    assert_allclose(h_matrix @ embedding, embedding @ actual, atol=ATOL, rtol=0)\n    rng = np.random.default_rng(42)\n    state = rng.normal(size=actual.shape[0]) + 1j * rng.normal(size=actual.shape[0])\n    state /= np.linalg.norm(state)\n    full_state = embedding @ state\n    assert_allclose(np.vdot(full_state, full_state), 1.0, atol=ATOL, rtol=0)\n    assert_allclose(np.vdot(state, actual @ state), np.vdot(full_state, h_matrix @ full_state), atol=ATOL, rtol=0)\n    assert_allclose(expm(-0.23j * h_matrix) @ full_state, embedding @ (expm(-0.23j * actual) @ state), atol=ATOL, rtol=0)\n    for generator, eigenvalue in zip(generators, sector):\n        assert_allclose(qml.matrix(generator, wire_order=list(range(n))) @ full_state, eigenvalue * full_state, atol=ATOL, rtol=0)\n\n@pytest.mark.parametrize('name', list(_PROBLEMS))\ndef test_all_tapered_sectors_reconstruct_full_spectrum_and_trace_s0_11(name):\n    specification, hamiltonian, generators, x_ops = _problem(name)\n    reduced_wire_order = list(range(specification['n'] - len(x_ops)))\n    eigenvalues = []\n    trace_sum = 0j\n    for sector in itertools.product((-1, 1), repeat=len(generators)):\n        reduced = qml.matrix(taper(hamiltonian, generators, x_ops, sector), wire_order=reduced_wire_order)\n        eigenvalues.extend(np.linalg.eigvalsh(reduced))\n        trace_sum += np.trace(reduced)\n    full_matrix = _dense_hamiltonian(specification['terms'])\n    assert_allclose(np.sort(eigenvalues), np.linalg.eigvalsh(full_matrix), atol=ATOL, rtol=0)\n    assert_allclose(trace_sum, np.trace(full_matrix), atol=ATOL, rtol=0)\n\ndef test_taper_chunking_matches_dense_projection_without_mutating_sentence_s0_12(monkeypatch):\n    specification, hamiltonian, generators, x_ops = _problem('three_qubit_two_symmetries')\n    sentence = pauli_sentence(hamiltonian)\n    original = dict(sentence)\n    monkeypatch.setattr('pennylane.qchem.tapering.PAULI_SENTENCE_MEMORY_SPLITTING_SIZE', 1)\n    result = _taper_pauli_sentence(sentence, generators, x_ops, [-1, 1])\n    embedding = _reference_clifford(3, specification['generators'], specification['x_wires']) @ _sector_embedding(3, specification['x_wires'], [-1, 1])\n    expected = embedding.conj().T @ _dense_hamiltonian(specification['terms']) @ embedding\n    assert_allclose(qml.matrix(result, wire_order=[0]), expected, atol=ATOL, rtol=0)\n    assert dict(sentence) == original\n\n@pytest.mark.parametrize('imaginary_part, expected_imaginary_part', [(1e-10, 0.0), (0.2, 0.2)])\ndef test_taper_discards_only_numerically_negligible_imaginary_coefficients_s0_13(imaginary_part, expected_imaginary_part):\n    hamiltonian = qml.Hamiltonian([0.7 + 1j * imaginary_part, 0.2], [qml.Z(0), qml.Z(1)])\n    result = taper(hamiltonian, [qml.Z(0) @ qml.Z(1)], [qml.X(1)], [-1])\n    expected = (0.5 + 1j * expected_imaginary_part) * _PAULI['Z']\n    assert_allclose(qml.matrix(result, wire_order=[0]), expected, atol=1e-12, rtol=0)\n    coefficients = np.asarray(list(pauli_sentence(result).values()), dtype=complex)\n    if expected_imaginary_part == 0:\n        assert_array_equal(coefficients.imag, np.zeros(len(coefficients)))\n    else:\n        assert np.max(np.abs(coefficients.imag)) > 0.1\n\n@pytest.mark.parametrize('case', ['unused_wire', 'constant', 'zero'])\ndef test_taper_retains_all_surviving_wires_after_cancellation_s0_14(case):\n    if case == 'unused_wire':\n        terms = [('ZII', 1.0), ('IZI', 1.0), ('IZZ', 1.0)]\n        expected = _pauli_matrix('ZI')\n    else:\n        terms = [('ZII', 1.0), ('ZIZ', 1.0), ('IZI', 1.0), ('IZZ', 1.0)]\n        if case == 'constant':\n            terms.append(('IIZ', 0.25))\n        expected = (-0.25 if case == 'constant' else 0.0) * np.eye(4)\n    result = taper(_hamiltonian(terms), [qml.Z(2)], [qml.X(2)], [-1])\n    assert set(result.wires) == {0, 1}\n    assert_allclose(qml.matrix(result, wire_order=[0, 1]), expected, atol=ATOL, rtol=0)\n\n@pytest.mark.parametrize('electrons, expected', [(1, [-1, 1]), (2, [-1, -1]), (3, [1, -1])])\ndef test_optimal_sector_matches_hartree_fock_generator_eigenvalues_s0_15(electrons, expected):\n    _, hamiltonian, generators, _ = _problem('three_qubit_two_symmetries')\n    result = optimal_sector(hamiltonian, generators, electrons)\n    assert result == expected\n    bits = [int(wire < electrons) for wire in range(3)]\n    state = _kron_all([np.eye(2)[:, bit] for bit in bits])\n    for generator, eigenvalue in zip(generators, result):\n        assert_allclose(qml.matrix(generator, wire_order=[0, 1, 2]) @ state, eigenvalue * state, atol=ATOL, rtol=0)\n\n@pytest.mark.parametrize('electrons', [-2, 0, 4])\ndef test_optimal_sector_rejects_invalid_electron_counts_s0_16(electrons):\n    _, hamiltonian, generators, _ = _problem('three_qubit_two_symmetries')\n    message = 'greater than zero' if electrons <= 0 else 'cannot be smaller'\n    with pytest.raises(ValueError, match=message):\n        optimal_sector(hamiltonian, generators, electrons)\n\ndef test_optimal_sector_with_no_generators_has_no_sector_labels_s0_17():\n    assert optimal_sector(qml.Z(0), [], active_electrons=1) == []\n\n@pytest.mark.parametrize('electrons', [0, 1, 2, 3])\n@pytest.mark.parametrize('removed_wire', [0, 2])\ndef test_taper_hf_matches_projected_normalized_computational_state_s0_18(electrons, removed_wire):\n    generators = [_word_operator('ZZZ')]\n    x_ops = [qml.X(removed_wire)]\n    sector = [(-1) ** electrons]\n    original_bits = np.array([int(wire < electrons) for wire in range(3)])\n    expected_bits = np.delete(original_bits, removed_wire)\n    result = taper_hf(generators, x_ops, sector, electrons, num_wires=3)\n    assert_array_equal(result, expected_bits)\n    assert np.issubdtype(result.dtype, np.integer)\n    assert np.all((result == 0) | (result == 1))\n    full_state = _kron_all([np.eye(2)[:, bit] for bit in original_bits])\n    expected_state = _kron_all([np.eye(2)[:, bit] for bit in expected_bits])\n    embedding = _reference_clifford(3, ['ZZZ'], [removed_wire]) @ _sector_embedding(3, [removed_wire], sector)\n    reduced_state = embedding.conj().T @ full_state\n    assert_allclose(np.vdot(reduced_state, reduced_state), 1.0, atol=ATOL, rtol=0)\n    _assert_equal_up_to_global_phase(reduced_state, expected_state)\n\n@pytest.mark.parametrize('electrons', [1, 2, 3])\ndef test_taper_hf_handles_multiple_symmetries_s0_19(electrons):\n    _, _, generators, x_ops = _problem('three_qubit_two_symmetries')\n    bits = np.array([int(wire < electrons) for wire in range(3)])\n    sector = [(-1) ** int(bits[0] + bits[2]), (-1) ** int(bits[1])]\n    result = taper_hf(generators, x_ops, sector, electrons, num_wires=3)\n    assert_array_equal(result, np.array([1], dtype=int))\n\ndef test_build_callables_leaves_instantiated_inputs_unchanged_s0_20():\n    operation = qml.RX(0.37, wires=0)\n    generator = -0.5 * qml.X(0)\n    built_operation, built_generator = _build_callables(operation, op_gen=generator)\n    assert built_operation is operation\n    assert built_generator is generator\n    assert_allclose(qml.matrix(built_operation), expm(-0.5j * 0.37 * _PAULI['X']), atol=ATOL, rtol=0)\n    assert_allclose(qml.matrix(built_generator), -0.5 * _PAULI['X'], atol=ATOL)\n\ndef test_build_callables_instantiates_operation_and_generator_s0_21():\n\n    def generator(wires):\n        return -0.5 * qml.X(wires=wires)\n    operation, built_generator = _build_callables(qml.RX, op_wires=[1], op_gen=generator)\n    assert list(operation.wires) == [1]\n    assert_array_equal(operation.parameters, [1.0])\n    assert_allclose(qml.matrix(operation), expm(-0.5j * _PAULI['X']), atol=ATOL)\n    assert_allclose(qml.matrix(built_generator), -0.5 * _PAULI['X'], atol=ATOL)\n\ndef test_build_callables_supplies_every_parameter_and_handles_parameterless_gates_s0_22():\n    operation, generator = _build_callables(qml.Rot, op_wires=[0])\n    rz = expm(-0.5j * _PAULI['Z'])\n    ry = expm(-0.5j * _PAULI['Y'])\n    assert_array_equal(operation.parameters, [1.0, 1.0, 1.0])\n    assert_allclose(qml.matrix(operation), rz @ ry @ rz, atol=ATOL, rtol=0)\n    assert generator is None\n    operation, generator = _build_callables(qml.CNOT, op_wires=[0, 1])\n    expected = 0.5 * (_pauli_matrix('II') + _pauli_matrix('ZI') + _pauli_matrix('IX') - _pauli_matrix('ZX'))\n    assert operation.parameters == []\n    assert_allclose(qml.matrix(operation, wire_order=[0, 1]), expected, atol=ATOL, rtol=0)\n    assert generator is None\n\n@pytest.mark.parametrize('callable_operation', [False, True])\ndef test_build_callables_requires_wires_for_either_callable_s0_23(callable_operation):\n    operation = qml.RX if callable_operation else qml.RX(0.37, wires=0)\n    generator = None if callable_operation else lambda wires: -0.5 * qml.X(wires=wires)\n    with pytest.raises(ValueError, match='Wires for the operation must be provided'):\n        _build_callables(operation, op_gen=generator)\n\ndef test_build_callables_rejects_generator_with_additional_required_argument_s0_24():\n\n    def invalid_generator(angle, wires):\n        return angle * qml.Z(wires=wires)\n    with pytest.raises(TypeError, match='only required keyword argument'):\n        _build_callables(qml.RZ, op_wires=[0], op_gen=invalid_generator)\n\n@pytest.mark.parametrize('constructor, letter', [(qml.RX, 'X'), (qml.RY, 'Y'), (qml.RZ, 'Z')])\ndef test_build_generator_for_rotations_has_correct_sign_and_scale_s0_25(constructor, letter):\n    angle = 0.37\n    operation = constructor(angle, wires=0)\n    generator = _build_generator(operation, wire_order=[0])\n    matrix = generator.to_mat(wire_order=[0])\n    assert_allclose(matrix, -0.5 * _PAULI[letter], atol=ATOL, rtol=0)\n    assert_allclose(expm(1j * angle * matrix), qml.matrix(operation), atol=ATOL, rtol=0)\n\n@pytest.mark.parametrize('name', ['X', 'H', 'CNOT'])\ndef test_build_generator_for_parameterless_involutions_removes_global_phase_s0_26(name):\n    if name == 'X':\n        operation = qml.X(0)\n        wire_order = [0]\n        expected = np.pi / 2 * _PAULI['X']\n    elif name == 'H':\n        operation = qml.Hadamard(0)\n        wire_order = [0]\n        expected = np.pi / (2 * np.sqrt(2)) * (_PAULI['X'] + _PAULI['Z'])\n    else:\n        operation = qml.CNOT(wires=[0, 1])\n        wire_order = [0, 1]\n        expected = np.pi / 4 * (_pauli_matrix('ZI') + _pauli_matrix('IX') - _pauli_matrix('ZX'))\n    generator = _build_generator(operation, wire_order=wire_order)\n    matrix = generator.to_mat(wire_order=wire_order)\n    assert PauliWord({}) not in generator\n    assert_allclose(matrix, expected, atol=ATOL, rtol=0)\n    assert_allclose(np.trace(matrix), 0.0, atol=ATOL, rtol=0)\n    _assert_equal_up_to_global_phase(expm(1j * matrix), qml.matrix(operation, wire_order=wire_order))\n\n@pytest.mark.parametrize('representation', ['sum', 'hamiltonian', 'sentence'])\ndef test_build_generator_accepts_equivalent_supplied_generators_up_to_global_phase_s0_27(representation):\n    operation = qml.RX(0.37, wires=0)\n    if representation == 'sum':\n        supplied = -0.5 * qml.X(0) + 0.17 * qml.Identity(0)\n    elif representation == 'hamiltonian':\n        supplied = qml.Hamiltonian([-0.5, 0.17], [qml.X(0), qml.Identity(0)])\n    else:\n        supplied = PauliSentence({PauliWord({0: 'X'}): -0.5, PauliWord({}): 0.17})\n    generator = _build_generator(operation, wire_order=[0], op_gen=supplied)\n    expected = -0.5 * _PAULI['X'] + 0.17 * _PAULI['I']\n    assert_allclose(generator.to_mat(wire_order=[0]), expected, atol=ATOL, rtol=0)\n    _assert_equal_up_to_global_phase(expm(0.37j * expected), qml.matrix(operation))\n\n@pytest.mark.parametrize('invalid', [0.5, np.eye(2), 'not an operator'])\ndef test_build_generator_rejects_invalid_generator_types_s0_28(invalid):\n    with pytest.raises(ValueError, match='needs to be a valid operator'):\n        _build_generator(qml.RX(0.37, wires=0), [0], op_gen=invalid)\n\ndef test_build_generator_rejects_incorrect_generator_s0_29():\n    with pytest.raises(ValueError, match=\"doesn't seem to be the correct generator\"):\n        _build_generator(qml.RX(0.37, wires=0), [0], op_gen=0.5 * qml.X(0))\n\ndef test_build_generator_reports_undefined_generator_s0_30():\n    with pytest.raises(NotImplementedError, match='please provide it'):\n        _build_generator(qml.Rot(0.2, 0.3, 0.4, wires=0), [0])\n\n@pytest.mark.parametrize('wire', [0, 1])\ndef test_taper_operation_parameterless_gate_is_correct_up_to_global_phase_s0_31(wire):\n    operations = taper_operation(qml.Z(wire), [qml.Z(0) @ qml.Z(1)], [qml.X(1)], [-1], wire_order=[0, 1])\n    expected = _PAULI['Z'] if wire == 0 else -_PAULI['Z']\n    assert len(operations) == 1\n    _assert_equal_up_to_global_phase(_circuit_matrix(operations, [0]), expected)\n\ndef test_taper_operation_callable_reuses_generator_for_distinct_parameters_s0_32():\n\n    def generator(wires):\n        return -0.5 * qml.Z(wires=wires)\n    tapered_rz = taper_operation(qml.RZ, [qml.Z(0) @ qml.Z(1)], [qml.X(1)], [-1], wire_order=[0, 1], op_wires=[1], op_gen=generator)\n    for angle in [0.0, 0.23, -0.61]:\n        operations = tapered_rz(angle)\n        assert len(operations) == 1\n        assert_allclose(_circuit_matrix(operations, [0]), expm(0.5j * angle * _PAULI['Z']), atol=ATOL, rtol=0)\n\ndef test_taper_operation_replaces_original_gate_in_active_queue_s0_33():\n    generators = [qml.Z(0) @ qml.Z(1)]\n    x_ops = [qml.X(1)]\n    angle = 0.37\n    with qml.queuing.AnnotatedQueue() as queue:\n        original = qml.IsingXX(angle, wires=[0, 1])\n        result = taper_operation(original, generators, x_ops, [-1], wire_order=[0, 1])\n    tape = qml.tape.QuantumScript.from_queue(queue)\n    assert result is None\n    assert len(tape.operations) == 1\n    assert all((operation is not original for operation in tape.operations))\n    assert list(tape.operations[0].wires) == [0]\n    assert_allclose(_circuit_matrix(tape.operations, [0]), expm(0.5j * angle * _PAULI['X']), atol=ATOL, rtol=0)\n\ndef test_taper_operation_removes_noncommuting_gate_from_active_queue_s0_34():\n    generators = [qml.Z(0) @ qml.Z(1)]\n    x_ops = [qml.X(1)]\n    with qml.queuing.AnnotatedQueue() as queue:\n        operation = qml.RX(0.37, wires=0)\n        result = taper_operation(operation, generators, x_ops, [1], wire_order=[0, 1])\n    tape = qml.tape.QuantumScript.from_queue(queue)\n    assert result is None\n    assert tape.operations == []\n    assert_array_equal(_circuit_matrix(tape.operations, [0]), np.eye(2))\n\ndef test_taper_operation_callable_queues_only_requested_parameter_values_s0_35():\n    tapered_rz = taper_operation(qml.RZ, [qml.Z(0) @ qml.Z(1)], [qml.X(1)], [-1], wire_order=[0, 1], op_wires=[1])\n    with qml.queuing.AnnotatedQueue() as queue:\n        first = tapered_rz(0.13)\n        second = tapered_rz(-0.29)\n    operations = qml.tape.QuantumScript.from_queue(queue).operations\n    assert first is None\n    assert second is None\n    assert len(operations) == 2\n    assert_allclose(qml.matrix(operations[0], wire_order=[0]), expm(0.5j * 0.13 * _PAULI['Z']), atol=ATOL, rtol=0)\n    assert_allclose(qml.matrix(operations[1], wire_order=[0]), expm(-0.5j * 0.29 * _PAULI['Z']), atol=ATOL, rtol=0)\n    assert_allclose(_circuit_matrix(operations, [0]), expm(0.5j * (0.13 - 0.29) * _PAULI['Z']), atol=ATOL, rtol=0)\n\ndef test_taper_preserves_autograd_coefficient_derivatives_s0_36():\n    from pennylane import numpy as pnp\n    generators = [qml.Z(0) @ qml.Z(1)]\n    x_ops = [qml.X(1)]\n    observables = [qml.Z(0), qml.Z(1), qml.X(0) @ qml.X(1)]\n    state = np.array([np.sqrt(0.3), np.sqrt(0.7) * np.exp(0.43j)])\n\n    def energy(parameter):\n        coefficients = qml.math.stack([parameter, parameter ** 2, 0.3 * parameter])\n        hamiltonian = qml.Hamiltonian(coefficients, observables)\n        reduced = taper(hamiltonian, generators, x_ops, [-1])\n        matrix = qml.matrix(reduced, wire_order=[0])\n        return qml.math.real(qml.math.dot(np.conj(state), qml.math.dot(matrix, state)))\n    parameter = pnp.array(0.37, requires_grad=True)\n    z_expectation = -0.4\n    x_expectation = 2 * np.sqrt(0.21) * np.cos(0.43)\n    expected_energy = (0.37 - 0.37 ** 2) * z_expectation - 0.3 * 0.37 * x_expectation\n    expected_gradient = (1 - 2 * 0.37) * z_expectation - 0.3 * x_expectation\n    assert_allclose(energy(parameter), expected_energy, atol=ATOL, rtol=0)\n    assert_allclose(qml.grad(energy)(parameter), expected_gradient, atol=ATOL, rtol=0)\n\n# === Segment 1 ===\nimport numpy as np\nimport pennylane as qml\nimport pytest\nfrom numpy.testing import assert_allclose\nfrom scipy.linalg import expm\nfrom scipy.sparse import issparse\nfrom pennylane.qchem.tapering import _build_generator, taper_operation\nATOL = 1e-09\n\ndef test_build_generator_retains_identity_component_for_parametrized_gate_s1_1():\n    angle = 0.37\n    operation = qml.PhaseShift(angle, wires=0)\n    explicit_generator = qml.Hamiltonian([0.5, -0.5], [qml.Identity(0), qml.Z(0)])\n    generator = _build_generator(operation, wire_order=[0], op_gen=explicit_generator)\n    generator_matrix = generator.to_mat(wire_order=[0])\n    assert_allclose(generator_matrix, np.diag([0.0, 1.0]), atol=ATOL, rtol=0)\n    generated_unitary = expm(1j * angle * generator_matrix)\n    assert_allclose(generated_unitary, np.diag([1.0, np.exp(1j * angle)]), atol=ATOL, rtol=0)\n    assert_allclose(generated_unitary, qml.matrix(operation, wire_order=[0]), atol=ATOL, rtol=0)\n\n@pytest.mark.parametrize('sector', [-1, 1])\n@pytest.mark.parametrize('kind', ['rz_kept', 'rz_removed', 'xx', 'yy', 'zz', 'phase'])\ndef test_taper_operation_matches_exact_projected_unitary_s1_2(kind, sector):\n    angle = 0.37\n    identity = np.eye(2, dtype=complex)\n    pauli_x = np.array([[0, 1], [1, 0]], dtype=complex)\n    pauli_z = np.diag([1.0, -1.0]).astype(complex)\n    generators = [qml.Z(0) @ qml.Z(1)]\n    x_ops = [qml.X(1)]\n    generator_kwargs = {}\n    if kind == 'rz_kept':\n        operation = qml.RZ(angle, wires=0)\n        expected = expm(-0.5j * angle * pauli_z)\n    elif kind == 'rz_removed':\n        operation = qml.RZ(angle, wires=1)\n        expected = expm(-0.5j * angle * sector * pauli_z)\n    elif kind == 'xx':\n        operation = qml.IsingXX(angle, wires=[0, 1])\n        expected = expm(-0.5j * angle * sector * pauli_x)\n    elif kind == 'yy':\n        operation = qml.IsingYY(angle, wires=[0, 1])\n        expected = expm(0.5j * angle * pauli_x)\n    elif kind == 'zz':\n        operation = qml.IsingZZ(angle, wires=[0, 1])\n        expected = np.exp(-0.5j * angle * sector) * identity\n    else:\n        operation = qml.PhaseShift(angle, wires=0)\n        generator_kwargs['op_gen'] = qml.Hamiltonian([0.5, -0.5], [qml.Identity(0), qml.Z(0)])\n        expected = np.diag([1.0, np.exp(1j * angle)])\n    operations = taper_operation(operation, generators, x_ops, [sector], wire_order=[0, 1], **generator_kwargs)\n    assert len(operations) >= 1\n    assert all((set(op.wires).issubset({0}) for op in operations))\n    actual = identity.copy()\n    for op in operations:\n        matrix = qml.matrix(op, wire_order=[0])\n        if issparse(matrix):\n            matrix = matrix.toarray()\n        matrix = np.asarray(matrix, dtype=complex)\n        if matrix.ndim == 0:\n            assert len(op.wires) == 0\n            matrix = matrix.item() * identity\n        assert matrix.shape == (2, 2)\n        assert_allclose(matrix.conj().T @ matrix, identity, atol=ATOL, rtol=0)\n        actual = matrix @ actual\n    reference_clifford = (np.kron(identity, pauli_x) + np.kron(pauli_z, pauli_z)) / np.sqrt(2)\n    sector_state = np.array([1.0, sector], dtype=complex) / np.sqrt(2)\n    sector_embedding = np.kron(identity, sector_state[:, None])\n    embedding = reference_clifford @ sector_embedding\n    assert_allclose(embedding.conj().T @ embedding, identity, atol=ATOL, rtol=0)\n    projected = embedding.conj().T @ qml.matrix(operation, wire_order=[0, 1]) @ embedding\n    assert_allclose(projected, expected, atol=ATOL, rtol=0)\n    assert_allclose(actual, expected, atol=ATOL, rtol=0)\n    assert_allclose(actual, projected, atol=ATOL, rtol=0)\n    assert_allclose(actual.conj().T @ actual, identity, atol=ATOL, rtol=0)\n"
+  },
+  "gen_meta": {
+    "profile": "gpt_astra",
+    "family": "GPT",
+    "protocol": "responses",
+    "endpoint_url": "https://drc.totokens.cc/responses",
+    "requested_model": "gpt-6-astra",
+    "api_calls": 3,
+    "max_calls": 8,
+    "input_tokens": 18936,
+    "output_tokens": 28220,
+    "reasoning_tokens": 15796,
+    "cached_tokens": 3968,
+    "cache_write_tokens": 0,
+    "total_tokens": 47156,
+    "base_tokens": 47156,
+    "p3_tokens": 0,
+    "p3_input_tokens": 0,
+    "p3_output_tokens": 0,
+    "p3_reasoning_tokens": 0,
+    "p3_cached_tokens": 0,
+    "llm_error_count": 0,
+    "llm_errors": [],
+    "length_truncations": 0,
+    "finish_reasons": [
+      "completed",
+      "completed",
+      "completed"
+    ],
+    "temperature_echoes": [
+      "1.0"
+    ],
+    "reasoning_echo_sample": {
+      "effort": "xhigh",
+      "context": "all_turns",
+      "summary": null,
+      "mode": "standard"
+    },
+    "call_records": [
+      {
+        "call_idx": 1,
+        "timestamp": "2026-12-24T23:41:33",
+        "returned_model": "gpt-6-astra",
+        "finish_reason": "completed",
+        "truncated": false,
+        "input_tokens": 4525,
+        "output_tokens": 20988,
+        "reasoning_tokens": 10797,
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "temperature_echo": 1.0,
+        "reasoning_echo": {
+          "effort": "xhigh",
+          "context": "all_turns",
+          "summary": null,
+          "mode": "standard"
+        },
+        "wall_sec": 309.29,
+        "retries": 0
+      },
+      {
+        "call_idx": 2,
+        "timestamp": "2026-12-24T23:43:15",
+        "returned_model": "gpt-6-astra",
+        "finish_reason": "completed",
+        "truncated": false,
+        "input_tokens": 8196,
+        "output_tokens": 4440,
+        "reasoning_tokens": 3447,
+        "cached_tokens": 3968,
+        "cache_write_tokens": 0,
+        "temperature_echo": 1.0,
+        "reasoning_echo": {
+          "effort": "xhigh",
+          "context": "all_turns",
+          "summary": null,
+          "mode": "standard"
+        },
+        "wall_sec": 72.92,
+        "retries": 0
+      },
+      {
+        "call_idx": 3,
+        "timestamp": "2026-12-24T23:44:09",
+        "returned_model": "gpt-6-astra",
+        "finish_reason": "completed",
+        "truncated": false,
+        "input_tokens": 6215,
+        "output_tokens": 2792,
+        "reasoning_tokens": 1552,
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "temperature_echo": 1.0,
+        "reasoning_echo": {
+          "effort": "xhigh",
+          "context": "all_turns",
+          "summary": null,
+          "mode": "standard"
+        },
+        "wall_sec": 42.11,
+        "retries": 0
+      }
+    ],
+    "gen_wall_sec": 491.46,
+    "base_wall_sec": 491.46,
+    "p3_wall_sec": 0.0,
+    "diag_probe_wall_sec": 0.0,
+    "returned_models": [
+      "gpt-6-astra"
+    ],
+    "token_usage_complete": true,
+    "infra_retry_count": 0,
+    "shared_base": "gpt_astra/pennylane.qchem.tapering/seed42"
+  },
+  "base_state": {
+    "module_import": "pennylane.qchem.tapering",
+    "base_code": "# === Segment 0 ===\nimport itertools\nimport numpy as np\nimport pennylane as qml\nimport pytest\nfrom numpy.testing import assert_allclose, assert_array_equal\nfrom scipy.linalg import expm\nfrom pennylane.pauli import PauliSentence, PauliWord, pauli_sentence\nfrom pennylane.qchem.tapering import _build_callables, _build_generator, _kernel, _split_pauli_sentence, _taper_pauli_sentence, clifford, optimal_sector, paulix_ops, symmetry_generators, taper, taper_hf, taper_operation\nATOL = 1e-09\n_PAULI = {'I': np.eye(2, dtype=complex), 'X': np.array([[0, 1], [1, 0]], dtype=complex), 'Y': np.array([[0, -1j], [1j, 0]], dtype=complex), 'Z': np.diag([1, -1]).astype(complex)}\n_PROBLEMS = {'two_qubit': {'n': 2, 'terms': [('II', 0.23), ('ZI', 0.61), ('IZ', -0.37), ('XX', 0.19), ('YY', -0.11), ('XY', 0.17), ('YX', -0.07), ('ZZ', 0.04)], 'generators': ['ZZ'], 'x_wires': [1], 'discovered': ['ZZ']}, 'three_qubit_one_symmetry': {'n': 3, 'terms': [('III', 0.23), ('ZII', 0.61), ('IIZ', -0.37), ('XIX', 0.19), ('YIY', -0.11), ('XIY', 0.17), ('YIX', -0.07), ('IXI', 0.13), ('IYI', -0.21), ('IZI', 0.09), ('XZX', 0.15), ('ZZI', 0.12)], 'generators': ['ZIZ'], 'x_wires': [2], 'discovered': ['ZIZ']}, 'three_qubit_two_symmetries': {'n': 3, 'terms': [('III', 0.23), ('ZII', 0.61), ('IIZ', -0.37), ('XIX', 0.19), ('YIY', -0.11), ('XIY', 0.17), ('YIX', -0.07), ('IZI', 0.09), ('XZX', 0.15), ('ZZI', 0.12), ('ZIZ', 0.04)], 'generators': ['ZIZ', 'IZI'], 'x_wires': [2, 1], 'discovered': ['IZI', 'ZIZ']}}\n\ndef _kron_all(factors):\n    result = np.array([1.0], dtype=complex)\n    for factor in factors:\n        result = np.kron(result, factor)\n    return result\n\ndef _pauli_matrix(word):\n    return _kron_all([_PAULI[letter] for letter in word])\n\ndef _word_operator(word):\n    constructors = {'X': qml.X, 'Y': qml.Y, 'Z': qml.Z}\n    factors = [constructors[letter](wire) for wire, letter in enumerate(word) if letter != 'I']\n    if not factors:\n        return qml.Identity(wires=list(range(len(word))))\n    if len(factors) == 1:\n        return factors[0]\n    return qml.prod(*factors)\n\ndef _hamiltonian(terms):\n    return qml.Hamiltonian([coefficient for _, coefficient in terms], [_word_operator(word) for word, _ in terms])\n\ndef _dense_hamiltonian(terms):\n    dimension = 2 ** len(terms[0][0])\n    return sum((coefficient * _pauli_matrix(word) for word, coefficient in terms), np.zeros((dimension, dimension), dtype=complex))\n\ndef _reference_clifford(n, generator_words, x_wires):\n    result = np.eye(2 ** n, dtype=complex)\n    for word, wire in zip(generator_words, x_wires):\n        x_word = ''.join(('X' if i == wire else 'I' for i in range(n)))\n        result = result @ ((_pauli_matrix(word) + _pauli_matrix(x_word)) / np.sqrt(2))\n    return result\n\ndef _sector_embedding(n, x_wires, sector):\n    \"\"\"Embed the retained register into the requested joint X eigenspace.\"\"\"\n    kept_wires = [wire for wire in range(n) if wire not in x_wires]\n    eigenvalues = dict(zip(x_wires, sector))\n    columns = []\n    for bits in itertools.product((0, 1), repeat=len(kept_wires)):\n        kept_bits = dict(zip(kept_wires, bits))\n        factors = []\n        for wire in range(n):\n            if wire in eigenvalues:\n                factors.append(np.array([1, eigenvalues[wire]], dtype=complex) / np.sqrt(2))\n            else:\n                factors.append(np.eye(2, dtype=complex)[:, kept_bits[wire]])\n        columns.append(_kron_all(factors))\n    return np.column_stack(columns)\n\ndef _problem(name):\n    specification = _PROBLEMS[name]\n    generators = [_word_operator(word) for word in specification['generators']]\n    x_ops = [qml.X(wire) for wire in specification['x_wires']]\n    return (specification, _hamiltonian(specification['terms']), generators, x_ops)\n\ndef _circuit_matrix(operations, wire_order):\n    result = np.eye(2 ** len(wire_order), dtype=complex)\n    for operation in operations:\n        result = np.asarray(qml.matrix(operation, wire_order=wire_order)) @ result\n    return result\n\ndef _assert_equal_up_to_global_phase(actual, expected, atol=ATOL):\n    actual = np.asarray(actual)\n    expected = np.asarray(expected)\n    overlap = np.vdot(expected, actual) / np.vdot(expected, expected)\n    assert_allclose(abs(overlap), 1.0, atol=atol, rtol=0)\n    assert_allclose(actual, overlap * expected, atol=atol, rtol=0)\n_SECTOR_CASES = [pytest.param(name, sector, id=f'{name}-{sector}') for name, specification in _PROBLEMS.items() for sector in itertools.product((-1, 1), repeat=len(specification['generators']))]\n\n@pytest.mark.parametrize('matrix, expected', [([[1, 0, 1, 1], [0, 1, 1, 0]], [[1, 1, 1, 0], [1, 0, 0, 1]]), ([[0, 1, 0, 1], [0, 0, 1, 1]], [[1, 0, 0, 0], [0, 1, 1, 1]]), ([[1, 0, 0], [0, 1, 0], [0, 0, 1]], []), ([[1, 1]], [[1, 1]])])\ndef test_kernel_exact_basis_and_complete_binary_nullspace_s0_1(matrix, expected):\n    matrix = np.asarray(matrix, dtype=int)\n    original = matrix.copy()\n    basis = _kernel(matrix)\n    expected = np.asarray(expected, dtype=int).reshape(-1, matrix.shape[1])\n    assert_array_equal(basis, expected)\n    assert_array_equal(matrix, original)\n    assert np.issubdtype(basis.dtype, np.integer)\n    assert np.all((basis == 0) | (basis == 1))\n    assert_array_equal(matrix @ basis.T % 2, np.zeros((matrix.shape[0], len(basis)), dtype=int))\n    actual_nullspace = {tuple(vector) for vector in itertools.product((0, 1), repeat=matrix.shape[1]) if np.all(matrix @ np.asarray(vector) % 2 == 0)}\n    span = {tuple(np.asarray(coefficients, dtype=int) @ basis % 2) for coefficients in itertools.product((0, 1), repeat=len(basis))}\n    assert span == actual_nullspace\n    assert len(span) == 2 ** len(basis)\n\n@pytest.mark.parametrize('name', list(_PROBLEMS))\ndef test_symmetry_generators_are_expected_independent_commuting_involutions_s0_2(name):\n    specification, hamiltonian, _, _ = _problem(name)\n    n = specification['n']\n    h_matrix = _dense_hamiltonian(specification['terms'])\n    generators = symmetry_generators(hamiltonian)\n    matrices = [np.asarray(qml.matrix(generator, wire_order=list(range(n)))) for generator in generators]\n    assert len(matrices) == len(specification['discovered'])\n    for actual, word in zip(matrices, specification['discovered']):\n        assert_allclose(actual, _pauli_matrix(word), atol=ATOL, rtol=0)\n        assert_allclose(actual.conj().T, actual, atol=ATOL, rtol=0)\n        assert_allclose(actual @ actual, np.eye(2 ** n), atol=ATOL, rtol=0)\n        assert_allclose(actual @ h_matrix, h_matrix @ actual, atol=ATOL, rtol=0)\n    for first, second in itertools.combinations(matrices, 2):\n        assert_allclose(first @ second, second @ first, atol=ATOL, rtol=0)\n    products = []\n    for exponents in itertools.product((0, 1), repeat=len(matrices)):\n        value = np.eye(2 ** n, dtype=complex)\n        for exponent, matrix in zip(exponents, matrices):\n            if exponent:\n                value = value @ matrix\n        products.append(value)\n    gram = np.array([[np.trace(a.conj().T @ b) / 2 ** n for b in products] for a in products])\n    assert_allclose(gram, np.eye(len(products)), atol=ATOL, rtol=0)\n\n@pytest.mark.parametrize('letter', ['X', 'Y', 'Z'])\ndef test_symmetry_generators_handle_each_single_qubit_pauli_s0_3(letter):\n    generators = symmetry_generators(0.73 * _word_operator(letter))\n    assert len(generators) == 1\n    assert_allclose(qml.matrix(generators[0], wire_order=[0]), _PAULI[letter], atol=ATOL, rtol=0)\n\ndef test_symmetry_generators_return_empty_for_trivial_pauli_centralizer_s0_4():\n    hamiltonian = qml.Hamiltonian([0.31, -0.27, 0.43], [qml.X(0), qml.Y(0), qml.Z(0)])\n    assert symmetry_generators(hamiltonian) == []\n\n@pytest.mark.parametrize('words, expected_wires', [(['ZIZ', 'IZI'], [2, 1]), (['ZZI', 'IZZ'], [0, 2]), (['ZZZ'], [2])])\ndef test_paulix_ops_select_highest_available_wire_with_correct_commutation_s0_5(words, expected_wires):\n    n = len(words[0])\n    generators = [_word_operator(word) for word in words]\n    x_ops = paulix_ops(generators, n)\n    assert [list(operation.wires) for operation in x_ops] == [[wire] for wire in expected_wires]\n    for index, operation in enumerate(x_ops):\n        x_matrix = qml.matrix(operation, wire_order=list(range(n)))\n        expected_word = ''.join(('X' if wire == expected_wires[index] else 'I' for wire in range(n)))\n        assert_allclose(x_matrix, _pauli_matrix(expected_word), atol=ATOL, rtol=0)\n        for other_index, word in enumerate(words):\n            generator_matrix = _pauli_matrix(word)\n            sign = -1 if index == other_index else 1\n            assert_allclose(x_matrix @ generator_matrix, sign * generator_matrix @ x_matrix, atol=ATOL, rtol=0)\n\ndef test_paulix_ops_return_no_candidate_for_an_x_only_generator_s0_6():\n    assert paulix_ops([qml.X(0)], num_qubits=1) == []\n\n@pytest.mark.parametrize('name', list(_PROBLEMS))\ndef test_clifford_matches_explicit_formula_and_exchanges_generators_with_x_s0_7(name):\n    specification, _, generators, x_ops = _problem(name)\n    n = specification['n']\n    wire_order = list(range(n))\n    actual = np.asarray(qml.matrix(clifford(generators, x_ops), wire_order=wire_order))\n    expected = _reference_clifford(n, specification['generators'], specification['x_wires'])\n    assert_allclose(actual, expected, atol=ATOL, rtol=0)\n    assert_allclose(actual.conj().T @ actual, np.eye(2 ** n), atol=ATOL, rtol=0)\n    assert_allclose(actual @ actual, np.eye(2 ** n), atol=ATOL, rtol=0)\n    for generator, x_op in zip(generators, x_ops):\n        g_matrix = qml.matrix(generator, wire_order=wire_order)\n        x_matrix = qml.matrix(x_op, wire_order=wire_order)\n        assert_allclose(actual @ g_matrix @ actual, x_matrix, atol=ATOL, rtol=0)\n        assert_allclose(actual @ x_matrix @ actual, g_matrix, atol=ATOL, rtol=0)\n\n@pytest.mark.parametrize('max_size', [1, 2, 3, 5, 20])\ndef test_split_pauli_sentence_preserves_order_coefficients_and_input_s0_8(max_size):\n    sentence = PauliSentence({PauliWord({}): 0.2, PauliWord({0: 'X'}): -0.3j, PauliWord({1: 'Y'}): 0.7 + 0.1j, PauliWord({0: 'Z', 1: 'X'}): -0.4, PauliWord({0: 'Z', 1: 'Z'}): 0.9})\n    original = list(sentence.items())\n    chunks = list(_split_pauli_sentence(sentence, max_size=max_size))\n    assert [len(chunk) for chunk in chunks] == [min(max_size, len(sentence) - start) for start in range(0, len(sentence), max_size)]\n    assert [item for chunk in chunks for item in chunk.items()] == original\n    assert list(sentence.items()) == original\n    first_word = next(iter(chunks[0]))\n    chunks[0][first_word] = 123.0\n    assert list(sentence.items()) == original\n\ndef test_split_pauli_sentence_empty_input_and_zero_chunk_size_s0_9():\n    assert list(_split_pauli_sentence(PauliSentence({}), max_size=2)) == []\n    with pytest.raises(ValueError):\n        list(_split_pauli_sentence(PauliSentence({PauliWord({0: 'X'}): 1.0}), max_size=0))\n\n@pytest.mark.parametrize('name, sector', _SECTOR_CASES)\ndef test_taper_equals_independent_sector_projection_and_preserves_dynamics_s0_10(name, sector):\n    specification, hamiltonian, generators, x_ops = _problem(name)\n    n = specification['n']\n    original_sentence = dict(pauli_sentence(hamiltonian))\n    retained_wires = list(range(n - len(x_ops)))\n    result = taper(hamiltonian, generators, x_ops, sector)\n    actual = np.asarray(qml.matrix(result, wire_order=retained_wires))\n    clifford_matrix = _reference_clifford(n, specification['generators'], specification['x_wires'])\n    embedding = clifford_matrix @ _sector_embedding(n, specification['x_wires'], sector)\n    h_matrix = _dense_hamiltonian(specification['terms'])\n    expected = embedding.conj().T @ h_matrix @ embedding\n    assert set(result.wires) == set(retained_wires)\n    assert dict(pauli_sentence(hamiltonian)) == original_sentence\n    assert_allclose(actual, expected, atol=ATOL, rtol=0)\n    assert_allclose(actual.conj().T, actual, atol=ATOL, rtol=0)\n    assert_allclose(embedding.conj().T @ embedding, np.eye(actual.shape[0]), atol=ATOL, rtol=0)\n    assert_allclose(h_matrix @ embedding, embedding @ actual, atol=ATOL, rtol=0)\n    rng = np.random.default_rng(42)\n    state = rng.normal(size=actual.shape[0]) + 1j * rng.normal(size=actual.shape[0])\n    state /= np.linalg.norm(state)\n    full_state = embedding @ state\n    assert_allclose(np.vdot(full_state, full_state), 1.0, atol=ATOL, rtol=0)\n    assert_allclose(np.vdot(state, actual @ state), np.vdot(full_state, h_matrix @ full_state), atol=ATOL, rtol=0)\n    assert_allclose(expm(-0.23j * h_matrix) @ full_state, embedding @ (expm(-0.23j * actual) @ state), atol=ATOL, rtol=0)\n    for generator, eigenvalue in zip(generators, sector):\n        assert_allclose(qml.matrix(generator, wire_order=list(range(n))) @ full_state, eigenvalue * full_state, atol=ATOL, rtol=0)\n\n@pytest.mark.parametrize('name', list(_PROBLEMS))\ndef test_all_tapered_sectors_reconstruct_full_spectrum_and_trace_s0_11(name):\n    specification, hamiltonian, generators, x_ops = _problem(name)\n    reduced_wire_order = list(range(specification['n'] - len(x_ops)))\n    eigenvalues = []\n    trace_sum = 0j\n    for sector in itertools.product((-1, 1), repeat=len(generators)):\n        reduced = qml.matrix(taper(hamiltonian, generators, x_ops, sector), wire_order=reduced_wire_order)\n        eigenvalues.extend(np.linalg.eigvalsh(reduced))\n        trace_sum += np.trace(reduced)\n    full_matrix = _dense_hamiltonian(specification['terms'])\n    assert_allclose(np.sort(eigenvalues), np.linalg.eigvalsh(full_matrix), atol=ATOL, rtol=0)\n    assert_allclose(trace_sum, np.trace(full_matrix), atol=ATOL, rtol=0)\n\ndef test_taper_chunking_matches_dense_projection_without_mutating_sentence_s0_12(monkeypatch):\n    specification, hamiltonian, generators, x_ops = _problem('three_qubit_two_symmetries')\n    sentence = pauli_sentence(hamiltonian)\n    original = dict(sentence)\n    monkeypatch.setattr('pennylane.qchem.tapering.PAULI_SENTENCE_MEMORY_SPLITTING_SIZE', 1)\n    result = _taper_pauli_sentence(sentence, generators, x_ops, [-1, 1])\n    embedding = _reference_clifford(3, specification['generators'], specification['x_wires']) @ _sector_embedding(3, specification['x_wires'], [-1, 1])\n    expected = embedding.conj().T @ _dense_hamiltonian(specification['terms']) @ embedding\n    assert_allclose(qml.matrix(result, wire_order=[0]), expected, atol=ATOL, rtol=0)\n    assert dict(sentence) == original\n\n@pytest.mark.parametrize('imaginary_part, expected_imaginary_part', [(1e-10, 0.0), (0.2, 0.2)])\ndef test_taper_discards_only_numerically_negligible_imaginary_coefficients_s0_13(imaginary_part, expected_imaginary_part):\n    hamiltonian = qml.Hamiltonian([0.7 + 1j * imaginary_part, 0.2], [qml.Z(0), qml.Z(1)])\n    result = taper(hamiltonian, [qml.Z(0) @ qml.Z(1)], [qml.X(1)], [-1])\n    expected = (0.5 + 1j * expected_imaginary_part) * _PAULI['Z']\n    assert_allclose(qml.matrix(result, wire_order=[0]), expected, atol=1e-12, rtol=0)\n    coefficients = np.asarray(list(pauli_sentence(result).values()), dtype=complex)\n    if expected_imaginary_part == 0:\n        assert_array_equal(coefficients.imag, np.zeros(len(coefficients)))\n    else:\n        assert np.max(np.abs(coefficients.imag)) > 0.1\n\n@pytest.mark.parametrize('case', ['unused_wire', 'constant', 'zero'])\ndef test_taper_retains_all_surviving_wires_after_cancellation_s0_14(case):\n    if case == 'unused_wire':\n        terms = [('ZII', 1.0), ('IZI', 1.0), ('IZZ', 1.0)]\n        expected = _pauli_matrix('ZI')\n    else:\n        terms = [('ZII', 1.0), ('ZIZ', 1.0), ('IZI', 1.0), ('IZZ', 1.0)]\n        if case == 'constant':\n            terms.append(('IIZ', 0.25))\n        expected = (-0.25 if case == 'constant' else 0.0) * np.eye(4)\n    result = taper(_hamiltonian(terms), [qml.Z(2)], [qml.X(2)], [-1])\n    assert set(result.wires) == {0, 1}\n    assert_allclose(qml.matrix(result, wire_order=[0, 1]), expected, atol=ATOL, rtol=0)\n\n@pytest.mark.parametrize('electrons, expected', [(1, [-1, 1]), (2, [-1, -1]), (3, [1, -1])])\ndef test_optimal_sector_matches_hartree_fock_generator_eigenvalues_s0_15(electrons, expected):\n    _, hamiltonian, generators, _ = _problem('three_qubit_two_symmetries')\n    result = optimal_sector(hamiltonian, generators, electrons)\n    assert result == expected\n    bits = [int(wire < electrons) for wire in range(3)]\n    state = _kron_all([np.eye(2)[:, bit] for bit in bits])\n    for generator, eigenvalue in zip(generators, result):\n        assert_allclose(qml.matrix(generator, wire_order=[0, 1, 2]) @ state, eigenvalue * state, atol=ATOL, rtol=0)\n\n@pytest.mark.parametrize('electrons', [-2, 0, 4])\ndef test_optimal_sector_rejects_invalid_electron_counts_s0_16(electrons):\n    _, hamiltonian, generators, _ = _problem('three_qubit_two_symmetries')\n    message = 'greater than zero' if electrons <= 0 else 'cannot be smaller'\n    with pytest.raises(ValueError, match=message):\n        optimal_sector(hamiltonian, generators, electrons)\n\ndef test_optimal_sector_with_no_generators_has_no_sector_labels_s0_17():\n    assert optimal_sector(qml.Z(0), [], active_electrons=1) == []\n\n@pytest.mark.parametrize('electrons', [0, 1, 2, 3])\n@pytest.mark.parametrize('removed_wire', [0, 2])\ndef test_taper_hf_matches_projected_normalized_computational_state_s0_18(electrons, removed_wire):\n    generators = [_word_operator('ZZZ')]\n    x_ops = [qml.X(removed_wire)]\n    sector = [(-1) ** electrons]\n    original_bits = np.array([int(wire < electrons) for wire in range(3)])\n    expected_bits = np.delete(original_bits, removed_wire)\n    result = taper_hf(generators, x_ops, sector, electrons, num_wires=3)\n    assert_array_equal(result, expected_bits)\n    assert np.issubdtype(result.dtype, np.integer)\n    assert np.all((result == 0) | (result == 1))\n    full_state = _kron_all([np.eye(2)[:, bit] for bit in original_bits])\n    expected_state = _kron_all([np.eye(2)[:, bit] for bit in expected_bits])\n    embedding = _reference_clifford(3, ['ZZZ'], [removed_wire]) @ _sector_embedding(3, [removed_wire], sector)\n    reduced_state = embedding.conj().T @ full_state\n    assert_allclose(np.vdot(reduced_state, reduced_state), 1.0, atol=ATOL, rtol=0)\n    _assert_equal_up_to_global_phase(reduced_state, expected_state)\n\n@pytest.mark.parametrize('electrons', [1, 2, 3])\ndef test_taper_hf_handles_multiple_symmetries_s0_19(electrons):\n    _, _, generators, x_ops = _problem('three_qubit_two_symmetries')\n    bits = np.array([int(wire < electrons) for wire in range(3)])\n    sector = [(-1) ** int(bits[0] + bits[2]), (-1) ** int(bits[1])]\n    result = taper_hf(generators, x_ops, sector, electrons, num_wires=3)\n    assert_array_equal(result, np.array([1], dtype=int))\n\ndef test_build_callables_leaves_instantiated_inputs_unchanged_s0_20():\n    operation = qml.RX(0.37, wires=0)\n    generator = -0.5 * qml.X(0)\n    built_operation, built_generator = _build_callables(operation, op_gen=generator)\n    assert built_operation is operation\n    assert built_generator is generator\n    assert_allclose(qml.matrix(built_operation), expm(-0.5j * 0.37 * _PAULI['X']), atol=ATOL, rtol=0)\n    assert_allclose(qml.matrix(built_generator), -0.5 * _PAULI['X'], atol=ATOL)\n\ndef test_build_callables_instantiates_operation_and_generator_s0_21():\n\n    def generator(wires):\n        return -0.5 * qml.X(wires=wires)\n    operation, built_generator = _build_callables(qml.RX, op_wires=[1], op_gen=generator)\n    assert list(operation.wires) == [1]\n    assert_array_equal(operation.parameters, [1.0])\n    assert_allclose(qml.matrix(operation), expm(-0.5j * _PAULI['X']), atol=ATOL)\n    assert_allclose(qml.matrix(built_generator), -0.5 * _PAULI['X'], atol=ATOL)\n\ndef test_build_callables_supplies_every_parameter_and_handles_parameterless_gates_s0_22():\n    operation, generator = _build_callables(qml.Rot, op_wires=[0])\n    rz = expm(-0.5j * _PAULI['Z'])\n    ry = expm(-0.5j * _PAULI['Y'])\n    assert_array_equal(operation.parameters, [1.0, 1.0, 1.0])\n    assert_allclose(qml.matrix(operation), rz @ ry @ rz, atol=ATOL, rtol=0)\n    assert generator is None\n    operation, generator = _build_callables(qml.CNOT, op_wires=[0, 1])\n    expected = 0.5 * (_pauli_matrix('II') + _pauli_matrix('ZI') + _pauli_matrix('IX') - _pauli_matrix('ZX'))\n    assert operation.parameters == []\n    assert_allclose(qml.matrix(operation, wire_order=[0, 1]), expected, atol=ATOL, rtol=0)\n    assert generator is None\n\n@pytest.mark.parametrize('callable_operation', [False, True])\ndef test_build_callables_requires_wires_for_either_callable_s0_23(callable_operation):\n    operation = qml.RX if callable_operation else qml.RX(0.37, wires=0)\n    generator = None if callable_operation else lambda wires: -0.5 * qml.X(wires=wires)\n    with pytest.raises(ValueError, match='Wires for the operation must be provided'):\n        _build_callables(operation, op_gen=generator)\n\ndef test_build_callables_rejects_generator_with_additional_required_argument_s0_24():\n\n    def invalid_generator(angle, wires):\n        return angle * qml.Z(wires=wires)\n    with pytest.raises(TypeError, match='only required keyword argument'):\n        _build_callables(qml.RZ, op_wires=[0], op_gen=invalid_generator)\n\n@pytest.mark.parametrize('constructor, letter', [(qml.RX, 'X'), (qml.RY, 'Y'), (qml.RZ, 'Z')])\ndef test_build_generator_for_rotations_has_correct_sign_and_scale_s0_25(constructor, letter):\n    angle = 0.37\n    operation = constructor(angle, wires=0)\n    generator = _build_generator(operation, wire_order=[0])\n    matrix = generator.to_mat(wire_order=[0])\n    assert_allclose(matrix, -0.5 * _PAULI[letter], atol=ATOL, rtol=0)\n    assert_allclose(expm(1j * angle * matrix), qml.matrix(operation), atol=ATOL, rtol=0)\n\n@pytest.mark.parametrize('name', ['X', 'H', 'CNOT'])\ndef test_build_generator_for_parameterless_involutions_removes_global_phase_s0_26(name):\n    if name == 'X':\n        operation = qml.X(0)\n        wire_order = [0]\n        expected = np.pi / 2 * _PAULI['X']\n    elif name == 'H':\n        operation = qml.Hadamard(0)\n        wire_order = [0]\n        expected = np.pi / (2 * np.sqrt(2)) * (_PAULI['X'] + _PAULI['Z'])\n    else:\n        operation = qml.CNOT(wires=[0, 1])\n        wire_order = [0, 1]\n        expected = np.pi / 4 * (_pauli_matrix('ZI') + _pauli_matrix('IX') - _pauli_matrix('ZX'))\n    generator = _build_generator(operation, wire_order=wire_order)\n    matrix = generator.to_mat(wire_order=wire_order)\n    assert PauliWord({}) not in generator\n    assert_allclose(matrix, expected, atol=ATOL, rtol=0)\n    assert_allclose(np.trace(matrix), 0.0, atol=ATOL, rtol=0)\n    _assert_equal_up_to_global_phase(expm(1j * matrix), qml.matrix(operation, wire_order=wire_order))\n\n@pytest.mark.parametrize('representation', ['sum', 'hamiltonian', 'sentence'])\ndef test_build_generator_accepts_equivalent_supplied_generators_up_to_global_phase_s0_27(representation):\n    operation = qml.RX(0.37, wires=0)\n    if representation == 'sum':\n        supplied = -0.5 * qml.X(0) + 0.17 * qml.Identity(0)\n    elif representation == 'hamiltonian':\n        supplied = qml.Hamiltonian([-0.5, 0.17], [qml.X(0), qml.Identity(0)])\n    else:\n        supplied = PauliSentence({PauliWord({0: 'X'}): -0.5, PauliWord({}): 0.17})\n    generator = _build_generator(operation, wire_order=[0], op_gen=supplied)\n    expected = -0.5 * _PAULI['X'] + 0.17 * _PAULI['I']\n    assert_allclose(generator.to_mat(wire_order=[0]), expected, atol=ATOL, rtol=0)\n    _assert_equal_up_to_global_phase(expm(0.37j * expected), qml.matrix(operation))\n\n@pytest.mark.parametrize('invalid', [0.5, np.eye(2), 'not an operator'])\ndef test_build_generator_rejects_invalid_generator_types_s0_28(invalid):\n    with pytest.raises(ValueError, match='needs to be a valid operator'):\n        _build_generator(qml.RX(0.37, wires=0), [0], op_gen=invalid)\n\ndef test_build_generator_rejects_incorrect_generator_s0_29():\n    with pytest.raises(ValueError, match=\"doesn't seem to be the correct generator\"):\n        _build_generator(qml.RX(0.37, wires=0), [0], op_gen=0.5 * qml.X(0))\n\ndef test_build_generator_reports_undefined_generator_s0_30():\n    with pytest.raises(NotImplementedError, match='please provide it'):\n        _build_generator(qml.Rot(0.2, 0.3, 0.4, wires=0), [0])\n\n@pytest.mark.parametrize('wire', [0, 1])\ndef test_taper_operation_parameterless_gate_is_correct_up_to_global_phase_s0_31(wire):\n    operations = taper_operation(qml.Z(wire), [qml.Z(0) @ qml.Z(1)], [qml.X(1)], [-1], wire_order=[0, 1])\n    expected = _PAULI['Z'] if wire == 0 else -_PAULI['Z']\n    assert len(operations) == 1\n    _assert_equal_up_to_global_phase(_circuit_matrix(operations, [0]), expected)\n\ndef test_taper_operation_callable_reuses_generator_for_distinct_parameters_s0_32():\n\n    def generator(wires):\n        return -0.5 * qml.Z(wires=wires)\n    tapered_rz = taper_operation(qml.RZ, [qml.Z(0) @ qml.Z(1)], [qml.X(1)], [-1], wire_order=[0, 1], op_wires=[1], op_gen=generator)\n    for angle in [0.0, 0.23, -0.61]:\n        operations = tapered_rz(angle)\n        assert len(operations) == 1\n        assert_allclose(_circuit_matrix(operations, [0]), expm(0.5j * angle * _PAULI['Z']), atol=ATOL, rtol=0)\n\ndef test_taper_operation_replaces_original_gate_in_active_queue_s0_33():\n    generators = [qml.Z(0) @ qml.Z(1)]\n    x_ops = [qml.X(1)]\n    angle = 0.37\n    with qml.queuing.AnnotatedQueue() as queue:\n        original = qml.IsingXX(angle, wires=[0, 1])\n        result = taper_operation(original, generators, x_ops, [-1], wire_order=[0, 1])\n    tape = qml.tape.QuantumScript.from_queue(queue)\n    assert result is None\n    assert len(tape.operations) == 1\n    assert all((operation is not original for operation in tape.operations))\n    assert list(tape.operations[0].wires) == [0]\n    assert_allclose(_circuit_matrix(tape.operations, [0]), expm(0.5j * angle * _PAULI['X']), atol=ATOL, rtol=0)\n\ndef test_taper_operation_removes_noncommuting_gate_from_active_queue_s0_34():\n    generators = [qml.Z(0) @ qml.Z(1)]\n    x_ops = [qml.X(1)]\n    with qml.queuing.AnnotatedQueue() as queue:\n        operation = qml.RX(0.37, wires=0)\n        result = taper_operation(operation, generators, x_ops, [1], wire_order=[0, 1])\n    tape = qml.tape.QuantumScript.from_queue(queue)\n    assert result is None\n    assert tape.operations == []\n    assert_array_equal(_circuit_matrix(tape.operations, [0]), np.eye(2))\n\ndef test_taper_operation_callable_queues_only_requested_parameter_values_s0_35():\n    tapered_rz = taper_operation(qml.RZ, [qml.Z(0) @ qml.Z(1)], [qml.X(1)], [-1], wire_order=[0, 1], op_wires=[1])\n    with qml.queuing.AnnotatedQueue() as queue:\n        first = tapered_rz(0.13)\n        second = tapered_rz(-0.29)\n    operations = qml.tape.QuantumScript.from_queue(queue).operations\n    assert first is None\n    assert second is None\n    assert len(operations) == 2\n    assert_allclose(qml.matrix(operations[0], wire_order=[0]), expm(0.5j * 0.13 * _PAULI['Z']), atol=ATOL, rtol=0)\n    assert_allclose(qml.matrix(operations[1], wire_order=[0]), expm(-0.5j * 0.29 * _PAULI['Z']), atol=ATOL, rtol=0)\n    assert_allclose(_circuit_matrix(operations, [0]), expm(0.5j * (0.13 - 0.29) * _PAULI['Z']), atol=ATOL, rtol=0)\n\ndef test_taper_preserves_autograd_coefficient_derivatives_s0_36():\n    from pennylane import numpy as pnp\n    generators = [qml.Z(0) @ qml.Z(1)]\n    x_ops = [qml.X(1)]\n    observables = [qml.Z(0), qml.Z(1), qml.X(0) @ qml.X(1)]\n    state = np.array([np.sqrt(0.3), np.sqrt(0.7) * np.exp(0.43j)])\n\n    def energy(parameter):\n        coefficients = qml.math.stack([parameter, parameter ** 2, 0.3 * parameter])\n        hamiltonian = qml.Hamiltonian(coefficients, observables)\n        reduced = taper(hamiltonian, generators, x_ops, [-1])\n        matrix = qml.matrix(reduced, wire_order=[0])\n        return qml.math.real(qml.math.dot(np.conj(state), qml.math.dot(matrix, state)))\n    parameter = pnp.array(0.37, requires_grad=True)\n    z_expectation = -0.4\n    x_expectation = 2 * np.sqrt(0.21) * np.cos(0.43)\n    expected_energy = (0.37 - 0.37 ** 2) * z_expectation - 0.3 * 0.37 * x_expectation\n    expected_gradient = (1 - 2 * 0.37) * z_expectation - 0.3 * x_expectation\n    assert_allclose(energy(parameter), expected_energy, atol=ATOL, rtol=0)\n    assert_allclose(qml.grad(energy)(parameter), expected_gradient, atol=ATOL, rtol=0)\n\n# === Segment 1 ===\nimport numpy as np\nimport pennylane as qml\nimport pytest\nfrom numpy.testing import assert_allclose\nfrom scipy.linalg import expm\nfrom scipy.sparse import issparse\nfrom pennylane.qchem.tapering import _build_generator, taper_operation\nATOL = 1e-09\n\ndef test_build_generator_retains_identity_component_for_parametrized_gate_s1_1():\n    angle = 0.37\n    operation = qml.PhaseShift(angle, wires=0)\n    explicit_generator = qml.Hamiltonian([0.5, -0.5], [qml.Identity(0), qml.Z(0)])\n    generator = _build_generator(operation, wire_order=[0], op_gen=explicit_generator)\n    generator_matrix = generator.to_mat(wire_order=[0])\n    assert_allclose(generator_matrix, np.diag([0.0, 1.0]), atol=ATOL, rtol=0)\n    generated_unitary = expm(1j * angle * generator_matrix)\n    assert_allclose(generated_unitary, np.diag([1.0, np.exp(1j * angle)]), atol=ATOL, rtol=0)\n    assert_allclose(generated_unitary, qml.matrix(operation, wire_order=[0]), atol=ATOL, rtol=0)\n\n@pytest.mark.parametrize('sector', [-1, 1])\n@pytest.mark.parametrize('kind', ['rz_kept', 'rz_removed', 'xx', 'yy', 'zz', 'phase'])\ndef test_taper_operation_matches_exact_projected_unitary_s1_2(kind, sector):\n    angle = 0.37\n    identity = np.eye(2, dtype=complex)\n    pauli_x = np.array([[0, 1], [1, 0]], dtype=complex)\n    pauli_z = np.diag([1.0, -1.0]).astype(complex)\n    generators = [qml.Z(0) @ qml.Z(1)]\n    x_ops = [qml.X(1)]\n    generator_kwargs = {}\n    if kind == 'rz_kept':\n        operation = qml.RZ(angle, wires=0)\n        expected = expm(-0.5j * angle * pauli_z)\n    elif kind == 'rz_removed':\n        operation = qml.RZ(angle, wires=1)\n        expected = expm(-0.5j * angle * sector * pauli_z)\n    elif kind == 'xx':\n        operation = qml.IsingXX(angle, wires=[0, 1])\n        expected = expm(-0.5j * angle * sector * pauli_x)\n    elif kind == 'yy':\n        operation = qml.IsingYY(angle, wires=[0, 1])\n        expected = expm(0.5j * angle * pauli_x)\n    elif kind == 'zz':\n        operation = qml.IsingZZ(angle, wires=[0, 1])\n        expected = np.exp(-0.5j * angle * sector) * identity\n    else:\n        operation = qml.PhaseShift(angle, wires=0)\n        generator_kwargs['op_gen'] = qml.Hamiltonian([0.5, -0.5], [qml.Identity(0), qml.Z(0)])\n        expected = np.diag([1.0, np.exp(1j * angle)])\n    operations = taper_operation(operation, generators, x_ops, [sector], wire_order=[0, 1], **generator_kwargs)\n    assert len(operations) >= 1\n    assert all((set(op.wires).issubset({0}) for op in operations))\n    actual = identity.copy()\n    for op in operations:\n        matrix = qml.matrix(op, wire_order=[0])\n        if issparse(matrix):\n            matrix = matrix.toarray()\n        matrix = np.asarray(matrix, dtype=complex)\n        if matrix.ndim == 0:\n            assert len(op.wires) == 0\n            matrix = matrix.item() * identity\n        assert matrix.shape == (2, 2)\n        assert_allclose(matrix.conj().T @ matrix, identity, atol=ATOL, rtol=0)\n        actual = matrix @ actual\n    reference_clifford = (np.kron(identity, pauli_x) + np.kron(pauli_z, pauli_z)) / np.sqrt(2)\n    sector_state = np.array([1.0, sector], dtype=complex) / np.sqrt(2)\n    sector_embedding = np.kron(identity, sector_state[:, None])\n    embedding = reference_clifford @ sector_embedding\n    assert_allclose(embedding.conj().T @ embedding, identity, atol=ATOL, rtol=0)\n    projected = embedding.conj().T @ qml.matrix(operation, wire_order=[0, 1]) @ embedding\n    assert_allclose(projected, expected, atol=ATOL, rtol=0)\n    assert_allclose(actual, expected, atol=ATOL, rtol=0)\n    assert_allclose(actual, projected, atol=ATOL, rtol=0)\n    assert_allclose(actual.conj().T @ actual, identity, atol=ATOL, rtol=0)\n",
+    "base_test_names": [
+      "test_all_tapered_sectors_reconstruct_full_spectrum_and_trace_s0_11",
+      "test_build_callables_instantiates_operation_and_generator_s0_21",
+      "test_build_callables_leaves_instantiated_inputs_unchanged_s0_20",
+      "test_build_callables_rejects_generator_with_additional_required_argument_s0_24",
+      "test_build_callables_requires_wires_for_either_callable_s0_23",
+      "test_build_callables_supplies_every_parameter_and_handles_parameterless_gates_s0_22",
+      "test_build_generator_accepts_equivalent_supplied_generators_up_to_global_phase_s0_27",
+      "test_build_generator_for_parameterless_involutions_removes_global_phase_s0_26",
+      "test_build_generator_for_rotations_has_correct_sign_and_scale_s0_25",
+      "test_build_generator_rejects_incorrect_generator_s0_29",
+      "test_build_generator_rejects_invalid_generator_types_s0_28",
+      "test_build_generator_reports_undefined_generator_s0_30",
+      "test_build_generator_retains_identity_component_for_parametrized_gate_s1_1",
+      "test_clifford_matches_explicit_formula_and_exchanges_generators_with_x_s0_7",
+      "test_kernel_exact_basis_and_complete_binary_nullspace_s0_1",
+      "test_optimal_sector_matches_hartree_fock_generator_eigenvalues_s0_15",
+      "test_optimal_sector_rejects_invalid_electron_counts_s0_16",
+      "test_optimal_sector_with_no_generators_has_no_sector_labels_s0_17",
+      "test_paulix_ops_return_no_candidate_for_an_x_only_generator_s0_6",
+      "test_paulix_ops_select_highest_available_wire_with_correct_commutation_s0_5",
+      "test_split_pauli_sentence_empty_input_and_zero_chunk_size_s0_9",
+      "test_split_pauli_sentence_preserves_order_coefficients_and_input_s0_8",
+      "test_symmetry_generators_are_expected_independent_commuting_involutions_s0_2",
+      "test_symmetry_generators_handle_each_single_qubit_pauli_s0_3",
+      "test_symmetry_generators_return_empty_for_trivial_pauli_centralizer_s0_4",
+      "test_taper_chunking_matches_dense_projection_without_mutating_sentence_s0_12",
+      "test_taper_discards_only_numerically_negligible_imaginary_coefficients_s0_13",
+      "test_taper_equals_independent_sector_projection_and_preserves_dynamics_s0_10",
+      "test_taper_hf_handles_multiple_symmetries_s0_19",
+      "test_taper_hf_matches_projected_normalized_computational_state_s0_18",
+      "test_taper_operation_callable_queues_only_requested_parameter_values_s0_35",
+      "test_taper_operation_callable_reuses_generator_for_distinct_parameters_s0_32",
+      "test_taper_operation_matches_exact_projected_unitary_s1_2",
+      "test_taper_operation_parameterless_gate_is_correct_up_to_global_phase_s0_31",
+      "test_taper_operation_removes_noncommuting_gate_from_active_queue_s0_34",
+      "test_taper_operation_replaces_original_gate_in_active_queue_s0_33",
+      "test_taper_preserves_autograd_coefficient_derivatives_s0_36",
+      "test_taper_retains_all_surviving_wires_after_cancellation_s0_14"
+    ],
+    "accepted_snippets": [
+      "import itertools\n\nimport numpy as np\n\nimport pennylane as qml\n\nimport pytest\n\nfrom numpy.testing import assert_allclose, assert_array_equal\n\nfrom scipy.linalg import expm\n\nfrom pennylane.pauli import PauliSentence, PauliWord, pauli_sentence\n\nfrom pennylane.qchem.tapering import (\n    _build_callables,\n    _build_generator,\n    _kernel,\n    _split_pauli_sentence,\n    _taper_pauli_sentence,\n    clifford,\n    optimal_sector,\n    paulix_ops,\n    symmetry_generators,\n    taper,\n    taper_hf,\n    taper_operation,\n)\n\nATOL = 1e-9\n\n_PAULI = {\n    \"I\": np.eye(2, dtype=complex),\n    \"X\": np.array([[0, 1], [1, 0]], dtype=complex),\n    \"Y\": np.array([[0, -1j], [1j, 0]], dtype=complex),\n    \"Z\": np.diag([1, -1]).astype(complex),\n}\n\n_PROBLEMS = {\n    \"two_qubit\": {\n        \"n\": 2,\n        \"terms\": [\n            (\"II\", 0.23),\n            (\"ZI\", 0.61),\n            (\"IZ\", -0.37),\n            (\"XX\", 0.19),\n            (\"YY\", -0.11),\n            (\"XY\", 0.17),\n            (\"YX\", -0.07),\n            (\"ZZ\", 0.04),\n        ],\n        \"generators\": [\"ZZ\"],\n        \"x_wires\": [1],\n        \"discovered\": [\"ZZ\"],\n    },\n    \"three_qubit_one_symmetry\": {\n        \"n\": 3,\n        \"terms\": [\n            (\"III\", 0.23),\n            (\"ZII\", 0.61),\n            (\"IIZ\", -0.37),\n            (\"XIX\", 0.19),\n            (\"YIY\", -0.11),\n            (\"XIY\", 0.17),\n            (\"YIX\", -0.07),\n            (\"IXI\", 0.13),\n            (\"IYI\", -0.21),\n            (\"IZI\", 0.09),\n            (\"XZX\", 0.15),\n            (\"ZZI\", 0.12),\n        ],\n        \"generators\": [\"ZIZ\"],\n        \"x_wires\": [2],\n        \"discovered\": [\"ZIZ\"],\n    },\n    \"three_qubit_two_symmetries\": {\n        \"n\": 3,\n        \"terms\": [\n            (\"III\", 0.23),\n            (\"ZII\", 0.61),\n            (\"IIZ\", -0.37),\n            (\"XIX\", 0.19),\n            (\"YIY\", -0.11),\n            (\"XIY\", 0.17),\n            (\"YIX\", -0.07),\n            (\"IZI\", 0.09),\n            (\"XZX\", 0.15),\n            (\"ZZI\", 0.12),\n            (\"ZIZ\", 0.04),\n        ],\n        \"generators\": [\"ZIZ\", \"IZI\"],\n        \"x_wires\": [2, 1],\n        \"discovered\": [\"IZI\", \"ZIZ\"],\n    },\n}\n\ndef _kron_all(factors):\n    result = np.array([1.0], dtype=complex)\n    for factor in factors:\n        result = np.kron(result, factor)\n    return result\n\ndef _pauli_matrix(word):\n    return _kron_all([_PAULI[letter] for letter in word])\n\ndef _word_operator(word):\n    constructors = {\"X\": qml.X, \"Y\": qml.Y, \"Z\": qml.Z}\n    factors = [\n        constructors[letter](wire)\n        for wire, letter in enumerate(word)\n        if letter != \"I\"\n    ]\n    if not factors:\n        return qml.Identity(wires=list(range(len(word))))\n    if len(factors) == 1:\n        return factors[0]\n    return qml.prod(*factors)\n\ndef _hamiltonian(terms):\n    return qml.Hamiltonian(\n        [coefficient for _, coefficient in terms],\n        [_word_operator(word) for word, _ in terms],\n    )\n\ndef _dense_hamiltonian(terms):\n    dimension = 2 ** len(terms[0][0])\n    return sum(\n        (coefficient * _pauli_matrix(word) for word, coefficient in terms),\n        np.zeros((dimension, dimension), dtype=complex),\n    )\n\ndef _reference_clifford(n, generator_words, x_wires):\n    result = np.eye(2**n, dtype=complex)\n    for word, wire in zip(generator_words, x_wires):\n        x_word = \"\".join(\"X\" if i == wire else \"I\" for i in range(n))\n        result = result @ (\n            (_pauli_matrix(word) + _pauli_matrix(x_word)) / np.sqrt(2)\n        )\n    return result\n\ndef _sector_embedding(n, x_wires, sector):\n    \"\"\"Embed the retained register into the requested joint X eigenspace.\"\"\"\n    kept_wires = [wire for wire in range(n) if wire not in x_wires]\n    eigenvalues = dict(zip(x_wires, sector))\n    columns = []\n    for bits in itertools.product((0, 1), repeat=len(kept_wires)):\n        kept_bits = dict(zip(kept_wires, bits))\n        factors = []\n        for wire in range(n):\n            if wire in eigenvalues:\n                factors.append(\n                    np.array([1, eigenvalues[wire]], dtype=complex) / np.sqrt(2)\n                )\n            else:\n                factors.append(np.eye(2, dtype=complex)[:, kept_bits[wire]])\n        columns.append(_kron_all(factors))\n    return np.column_stack(columns)\n\ndef _problem(name):\n    specification = _PROBLEMS[name]\n    generators = [\n        _word_operator(word) for word in specification[\"generators\"]\n    ]\n    x_ops = [qml.X(wire) for wire in specification[\"x_wires\"]]\n    return specification, _hamiltonian(specification[\"terms\"]), generators, x_ops\n\ndef _circuit_matrix(operations, wire_order):\n    result = np.eye(2 ** len(wire_order), dtype=complex)\n    for operation in operations:\n        result = np.asarray(qml.matrix(operation, wire_order=wire_order)) @ result\n    return result\n\ndef _assert_equal_up_to_global_phase(actual, expected, atol=ATOL):\n    actual = np.asarray(actual)\n    expected = np.asarray(expected)\n    overlap = np.vdot(expected, actual) / np.vdot(expected, expected)\n    assert_allclose(abs(overlap), 1.0, atol=atol, rtol=0)\n    assert_allclose(actual, overlap * expected, atol=atol, rtol=0)\n\n_SECTOR_CASES = [\n    pytest.param(name, sector, id=f\"{name}-{sector}\")\n    for name, specification in _PROBLEMS.items()\n    for sector in itertools.product(\n        (-1, 1), repeat=len(specification[\"generators\"])\n    )\n]\n\n@pytest.mark.parametrize(\n    \"matrix, expected\",\n    [\n        (\n            [[1, 0, 1, 1], [0, 1, 1, 0]],\n            [[1, 1, 1, 0], [1, 0, 0, 1]],\n        ),\n        (\n            [[0, 1, 0, 1], [0, 0, 1, 1]],\n            [[1, 0, 0, 0], [0, 1, 1, 1]],\n        ),\n        ([[1, 0, 0], [0, 1, 0], [0, 0, 1]], []),\n        ([[1, 1]], [[1, 1]]),\n    ],\n)\ndef test_kernel_exact_basis_and_complete_binary_nullspace(matrix, expected):\n    matrix = np.asarray(matrix, dtype=int)\n    original = matrix.copy()\n    basis = _kernel(matrix)\n\n    expected = np.asarray(expected, dtype=int).reshape(-1, matrix.shape[1])\n    assert_array_equal(basis, expected)\n    assert_array_equal(matrix, original)\n    assert np.issubdtype(basis.dtype, np.integer)\n    assert np.all((basis == 0) | (basis == 1))\n    assert_array_equal(\n        matrix @ basis.T % 2,\n        np.zeros((matrix.shape[0], len(basis)), dtype=int),\n    )\n\n    actual_nullspace = {\n        tuple(vector)\n        for vector in itertools.product((0, 1), repeat=matrix.shape[1])\n        if np.all(matrix @ np.asarray(vector) % 2 == 0)\n    }\n    span = {\n        tuple(np.asarray(coefficients, dtype=int) @ basis % 2)\n        for coefficients in itertools.product((0, 1), repeat=len(basis))\n    }\n    assert span == actual_nullspace\n    assert len(span) == 2 ** len(basis)\n\n@pytest.mark.parametrize(\"name\", list(_PROBLEMS))\ndef test_symmetry_generators_are_expected_independent_commuting_involutions(name):\n    specification, hamiltonian, _, _ = _problem(name)\n    n = specification[\"n\"]\n    h_matrix = _dense_hamiltonian(specification[\"terms\"])\n    generators = symmetry_generators(hamiltonian)\n    matrices = [\n        np.asarray(qml.matrix(generator, wire_order=list(range(n))))\n        for generator in generators\n    ]\n\n    assert len(matrices) == len(specification[\"discovered\"])\n    for actual, word in zip(matrices, specification[\"discovered\"]):\n        assert_allclose(actual, _pauli_matrix(word), atol=ATOL, rtol=0)\n        assert_allclose(actual.conj().T, actual, atol=ATOL, rtol=0)\n        assert_allclose(actual @ actual, np.eye(2**n), atol=ATOL, rtol=0)\n        assert_allclose(actual @ h_matrix, h_matrix @ actual, atol=ATOL, rtol=0)\n\n    for first, second in itertools.combinations(matrices, 2):\n        assert_allclose(first @ second, second @ first, atol=ATOL, rtol=0)\n\n    # Distinct products must be orthogonal: no generator is redundant.\n    products = []\n    for exponents in itertools.product((0, 1), repeat=len(matrices)):\n        value = np.eye(2**n, dtype=complex)\n        for exponent, matrix in zip(exponents, matrices):\n            if exponent:\n                value = value @ matrix\n        products.append(value)\n    gram = np.array(\n        [[np.trace(a.conj().T @ b) / (2**n) for b in products] for a in products]\n    )\n    assert_allclose(gram, np.eye(len(products)), atol=ATOL, rtol=0)\n\n@pytest.mark.parametrize(\"letter\", [\"X\", \"Y\", \"Z\"])\ndef test_symmetry_generators_handle_each_single_qubit_pauli(letter):\n    generators = symmetry_generators(0.73 * _word_operator(letter))\n    assert len(generators) == 1\n    assert_allclose(\n        qml.matrix(generators[0], wire_order=[0]),\n        _PAULI[letter],\n        atol=ATOL,\n        rtol=0,\n    )\n\ndef test_symmetry_generators_return_empty_for_trivial_pauli_centralizer():\n    hamiltonian = qml.Hamiltonian(\n        [0.31, -0.27, 0.43], [qml.X(0), qml.Y(0), qml.Z(0)]\n    )\n    assert symmetry_generators(hamiltonian) == []\n\n@pytest.mark.parametrize(\n    \"words, expected_wires\",\n    [\n        ([\"ZIZ\", \"IZI\"], [2, 1]),\n        ([\"ZZI\", \"IZZ\"], [0, 2]),\n        ([\"ZZZ\"], [2]),\n    ],\n)\ndef test_paulix_ops_select_highest_available_wire_with_correct_commutation(\n    words, expected_wires\n):\n    n = len(words[0])\n    generators = [_word_operator(word) for word in words]\n    x_ops = paulix_ops(generators, n)\n\n    assert [list(operation.wires) for operation in x_ops] == [\n        [wire] for wire in expected_wires\n    ]\n    for index, operation in enumerate(x_ops):\n        x_matrix = qml.matrix(operation, wire_order=list(range(n)))\n        expected_word = \"\".join(\n            \"X\" if wire == expected_wires[index] else \"I\" for wire in range(n)\n        )\n        assert_allclose(x_matrix, _pauli_matrix(expected_word), atol=ATOL, rtol=0)\n        for other_index, word in enumerate(words):\n            generator_matrix = _pauli_matrix(word)\n            sign = -1 if index == other_index else 1\n            assert_allclose(\n                x_matrix @ generator_matrix,\n                sign * generator_matrix @ x_matrix,\n                atol=ATOL,\n                rtol=0,\n            )\n\ndef test_paulix_ops_return_no_candidate_for_an_x_only_generator():\n    assert paulix_ops([qml.X(0)], num_qubits=1) == []\n\n@pytest.mark.parametrize(\"name\", list(_PROBLEMS))\ndef test_clifford_matches_explicit_formula_and_exchanges_generators_with_x(name):\n    specification, _, generators, x_ops = _problem(name)\n    n = specification[\"n\"]\n    wire_order = list(range(n))\n    actual = np.asarray(qml.matrix(clifford(generators, x_ops), wire_order=wire_order))\n    expected = _reference_clifford(\n        n, specification[\"generators\"], specification[\"x_wires\"]\n    )\n\n    assert_allclose(actual, expected, atol=ATOL, rtol=0)\n    assert_allclose(actual.conj().T @ actual, np.eye(2**n), atol=ATOL, rtol=0)\n    assert_allclose(actual @ actual, np.eye(2**n), atol=ATOL, rtol=0)\n\n    for generator, x_op in zip(generators, x_ops):\n        g_matrix = qml.matrix(generator, wire_order=wire_order)\n        x_matrix = qml.matrix(x_op, wire_order=wire_order)\n        assert_allclose(actual @ g_matrix @ actual, x_matrix, atol=ATOL, rtol=0)\n        assert_allclose(actual @ x_matrix @ actual, g_matrix, atol=ATOL, rtol=0)\n\n@pytest.mark.parametrize(\"max_size\", [1, 2, 3, 5, 20])\ndef test_split_pauli_sentence_preserves_order_coefficients_and_input(max_size):\n    sentence = PauliSentence(\n        {\n            PauliWord({}): 0.2,\n            PauliWord({0: \"X\"}): -0.3j,\n            PauliWord({1: \"Y\"}): 0.7 + 0.1j,\n            PauliWord({0: \"Z\", 1: \"X\"}): -0.4,\n            PauliWord({0: \"Z\", 1: \"Z\"}): 0.9,\n        }\n    )\n    original = list(sentence.items())\n    chunks = list(_split_pauli_sentence(sentence, max_size=max_size))\n\n    assert [len(chunk) for chunk in chunks] == [\n        min(max_size, len(sentence) - start)\n        for start in range(0, len(sentence), max_size)\n    ]\n    assert [item for chunk in chunks for item in chunk.items()] == original\n    assert list(sentence.items()) == original\n\n    # Each chunk is a separate mapping, not a view of the source.\n    first_word = next(iter(chunks[0]))\n    chunks[0][first_word] = 123.0\n    assert list(sentence.items()) == original\n\ndef test_split_pauli_sentence_empty_input_and_zero_chunk_size():\n    assert list(_split_pauli_sentence(PauliSentence({}), max_size=2)) == []\n    with pytest.raises(ValueError):\n        list(\n            _split_pauli_sentence(\n                PauliSentence({PauliWord({0: \"X\"}): 1.0}), max_size=0\n            )\n        )\n\n@pytest.mark.parametrize(\"name, sector\", _SECTOR_CASES)\ndef test_taper_equals_independent_sector_projection_and_preserves_dynamics(\n    name, sector\n):\n    specification, hamiltonian, generators, x_ops = _problem(name)\n    n = specification[\"n\"]\n    original_sentence = dict(pauli_sentence(hamiltonian))\n    retained_wires = list(range(n - len(x_ops)))\n\n    result = taper(hamiltonian, generators, x_ops, sector)\n    actual = np.asarray(qml.matrix(result, wire_order=retained_wires))\n\n    clifford_matrix = _reference_clifford(\n        n, specification[\"generators\"], specification[\"x_wires\"]\n    )\n    embedding = clifford_matrix @ _sector_embedding(\n        n, specification[\"x_wires\"], sector\n    )\n    h_matrix = _dense_hamiltonian(specification[\"terms\"])\n    expected = embedding.conj().T @ h_matrix @ embedding\n\n    assert set(result.wires) == set(retained_wires)\n    assert dict(pauli_sentence(hamiltonian)) == original_sentence\n    assert_allclose(actual, expected, atol=ATOL, rtol=0)\n    assert_allclose(actual.conj().T, actual, atol=ATOL, rtol=0)\n    assert_allclose(\n        embedding.conj().T @ embedding, np.eye(actual.shape[0]), atol=ATOL, rtol=0\n    )\n    assert_allclose(h_matrix @ embedding, embedding @ actual, atol=ATOL, rtol=0)\n\n    rng = np.random.default_rng(42)\n    state = rng.normal(size=actual.shape[0]) + 1j * rng.normal(size=actual.shape[0])\n    state /= np.linalg.norm(state)\n    full_state = embedding @ state\n\n    assert_allclose(np.vdot(full_state, full_state), 1.0, atol=ATOL, rtol=0)\n    assert_allclose(\n        np.vdot(state, actual @ state),\n        np.vdot(full_state, h_matrix @ full_state),\n        atol=ATOL,\n        rtol=0,\n    )\n    assert_allclose(\n        expm(-0.23j * h_matrix) @ full_state,\n        embedding @ (expm(-0.23j * actual) @ state),\n        atol=ATOL,\n        rtol=0,\n    )\n    for generator, eigenvalue in zip(generators, sector):\n        assert_allclose(\n            qml.matrix(generator, wire_order=list(range(n))) @ full_state,\n            eigenvalue * full_state,\n            atol=ATOL,\n            rtol=0,\n        )\n\n@pytest.mark.parametrize(\"name\", list(_PROBLEMS))\ndef test_all_tapered_sectors_reconstruct_full_spectrum_and_trace(name):\n    specification, hamiltonian, generators, x_ops = _problem(name)\n    reduced_wire_order = list(range(specification[\"n\"] - len(x_ops)))\n    eigenvalues = []\n    trace_sum = 0.0j\n\n    for sector in itertools.product((-1, 1), repeat=len(generators)):\n        reduced = qml.matrix(\n            taper(hamiltonian, generators, x_ops, sector),\n            wire_order=reduced_wire_order,\n        )\n        eigenvalues.extend(np.linalg.eigvalsh(reduced))\n        trace_sum += np.trace(reduced)\n\n    full_matrix = _dense_hamiltonian(specification[\"terms\"])\n    assert_allclose(\n        np.sort(eigenvalues), np.linalg.eigvalsh(full_matrix), atol=ATOL, rtol=0\n    )\n    assert_allclose(trace_sum, np.trace(full_matrix), atol=ATOL, rtol=0)\n\ndef test_taper_chunking_matches_dense_projection_without_mutating_sentence(monkeypatch):\n    specification, hamiltonian, generators, x_ops = _problem(\n        \"three_qubit_two_symmetries\"\n    )\n    sentence = pauli_sentence(hamiltonian)\n    original = dict(sentence)\n    monkeypatch.setattr(\n        \"pennylane.qchem.tapering.PAULI_SENTENCE_MEMORY_SPLITTING_SIZE\", 1\n    )\n\n    result = _taper_pauli_sentence(sentence, generators, x_ops, [-1, 1])\n    embedding = _reference_clifford(\n        3, specification[\"generators\"], specification[\"x_wires\"]\n    ) @ _sector_embedding(3, specification[\"x_wires\"], [-1, 1])\n    expected = (\n        embedding.conj().T\n        @ _dense_hamiltonian(specification[\"terms\"])\n        @ embedding\n    )\n\n    assert_allclose(qml.matrix(result, wire_order=[0]), expected, atol=ATOL, rtol=0)\n    assert dict(sentence) == original\n\n@pytest.mark.parametrize(\n    \"imaginary_part, expected_imaginary_part\",\n    [(1e-10, 0.0), (0.2, 0.2)],\n)\ndef test_taper_discards_only_numerically_negligible_imaginary_coefficients(\n    imaginary_part, expected_imaginary_part\n):\n    hamiltonian = qml.Hamiltonian(\n        [0.7 + 1j * imaginary_part, 0.2], [qml.Z(0), qml.Z(1)]\n    )\n    result = taper(\n        hamiltonian, [qml.Z(0) @ qml.Z(1)], [qml.X(1)], [-1]\n    )\n    expected = (0.5 + 1j * expected_imaginary_part) * _PAULI[\"Z\"]\n\n    assert_allclose(qml.matrix(result, wire_order=[0]), expected, atol=1e-12, rtol=0)\n    coefficients = np.asarray(list(pauli_sentence(result).values()), dtype=complex)\n    if expected_imaginary_part == 0:\n        assert_array_equal(coefficients.imag, np.zeros(len(coefficients)))\n    else:\n        assert np.max(np.abs(coefficients.imag)) > 0.1\n\n@pytest.mark.parametrize(\"case\", [\"unused_wire\", \"constant\", \"zero\"])\ndef test_taper_retains_all_surviving_wires_after_cancellation(case):\n    if case == \"unused_wire\":\n        terms = [(\"ZII\", 1.0), (\"IZI\", 1.0), (\"IZZ\", 1.0)]\n        expected = _pauli_matrix(\"ZI\")\n    else:\n        terms = [\n            (\"ZII\", 1.0),\n            (\"ZIZ\", 1.0),\n            (\"IZI\", 1.0),\n            (\"IZZ\", 1.0),\n        ]\n        if case == \"constant\":\n            terms.append((\"IIZ\", 0.25))\n        expected = (-0.25 if case == \"constant\" else 0.0) * np.eye(4)\n\n    result = taper(_hamiltonian(terms), [qml.Z(2)], [qml.X(2)], [-1])\n    assert set(result.wires) == {0, 1}\n    assert_allclose(\n        qml.matrix(result, wire_order=[0, 1]), expected, atol=ATOL, rtol=0\n    )\n\n@pytest.mark.parametrize(\n    \"electrons, expected\",\n    [(1, [-1, 1]), (2, [-1, -1]), (3, [1, -1])],\n)\ndef test_optimal_sector_matches_hartree_fock_generator_eigenvalues(electrons, expected):\n    _, hamiltonian, generators, _ = _problem(\"three_qubit_two_symmetries\")\n    result = optimal_sector(hamiltonian, generators, electrons)\n    assert result == expected\n\n    bits = [int(wire < electrons) for wire in range(3)]\n    state = _kron_all([np.eye(2)[:, bit] for bit in bits])\n    for generator, eigenvalue in zip(generators, result):\n        assert_allclose(\n            qml.matrix(generator, wire_order=[0, 1, 2]) @ state,\n            eigenvalue * state,\n            atol=ATOL,\n            rtol=0,\n        )\n\n@pytest.mark.parametrize(\"electrons\", [-2, 0, 4])\ndef test_optimal_sector_rejects_invalid_electron_counts(electrons):\n    _, hamiltonian, generators, _ = _problem(\"three_qubit_two_symmetries\")\n    message = \"greater than zero\" if electrons <= 0 else \"cannot be smaller\"\n    with pytest.raises(ValueError, match=message):\n        optimal_sector(hamiltonian, generators, electrons)\n\ndef test_optimal_sector_with_no_generators_has_no_sector_labels():\n    assert optimal_sector(qml.Z(0), [], active_electrons=1) == []\n\n@pytest.mark.parametrize(\"electrons\", [0, 1, 2, 3])\n@pytest.mark.parametrize(\"removed_wire\", [0, 2])\ndef test_taper_hf_matches_projected_normalized_computational_state(\n    electrons, removed_wire\n):\n    generators = [_word_operator(\"ZZZ\")]\n    x_ops = [qml.X(removed_wire)]\n    sector = [(-1) ** electrons]\n    original_bits = np.array([int(wire < electrons) for wire in range(3)])\n    expected_bits = np.delete(original_bits, removed_wire)\n\n    result = taper_hf(generators, x_ops, sector, electrons, num_wires=3)\n    assert_array_equal(result, expected_bits)\n    assert np.issubdtype(result.dtype, np.integer)\n    assert np.all((result == 0) | (result == 1))\n\n    full_state = _kron_all([np.eye(2)[:, bit] for bit in original_bits])\n    expected_state = _kron_all([np.eye(2)[:, bit] for bit in expected_bits])\n    embedding = _reference_clifford(\n        3, [\"ZZZ\"], [removed_wire]\n    ) @ _sector_embedding(3, [removed_wire], sector)\n    reduced_state = embedding.conj().T @ full_state\n\n    assert_allclose(np.vdot(reduced_state, reduced_state), 1.0, atol=ATOL, rtol=0)\n    _assert_equal_up_to_global_phase(reduced_state, expected_state)\n\n@pytest.mark.parametrize(\"electrons\", [1, 2, 3])\ndef test_taper_hf_handles_multiple_symmetries(electrons):\n    _, _, generators, x_ops = _problem(\"three_qubit_two_symmetries\")\n    bits = np.array([int(wire < electrons) for wire in range(3)])\n    sector = [(-1) ** int(bits[0] + bits[2]), (-1) ** int(bits[1])]\n\n    result = taper_hf(generators, x_ops, sector, electrons, num_wires=3)\n    assert_array_equal(result, np.array([1], dtype=int))\n\ndef test_build_callables_leaves_instantiated_inputs_unchanged():\n    operation = qml.RX(0.37, wires=0)\n    generator = -0.5 * qml.X(0)\n    built_operation, built_generator = _build_callables(operation, op_gen=generator)\n\n    assert built_operation is operation\n    assert built_generator is generator\n    assert_allclose(\n        qml.matrix(built_operation),\n        expm(-0.5j * 0.37 * _PAULI[\"X\"]),\n        atol=ATOL,\n        rtol=0,\n    )\n    assert_allclose(qml.matrix(built_generator), -0.5 * _PAULI[\"X\"], atol=ATOL)\n\ndef test_build_callables_instantiates_operation_and_generator():\n    def generator(wires):\n        return -0.5 * qml.X(wires=wires)\n\n    operation, built_generator = _build_callables(\n        qml.RX, op_wires=[1], op_gen=generator\n    )\n    assert list(operation.wires) == [1]\n    assert_array_equal(operation.parameters, [1.0])\n    assert_allclose(qml.matrix(operation), expm(-0.5j * _PAULI[\"X\"]), atol=ATOL)\n    assert_allclose(qml.matrix(built_generator), -0.5 * _PAULI[\"X\"], atol=ATOL)\n\ndef test_build_callables_supplies_every_parameter_and_handles_parameterless_gates():\n    operation, generator = _build_callables(qml.Rot, op_wires=[0])\n    rz = expm(-0.5j * _PAULI[\"Z\"])\n    ry = expm(-0.5j * _PAULI[\"Y\"])\n    assert_array_equal(operation.parameters, [1.0, 1.0, 1.0])\n    assert_allclose(qml.matrix(operation), rz @ ry @ rz, atol=ATOL, rtol=0)\n    assert generator is None\n\n    operation, generator = _build_callables(qml.CNOT, op_wires=[0, 1])\n    expected = 0.5 * (\n        _pauli_matrix(\"II\")\n        + _pauli_matrix(\"ZI\")\n        + _pauli_matrix(\"IX\")\n        - _pauli_matrix(\"ZX\")\n    )\n    assert operation.parameters == []\n    assert_allclose(\n        qml.matrix(operation, wire_order=[0, 1]), expected, atol=ATOL, rtol=0\n    )\n    assert generator is None\n\n@pytest.mark.parametrize(\"callable_operation\", [False, True])\ndef test_build_callables_requires_wires_for_either_callable(callable_operation):\n    operation = qml.RX if callable_operation else qml.RX(0.37, wires=0)\n    generator = None if callable_operation else lambda wires: -0.5 * qml.X(wires=wires)\n\n    with pytest.raises(ValueError, match=\"Wires for the operation must be provided\"):\n        _build_callables(operation, op_gen=generator)\n\ndef test_build_callables_rejects_generator_with_additional_required_argument():\n    def invalid_generator(angle, wires):\n        return angle * qml.Z(wires=wires)\n\n    with pytest.raises(TypeError, match=\"only required keyword argument\"):\n        _build_callables(qml.RZ, op_wires=[0], op_gen=invalid_generator)\n\n@pytest.mark.parametrize(\n    \"constructor, letter\",\n    [(qml.RX, \"X\"), (qml.RY, \"Y\"), (qml.RZ, \"Z\")],\n)\ndef test_build_generator_for_rotations_has_correct_sign_and_scale(constructor, letter):\n    angle = 0.37\n    operation = constructor(angle, wires=0)\n    generator = _build_generator(operation, wire_order=[0])\n    matrix = generator.to_mat(wire_order=[0])\n\n    assert_allclose(matrix, -0.5 * _PAULI[letter], atol=ATOL, rtol=0)\n    assert_allclose(\n        expm(1j * angle * matrix), qml.matrix(operation), atol=ATOL, rtol=0\n    )\n\n@pytest.mark.parametrize(\"name\", [\"X\", \"H\", \"CNOT\"])\ndef test_build_generator_for_parameterless_involutions_removes_global_phase(name):\n    if name == \"X\":\n        operation = qml.X(0)\n        wire_order = [0]\n        expected = np.pi / 2 * _PAULI[\"X\"]\n    elif name == \"H\":\n        operation = qml.Hadamard(0)\n        wire_order = [0]\n        expected = np.pi / (2 * np.sqrt(2)) * (_PAULI[\"X\"] + _PAULI[\"Z\"])\n    else:\n        operation = qml.CNOT(wires=[0, 1])\n        wire_order = [0, 1]\n        expected = np.pi / 4 * (\n            _pauli_matrix(\"ZI\") + _pauli_matrix(\"IX\") - _pauli_matrix(\"ZX\")\n        )\n\n    generator = _build_generator(operation, wire_order=wire_order)\n    matrix = generator.to_mat(wire_order=wire_order)\n    assert PauliWord({}) not in generator\n    assert_allclose(matrix, expected, atol=ATOL, rtol=0)\n    assert_allclose(np.trace(matrix), 0.0, atol=ATOL, rtol=0)\n    _assert_equal_up_to_global_phase(\n        expm(1j * matrix), qml.matrix(operation, wire_order=wire_order)\n    )\n\n@pytest.mark.parametrize(\"representation\", [\"sum\", \"hamiltonian\", \"sentence\"])\ndef test_build_generator_accepts_equivalent_supplied_generators_up_to_global_phase(\n    representation,\n):\n    operation = qml.RX(0.37, wires=0)\n    if representation == \"sum\":\n        supplied = -0.5 * qml.X(0) + 0.17 * qml.Identity(0)\n    elif representation == \"hamiltonian\":\n        supplied = qml.Hamiltonian([-0.5, 0.17], [qml.X(0), qml.Identity(0)])\n    else:\n        supplied = PauliSentence(\n            {PauliWord({0: \"X\"}): -0.5, PauliWord({}): 0.17}\n        )\n\n    generator = _build_generator(operation, wire_order=[0], op_gen=supplied)\n    expected = -0.5 * _PAULI[\"X\"] + 0.17 * _PAULI[\"I\"]\n    assert_allclose(generator.to_mat(wire_order=[0]), expected, atol=ATOL, rtol=0)\n    _assert_equal_up_to_global_phase(expm(0.37j * expected), qml.matrix(operation))\n\n@pytest.mark.parametrize(\"invalid\", [0.5, np.eye(2), \"not an operator\"])\ndef test_build_generator_rejects_invalid_generator_types(invalid):\n    with pytest.raises(ValueError, match=\"needs to be a valid operator\"):\n        _build_generator(qml.RX(0.37, wires=0), [0], op_gen=invalid)\n\ndef test_build_generator_rejects_incorrect_generator():\n    with pytest.raises(ValueError, match=\"doesn't seem to be the correct generator\"):\n        _build_generator(qml.RX(0.37, wires=0), [0], op_gen=0.5 * qml.X(0))\n\ndef test_build_generator_reports_undefined_generator():\n    with pytest.raises(NotImplementedError, match=\"please provide it\"):\n        _build_generator(qml.Rot(0.2, 0.3, 0.4, wires=0), [0])\n\n@pytest.mark.parametrize(\"wire\", [0, 1])\ndef test_taper_operation_parameterless_gate_is_correct_up_to_global_phase(wire):\n    operations = taper_operation(\n        qml.Z(wire),\n        [qml.Z(0) @ qml.Z(1)],\n        [qml.X(1)],\n        [-1],\n        wire_order=[0, 1],\n    )\n    expected = _PAULI[\"Z\"] if wire == 0 else -_PAULI[\"Z\"]\n    assert len(operations) == 1\n    _assert_equal_up_to_global_phase(_circuit_matrix(operations, [0]), expected)\n\ndef test_taper_operation_callable_reuses_generator_for_distinct_parameters():\n    def generator(wires):\n        return -0.5 * qml.Z(wires=wires)\n\n    tapered_rz = taper_operation(\n        qml.RZ,\n        [qml.Z(0) @ qml.Z(1)],\n        [qml.X(1)],\n        [-1],\n        wire_order=[0, 1],\n        op_wires=[1],\n        op_gen=generator,\n    )\n    for angle in [0.0, 0.23, -0.61]:\n        operations = tapered_rz(angle)\n        assert len(operations) == 1\n        assert_allclose(\n            _circuit_matrix(operations, [0]),\n            expm(0.5j * angle * _PAULI[\"Z\"]),\n            atol=ATOL,\n            rtol=0,\n        )\n\ndef test_taper_operation_replaces_original_gate_in_active_queue():\n    generators = [qml.Z(0) @ qml.Z(1)]\n    x_ops = [qml.X(1)]\n    angle = 0.37\n\n    with qml.queuing.AnnotatedQueue() as queue:\n        original = qml.IsingXX(angle, wires=[0, 1])\n        result = taper_operation(\n            original, generators, x_ops, [-1], wire_order=[0, 1]\n        )\n\n    tape = qml.tape.QuantumScript.from_queue(queue)\n    assert result is None\n    assert len(tape.operations) == 1\n    assert all(operation is not original for operation in tape.operations)\n    assert list(tape.operations[0].wires) == [0]\n    assert_allclose(\n        _circuit_matrix(tape.operations, [0]),\n        expm(0.5j * angle * _PAULI[\"X\"]),\n        atol=ATOL,\n        rtol=0,\n    )\n\ndef test_taper_operation_removes_noncommuting_gate_from_active_queue():\n    generators = [qml.Z(0) @ qml.Z(1)]\n    x_ops = [qml.X(1)]\n\n    with qml.queuing.AnnotatedQueue() as queue:\n        operation = qml.RX(0.37, wires=0)\n        result = taper_operation(\n            operation, generators, x_ops, [1], wire_order=[0, 1]\n        )\n\n    tape = qml.tape.QuantumScript.from_queue(queue)\n    assert result is None\n    assert tape.operations == []\n    assert_array_equal(_circuit_matrix(tape.operations, [0]), np.eye(2))\n\ndef test_taper_operation_callable_queues_only_requested_parameter_values():\n    tapered_rz = taper_operation(\n        qml.RZ,\n        [qml.Z(0) @ qml.Z(1)],\n        [qml.X(1)],\n        [-1],\n        wire_order=[0, 1],\n        op_wires=[1],\n    )\n\n    with qml.queuing.AnnotatedQueue() as queue:\n        first = tapered_rz(0.13)\n        second = tapered_rz(-0.29)\n\n    operations = qml.tape.QuantumScript.from_queue(queue).operations\n    assert first is None\n    assert second is None\n    assert len(operations) == 2\n    assert_allclose(\n        qml.matrix(operations[0], wire_order=[0]),\n        expm(0.5j * 0.13 * _PAULI[\"Z\"]),\n        atol=ATOL,\n        rtol=0,\n    )\n    assert_allclose(\n        qml.matrix(operations[1], wire_order=[0]),\n        expm(-0.5j * 0.29 * _PAULI[\"Z\"]),\n        atol=ATOL,\n        rtol=0,\n    )\n    assert_allclose(\n        _circuit_matrix(operations, [0]),\n        expm(0.5j * (0.13 - 0.29) * _PAULI[\"Z\"]),\n        atol=ATOL,\n        rtol=0,\n    )\n\ndef test_taper_preserves_autograd_coefficient_derivatives():\n    from pennylane import numpy as pnp\n\n    generators = [qml.Z(0) @ qml.Z(1)]\n    x_ops = [qml.X(1)]\n    observables = [qml.Z(0), qml.Z(1), qml.X(0) @ qml.X(1)]\n    state = np.array([np.sqrt(0.3), np.sqrt(0.7) * np.exp(0.43j)])\n\n    def energy(parameter):\n        coefficients = qml.math.stack(\n            [parameter, parameter**2, 0.3 * parameter]\n        )\n        hamiltonian = qml.Hamiltonian(coefficients, observables)\n        reduced = taper(hamiltonian, generators, x_ops, [-1])\n        matrix = qml.matrix(reduced, wire_order=[0])\n        return qml.math.real(\n            qml.math.dot(np.conj(state), qml.math.dot(matrix, state))\n        )\n\n    parameter = pnp.array(0.37, requires_grad=True)\n    z_expectation = -0.4\n    x_expectation = 2 * np.sqrt(0.21) * np.cos(0.43)\n    expected_energy = (\n        (0.37 - 0.37**2) * z_expectation - 0.3 * 0.37 * x_expectation\n    )\n    expected_gradient = (\n        (1 - 2 * 0.37) * z_expectation - 0.3 * x_expectation\n    )\n\n    assert_allclose(energy(parameter), expected_energy, atol=ATOL, rtol=0)\n    assert_allclose(qml.grad(energy)(parameter), expected_gradient, atol=ATOL, rtol=0)",
+      "import numpy as np\nimport pennylane as qml\nimport pytest\nfrom numpy.testing import assert_allclose\nfrom scipy.linalg import expm\nfrom scipy.sparse import issparse\n\nfrom pennylane.qchem.tapering import _build_generator, taper_operation\n\n\nATOL = 1e-9\n\n\ndef test_build_generator_retains_identity_component_for_parametrized_gate():\n    angle = 0.37\n    operation = qml.PhaseShift(angle, wires=0)\n\n    # Supply a Pauli-representable generator: PhaseShift's native generator\n    # may be a projector without a pauli_rep.\n    explicit_generator = qml.Hamiltonian(\n        [0.5, -0.5], [qml.Identity(0), qml.Z(0)]\n    )\n    generator = _build_generator(\n        operation, wire_order=[0], op_gen=explicit_generator\n    )\n    generator_matrix = generator.to_mat(wire_order=[0])\n\n    assert_allclose(\n        generator_matrix,\n        np.diag([0.0, 1.0]),\n        atol=ATOL,\n        rtol=0,\n    )\n    generated_unitary = expm(1j * angle * generator_matrix)\n    assert_allclose(\n        generated_unitary,\n        np.diag([1.0, np.exp(1j * angle)]),\n        atol=ATOL,\n        rtol=0,\n    )\n    assert_allclose(\n        generated_unitary,\n        qml.matrix(operation, wire_order=[0]),\n        atol=ATOL,\n        rtol=0,\n    )\n\n\n@pytest.mark.parametrize(\"sector\", [-1, 1])\n@pytest.mark.parametrize(\n    \"kind\", [\"rz_kept\", \"rz_removed\", \"xx\", \"yy\", \"zz\", \"phase\"]\n)\ndef test_taper_operation_matches_exact_projected_unitary(kind, sector):\n    angle = 0.37\n    identity = np.eye(2, dtype=complex)\n    pauli_x = np.array([[0, 1], [1, 0]], dtype=complex)\n    pauli_z = np.diag([1.0, -1.0]).astype(complex)\n\n    generators = [qml.Z(0) @ qml.Z(1)]\n    x_ops = [qml.X(1)]\n    generator_kwargs = {}\n\n    if kind == \"rz_kept\":\n        operation = qml.RZ(angle, wires=0)\n        expected = expm(-0.5j * angle * pauli_z)\n    elif kind == \"rz_removed\":\n        operation = qml.RZ(angle, wires=1)\n        expected = expm(-0.5j * angle * sector * pauli_z)\n    elif kind == \"xx\":\n        operation = qml.IsingXX(angle, wires=[0, 1])\n        expected = expm(-0.5j * angle * sector * pauli_x)\n    elif kind == \"yy\":\n        operation = qml.IsingYY(angle, wires=[0, 1])\n        expected = expm(0.5j * angle * pauli_x)\n    elif kind == \"zz\":\n        operation = qml.IsingZZ(angle, wires=[0, 1])\n        expected = np.exp(-0.5j * angle * sector) * identity\n    else:\n        operation = qml.PhaseShift(angle, wires=0)\n        generator_kwargs[\"op_gen\"] = qml.Hamiltonian(\n            [0.5, -0.5], [qml.Identity(0), qml.Z(0)]\n        )\n        expected = np.diag([1.0, np.exp(1j * angle)])\n\n    operations = taper_operation(\n        operation,\n        generators,\n        x_ops,\n        [sector],\n        wire_order=[0, 1],\n        **generator_kwargs,\n    )\n\n    assert len(operations) >= 1\n    assert all(set(op.wires).issubset({0}) for op in operations)\n\n    actual = identity.copy()\n    for op in operations:\n        matrix = qml.matrix(op, wire_order=[0])\n\n        # Some identity exponentials return sparse matrices. Calling\n        # np.asarray directly on those produces a zero-dimensional object.\n        if issparse(matrix):\n            matrix = matrix.toarray()\n        matrix = np.asarray(matrix, dtype=complex)\n\n        # Accommodate a scalar representation of a zero-wire global phase.\n        if matrix.ndim == 0:\n            assert len(op.wires) == 0\n            matrix = matrix.item() * identity\n\n        assert matrix.shape == (2, 2)\n        assert_allclose(\n            matrix.conj().T @ matrix, identity, atol=ATOL, rtol=0\n        )\n        actual = matrix @ actual\n\n    # Independently construct the Clifford and joint-X-sector embedding.\n    reference_clifford = (\n        np.kron(identity, pauli_x) + np.kron(pauli_z, pauli_z)\n    ) / np.sqrt(2)\n    sector_state = np.array([1.0, sector], dtype=complex) / np.sqrt(2)\n    sector_embedding = np.kron(identity, sector_state[:, None])\n    embedding = reference_clifford @ sector_embedding\n\n    assert_allclose(\n        embedding.conj().T @ embedding, identity, atol=ATOL, rtol=0\n    )\n    projected = (\n        embedding.conj().T\n        @ qml.matrix(operation, wire_order=[0, 1])\n        @ embedding\n    )\n\n    assert_allclose(projected, expected, atol=ATOL, rtol=0)\n    assert_allclose(actual, expected, atol=ATOL, rtol=0)\n    assert_allclose(actual, projected, atol=ATOL, rtol=0)\n    assert_allclose(actual.conj().T @ actual, identity, atol=ATOL, rtol=0)"
+    ],
+    "covered_lines": [
+      18,
+      19,
+      21,
+      22,
+      24,
+      25,
+      26,
+      27,
+      28,
+      31,
+      34,
+      56,
+      57,
+      60,
+      61,
+      64,
+      65,
+      66,
+      68,
+      69,
+      72,
+      94,
+      97,
+      98,
+      101,
+      102,
+      107,
+      109,
+      110,
+      112,
+      113,
+      114,
+      117,
+      118,
+      120,
+      121,
+      122,
+      124,
+      127,
+      149,
+      152,
+      154,
+      155,
+      156,
+      157,
+      159,
+      161,
+      164,
+      165,
+      167,
+      170,
+      201,
+      202,
+      203,
+      205,
+      207,
+      210,
+      220,
+      221,
+      222,
+      225,
+      238,
+      239,
+      241,
+      242,
+      243,
+      245,
+      247,
+      248,
+      250,
+      251,
+      252,
+      254,
+      255,
+      256,
+      257,
+      258,
+      260,
+      266,
+      267,
+      269,
+      272,
+      273,
+      274,
+      278,
+      279,
+      281,
+      284,
+      318,
+      319,
+      322,
+      357,
+      358,
+      363,
+      365,
+      366,
+      371,
+      373,
+      374,
+      375,
+      376,
+      377,
+      379,
+      382,
+      416,
+      419,
+      420,
+      421,
+      422,
+      424,
+      425,
+      428,
+      429,
+      430,
+      433,
+      434,
+      435,
+      438,
+      439,
+      440,
+      441,
+      443,
+      444,
+      445,
+      447,
+      450,
+      478,
+      479,
+      480,
+      484,
+      485,
+      487,
+      488,
+      489,
+      491,
+      495,
+      498,
+      516,
+      517,
+      518,
+      519,
+      522,
+      523,
+      525,
+      526,
+      527,
+      530,
+      534,
+      537,
+      540,
+      542,
+      543,
+      547,
+      548,
+      549,
+      552,
+      553,
+      556,
+      558,
+      563,
+      693,
+      695,
+      698,
+      702,
+      703,
+      704,
+      705,
+      708,
+      710,
+      712,
+      713,
+      716,
+      717,
+      718,
+      720,
+      723,
+      724,
+      725,
+      726,
+      728,
+      729,
+      730,
+      731,
+      734,
+      735,
+      737,
+      738,
+      739,
+      741
+    ],
+    "fp_cache": {
+      "_kernel": [
+        {
+          "args": [
+            {
+              "type": "ndarray",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 2,
+              "imag_ratio": 0.0,
+              "is_hermitian": null,
+              "is_symmetric": null,
+              "is_unitary": null,
+              "is_diagonal": null,
+              "purity": null,
+              "summary": "ndarray(shape=(2, 4), norm=2.236, imag_ratio=0)"
+            }
+          ],
+          "return": {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "ndarray(shape=(2, 4), norm=2.236, imag_ratio=0)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "ndarray",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 2,
+              "imag_ratio": 0.0,
+              "is_hermitian": null,
+              "is_symmetric": null,
+              "is_unitary": null,
+              "is_diagonal": null,
+              "purity": null,
+              "summary": "ndarray(shape=(2, 4), norm=2, imag_ratio=0)"
+            }
+          ],
+          "return": {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "ndarray(shape=(2, 4), norm=2, imag_ratio=0)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "ndarray",
+              "is_matrix_like": true,
+              "is_complex_space": false,
+              "dim": 3,
+              "imag_ratio": 0.0,
+              "is_hermitian": true,
+              "is_symmetric": true,
+              "is_unitary": true,
+              "is_diagonal": true,
+              "purity": null,
+              "summary": "ndarray(shape=(3, 3), norm=1.732, imag_ratio=0, herm=True, sym=True, unit=True, tr=3+0j)"
+            }
+          ],
+          "return": {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "ndarray(shape=(0, 3), dtype=int64)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "ndarray",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "is_hermitian": null,
+              "is_symmetric": null,
+              "is_unitary": null,
+              "is_diagonal": null,
+              "purity": null,
+              "summary": "ndarray(shape=(1, 2), norm=1.414, imag_ratio=0)"
+            }
+          ],
+          "return": {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": null,
+            "purity": null,
+            "summary": "ndarray(shape=(1, 2), norm=1.414, imag_ratio=0)"
+          }
+        }
+      ],
+      "symmetry_generators": [
+        {
+          "args": [
+            {
+              "type": "LinearCombination",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.228829,
+              "is_hermitian": true,
+              "is_symmetric": false,
+              "is_unitary": false,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "LinearCombination(shape=(4, 4), wires=[0, 1], norm=1.607, imag_ratio=0.229, herm=True, sym=False, unit=False, tr=0.92+0j)"
+            }
+          ],
+          "return": {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "list(len=1, [Prod(shape=(4, 4), wires=[0, 1], norm=2, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "LinearCombination",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 8,
+              "imag_ratio": 0.322305,
+              "is_hermitian": true,
+              "is_symmetric": false,
+              "is_unitary": false,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "LinearCombination(shape=(8, 8), wires=[0, 1, 2], norm=2.449, imag_ratio=0.322, herm=True, sym=False, unit=False, tr=1.84+0j)"
+            }
+          ],
+          "return": {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "list(len=1, [Prod(shape=(4, 4), wires=[0, 2], norm=2, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "LinearCombination",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 8,
+              "imag_ratio": 0.221247,
+              "is_hermitian": true,
+              "is_symmetric": false,
+              "is_unitary": false,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "LinearCombination(shape=(8, 8), wires=[0, 1, 2], norm=2.35, imag_ratio=0.221, herm=True, sym=False, unit=False, tr=1.84+0j)"
+            }
+          ],
+          "return": {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "list(len=2, [PauliZ(shape=(2, 2), wires=[1], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j), Prod(shape=(4, 4), wires=[0, 2], norm=2, imag_r"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "SProd",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.0,
+              "is_hermitian": true,
+              "is_symmetric": true,
+              "is_unitary": false,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "SProd(shape=(2, 2), wires=[0], norm=1.032, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+            }
+          ],
+          "return": {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "list(len=1, [PauliX(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+          }
+        }
+      ],
+      "paulix_ops": [
+        {
+          "args": [
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.0,
+              "summary": "list(len=2, [Prod(shape=(4, 4), wires=[0, 2], norm=2, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j), PauliZ(shape=(2, 2), wires=[1], norm=1.414, imag_r"
+            },
+            {
+              "type": "int",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "3"
+            }
+          ],
+          "return": {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "list(len=2, [PauliX(shape=(2, 2), wires=[2], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j), PauliX(shape=(2, 2), wires=[1], norm=1.414, ima"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.0,
+              "summary": "list(len=2, [Prod(shape=(4, 4), wires=[0, 1], norm=2, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j), Prod(shape=(4, 4), wires=[1, 2], norm=2, imag_rati"
+            },
+            {
+              "type": "int",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "3"
+            }
+          ],
+          "return": {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "list(len=2, [PauliX(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j), PauliX(shape=(2, 2), wires=[2], norm=1.414, ima"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [Prod(shape=(8, 8), wires=[0, 1, 2], norm=2.828, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            },
+            {
+              "type": "int",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "3"
+            }
+          ],
+          "return": {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.0,
+            "summary": "list(len=1, [PauliX(shape=(2, 2), wires=[2], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [PauliX(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            }
+          ],
+          "return": {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "list(len=0, [])"
+          }
+        }
+      ],
+      "clifford": [
+        {
+          "args": [
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [Prod(shape=(4, 4), wires=[0, 1], norm=2, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [PauliX(shape=(2, 2), wires=[1], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            }
+          ],
+          "return": {
+            "type": "Sum",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "Sum(shape=(4, 4), wires=[1, 0], norm=2, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [Prod(shape=(4, 4), wires=[0, 2], norm=2, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [PauliX(shape=(2, 2), wires=[2], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            }
+          ],
+          "return": {
+            "type": "Sum",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "Sum(shape=(4, 4), wires=[2, 0], norm=2, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.0,
+              "summary": "list(len=2, [Prod(shape=(4, 4), wires=[0, 2], norm=2, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j), PauliZ(shape=(2, 2), wires=[1], norm=1.414, imag_r"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.0,
+              "summary": "list(len=2, [PauliX(shape=(2, 2), wires=[2], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j), PauliX(shape=(2, 2), wires=[1], norm=1.414, ima"
+            }
+          ],
+          "return": {
+            "type": "Sum",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 8,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "Sum(shape=(8, 8), wires=[2, 1, 0], norm=2.828, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [Prod(shape=(4, 4), wires=[0, 1], norm=2, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [PauliX(shape=(2, 2), wires=[1], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            }
+          ],
+          "return": {
+            "type": "Sum",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "Sum(shape=(4, 4), wires=[1, 0], norm=2, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [Prod(shape=(4, 4), wires=[0, 1], norm=2, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [PauliX(shape=(2, 2), wires=[1], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            }
+          ],
+          "return": {
+            "type": "Sum",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "Sum(shape=(4, 4), wires=[1, 0], norm=2, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [Prod(shape=(4, 4), wires=[0, 1], norm=2, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [PauliX(shape=(2, 2), wires=[1], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            }
+          ],
+          "return": {
+            "type": "Sum",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "Sum(shape=(4, 4), wires=[1, 0], norm=2, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)"
+          }
+        }
+      ],
+      "_split_pauli_sentence": [
+        {
+          "args": [
+            {
+              "type": "PauliSentence",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.60208,
+              "is_hermitian": false,
+              "is_symmetric": false,
+              "is_unitary": false,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "PauliSentence(shape=(4, 4), wires=[0, 1], norm=2.53, imag_ratio=0.602, herm=False, sym=False, unit=False, tr=0.8+0j)"
+            }
+          ],
+          "return": {
+            "type": "generator",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "generator(<generator object _split_pauli_sentence at 0x000001BCEC4E7D00>)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "PauliSentence",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.60208,
+              "is_hermitian": false,
+              "is_symmetric": false,
+              "is_unitary": false,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "PauliSentence(shape=(4, 4), wires=[0, 1], norm=2.53, imag_ratio=0.602, herm=False, sym=False, unit=False, tr=0.8+0j)"
+            }
+          ],
+          "return": {
+            "type": "generator",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "generator(<generator object _split_pauli_sentence at 0x000001BCEC4E7D00>)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "PauliSentence",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.60208,
+              "is_hermitian": false,
+              "is_symmetric": false,
+              "is_unitary": false,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "PauliSentence(shape=(4, 4), wires=[0, 1], norm=2.53, imag_ratio=0.602, herm=False, sym=False, unit=False, tr=0.8+0j)"
+            }
+          ],
+          "return": {
+            "type": "generator",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "generator(<generator object _split_pauli_sentence at 0x000001BCEC4E7D00>)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "PauliSentence",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.60208,
+              "is_hermitian": false,
+              "is_symmetric": false,
+              "is_unitary": false,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "PauliSentence(shape=(4, 4), wires=[0, 1], norm=2.53, imag_ratio=0.602, herm=False, sym=False, unit=False, tr=0.8+0j)"
+            }
+          ],
+          "return": {
+            "type": "generator",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "generator(<generator object _split_pauli_sentence at 0x000001BCEC4E7D00>)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "PauliSentence",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.0,
+              "is_hermitian": true,
+              "is_symmetric": true,
+              "is_unitary": false,
+              "is_diagonal": true,
+              "purity": null,
+              "summary": "PauliSentence(shape=(2, 2), wires=[0], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+            }
+          ],
+          "return": {
+            "type": "generator",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "generator(<generator object _split_pauli_sentence at 0x000002493CDF05E0>)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "PauliSentence",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.0,
+              "is_hermitian": true,
+              "is_symmetric": true,
+              "is_unitary": false,
+              "is_diagonal": true,
+              "purity": null,
+              "summary": "PauliSentence(shape=(2, 2), wires=[0], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+            }
+          ],
+          "return": {
+            "type": "generator",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "generator(<generator object _split_pauli_sentence at 0x000002493CDF0820>)"
+          }
+        }
+      ],
+      "_taper_pauli_sentence": [
+        {
+          "args": [
+            {
+              "type": "PauliSentence",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.228829,
+              "is_hermitian": true,
+              "is_symmetric": false,
+              "is_unitary": false,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "PauliSentence(shape=(4, 4), wires=[0, 1], norm=1.607, imag_ratio=0.229, herm=True, sym=False, unit=False, tr=0.92+0j)"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [Prod(shape=(4, 4), wires=[0, 1], norm=2, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [PauliX(shape=(2, 2), wires=[1], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            }
+          ],
+          "return": {
+            "type": "Sum",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.233054,
+            "is_hermitian": true,
+            "is_symmetric": false,
+            "is_unitary": false,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "Sum(shape=(2, 2), wires=[0], norm=1.456, imag_ratio=0.233, herm=True, sym=False, unit=False, tr=0.38+0j)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "PauliSentence",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.228829,
+              "is_hermitian": true,
+              "is_symmetric": false,
+              "is_unitary": false,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "PauliSentence(shape=(4, 4), wires=[0, 1], norm=1.607, imag_ratio=0.229, herm=True, sym=False, unit=False, tr=0.92+0j)"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [Prod(shape=(4, 4), wires=[0, 1], norm=2, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [PauliX(shape=(2, 2), wires=[1], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            }
+          ],
+          "return": {
+            "type": "Sum",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.208288,
+            "is_hermitian": true,
+            "is_symmetric": false,
+            "is_unitary": false,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "Sum(shape=(2, 2), wires=[0], norm=0.679, imag_ratio=0.208, herm=True, sym=False, unit=False, tr=0.54+0j)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "PauliSentence",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 8,
+              "imag_ratio": 0.322305,
+              "is_hermitian": true,
+              "is_symmetric": false,
+              "is_unitary": false,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "PauliSentence(shape=(8, 8), wires=[0, 2, 1], norm=2.449, imag_ratio=0.322, herm=True, sym=False, unit=False, tr=1.84+0j)"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [Prod(shape=(4, 4), wires=[0, 2], norm=2, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [PauliX(shape=(2, 2), wires=[2], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            }
+          ],
+          "return": {
+            "type": "Sum",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.293166,
+            "is_hermitian": true,
+            "is_symmetric": false,
+            "is_unitary": false,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "Sum(shape=(4, 4), wires=[0, 1], norm=2.176, imag_ratio=0.293, herm=True, sym=False, unit=False, tr=0.92+0j)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "PauliSentence",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 8,
+              "imag_ratio": 0.322305,
+              "is_hermitian": true,
+              "is_symmetric": false,
+              "is_unitary": false,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "PauliSentence(shape=(8, 8), wires=[0, 2, 1], norm=2.449, imag_ratio=0.322, herm=True, sym=False, unit=False, tr=1.84+0j)"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [Prod(shape=(4, 4), wires=[0, 2], norm=2, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [PauliX(shape=(2, 2), wires=[2], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            }
+          ],
+          "return": {
+            "type": "Sum",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.413439,
+            "is_hermitian": true,
+            "is_symmetric": false,
+            "is_unitary": false,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "Sum(shape=(4, 4), wires=[0, 1], norm=1.125, imag_ratio=0.413, herm=True, sym=False, unit=False, tr=0.92+0j)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "PauliSentence",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.0,
+              "is_hermitian": true,
+              "is_symmetric": true,
+              "is_unitary": false,
+              "is_diagonal": true,
+              "purity": null,
+              "summary": "PauliSentence(shape=(2, 2), wires=[0], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [Prod(shape=(4, 4), wires=[0, 1], norm=2, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [PauliX(shape=(2, 2), wires=[1], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            }
+          ],
+          "return": {
+            "type": "SProd",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "SProd(shape=(2, 2), wires=[0], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "PauliSentence",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.0,
+              "is_hermitian": true,
+              "is_symmetric": true,
+              "is_unitary": false,
+              "is_diagonal": true,
+              "purity": null,
+              "summary": "PauliSentence(shape=(2, 2), wires=[0], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [Prod(shape=(4, 4), wires=[0, 1], norm=2, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [PauliX(shape=(2, 2), wires=[1], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            }
+          ],
+          "return": {
+            "type": "SProd",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "SProd(shape=(2, 2), wires=[0], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+          }
+        }
+      ],
+      "taper": [
+        {
+          "args": [
+            {
+              "type": "LinearCombination",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.228829,
+              "is_hermitian": true,
+              "is_symmetric": false,
+              "is_unitary": false,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "LinearCombination(shape=(4, 4), wires=[0, 1], norm=1.607, imag_ratio=0.229, herm=True, sym=False, unit=False, tr=0.92+0j)"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [Prod(shape=(4, 4), wires=[0, 1], norm=2, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [PauliX(shape=(2, 2), wires=[1], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            }
+          ],
+          "return": {
+            "type": "Sum",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.233054,
+            "is_hermitian": true,
+            "is_symmetric": false,
+            "is_unitary": false,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "Sum(shape=(2, 2), wires=[0], norm=1.456, imag_ratio=0.233, herm=True, sym=False, unit=False, tr=0.38+0j)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "LinearCombination",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.228829,
+              "is_hermitian": true,
+              "is_symmetric": false,
+              "is_unitary": false,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "LinearCombination(shape=(4, 4), wires=[0, 1], norm=1.607, imag_ratio=0.229, herm=True, sym=False, unit=False, tr=0.92+0j)"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [Prod(shape=(4, 4), wires=[0, 1], norm=2, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [PauliX(shape=(2, 2), wires=[1], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            }
+          ],
+          "return": {
+            "type": "Sum",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.208288,
+            "is_hermitian": true,
+            "is_symmetric": false,
+            "is_unitary": false,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "Sum(shape=(2, 2), wires=[0], norm=0.679, imag_ratio=0.208, herm=True, sym=False, unit=False, tr=0.54+0j)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "LinearCombination",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 8,
+              "imag_ratio": 0.322305,
+              "is_hermitian": true,
+              "is_symmetric": false,
+              "is_unitary": false,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "LinearCombination(shape=(8, 8), wires=[0, 1, 2], norm=2.449, imag_ratio=0.322, herm=True, sym=False, unit=False, tr=1.84+0j)"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [Prod(shape=(4, 4), wires=[0, 2], norm=2, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [PauliX(shape=(2, 2), wires=[2], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            }
+          ],
+          "return": {
+            "type": "Sum",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.293166,
+            "is_hermitian": true,
+            "is_symmetric": false,
+            "is_unitary": false,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "Sum(shape=(4, 4), wires=[0, 1], norm=2.176, imag_ratio=0.293, herm=True, sym=False, unit=False, tr=0.92+0j)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "LinearCombination",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 8,
+              "imag_ratio": 0.322305,
+              "is_hermitian": true,
+              "is_symmetric": false,
+              "is_unitary": false,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "LinearCombination(shape=(8, 8), wires=[0, 1, 2], norm=2.449, imag_ratio=0.322, herm=True, sym=False, unit=False, tr=1.84+0j)"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [Prod(shape=(4, 4), wires=[0, 2], norm=2, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [PauliX(shape=(2, 2), wires=[2], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            }
+          ],
+          "return": {
+            "type": "Sum",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.413439,
+            "is_hermitian": true,
+            "is_symmetric": false,
+            "is_unitary": false,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "Sum(shape=(4, 4), wires=[0, 1], norm=1.125, imag_ratio=0.413, herm=True, sym=False, unit=False, tr=0.92+0j)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "PauliSentence",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.0,
+              "is_hermitian": true,
+              "is_symmetric": true,
+              "is_unitary": false,
+              "is_diagonal": true,
+              "purity": null,
+              "summary": "PauliSentence(shape=(2, 2), wires=[0], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [Prod(shape=(4, 4), wires=[0, 1], norm=2, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [PauliX(shape=(2, 2), wires=[1], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            }
+          ],
+          "return": {
+            "type": "SProd",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "SProd(shape=(2, 2), wires=[0], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "PauliSentence",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.0,
+              "is_hermitian": true,
+              "is_symmetric": true,
+              "is_unitary": false,
+              "is_diagonal": true,
+              "purity": null,
+              "summary": "PauliSentence(shape=(2, 2), wires=[0], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [Prod(shape=(4, 4), wires=[0, 1], norm=2, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [PauliX(shape=(2, 2), wires=[1], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            }
+          ],
+          "return": {
+            "type": "SProd",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "SProd(shape=(2, 2), wires=[0], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+          }
+        }
+      ],
+      "optimal_sector": [
+        {
+          "args": [
+            {
+              "type": "LinearCombination",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 8,
+              "imag_ratio": 0.221247,
+              "is_hermitian": true,
+              "is_symmetric": false,
+              "is_unitary": false,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "LinearCombination(shape=(8, 8), wires=[0, 1, 2], norm=2.35, imag_ratio=0.221, herm=True, sym=False, unit=False, tr=1.84+0j)"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.0,
+              "summary": "list(len=2, [Prod(shape=(4, 4), wires=[0, 2], norm=2, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j), PauliZ(shape=(2, 2), wires=[1], norm=1.414, imag_r"
+            },
+            {
+              "type": "int",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "1"
+            }
+          ],
+          "return": {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "list(len=2, [-1, 1])"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "LinearCombination",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 8,
+              "imag_ratio": 0.221247,
+              "is_hermitian": true,
+              "is_symmetric": false,
+              "is_unitary": false,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "LinearCombination(shape=(8, 8), wires=[0, 1, 2], norm=2.35, imag_ratio=0.221, herm=True, sym=False, unit=False, tr=1.84+0j)"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.0,
+              "summary": "list(len=2, [Prod(shape=(4, 4), wires=[0, 2], norm=2, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j), PauliZ(shape=(2, 2), wires=[1], norm=1.414, imag_r"
+            },
+            {
+              "type": "int",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "2"
+            }
+          ],
+          "return": {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "list(len=2, [-1, -1])"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "LinearCombination",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 8,
+              "imag_ratio": 0.221247,
+              "is_hermitian": true,
+              "is_symmetric": false,
+              "is_unitary": false,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "LinearCombination(shape=(8, 8), wires=[0, 1, 2], norm=2.35, imag_ratio=0.221, herm=True, sym=False, unit=False, tr=1.84+0j)"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.0,
+              "summary": "list(len=2, [Prod(shape=(4, 4), wires=[0, 2], norm=2, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j), PauliZ(shape=(2, 2), wires=[1], norm=1.414, imag_r"
+            },
+            {
+              "type": "int",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "3"
+            }
+          ],
+          "return": {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "list(len=2, [1, -1])"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "PauliZ",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.0,
+              "is_hermitian": true,
+              "is_symmetric": true,
+              "is_unitary": true,
+              "is_diagonal": true,
+              "purity": null,
+              "summary": "PauliZ(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "list(len=0, [])"
+            }
+          ],
+          "return": {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "list(len=0, [])"
+          }
+        }
+      ],
+      "taper_hf": [
+        {
+          "args": [
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [Prod(shape=(8, 8), wires=[0, 1, 2], norm=2.828, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [PauliX(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [1])"
+            }
+          ],
+          "return": {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "ndarray(shape=(2,), norm=0, imag_ratio=0)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [Prod(shape=(8, 8), wires=[0, 1, 2], norm=2.828, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [PauliX(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [-1])"
+            }
+          ],
+          "return": {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "ndarray(shape=(2,), norm=0, imag_ratio=0)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [Prod(shape=(8, 8), wires=[0, 1, 2], norm=2.828, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [PauliX(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [1])"
+            }
+          ],
+          "return": {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "ndarray(shape=(2,), norm=1, imag_ratio=0)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [Prod(shape=(8, 8), wires=[0, 1, 2], norm=2.828, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [PauliX(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [-1])"
+            }
+          ],
+          "return": {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(2,), norm=1.414, imag_ratio=0)"
+          }
+        }
+      ],
+      "_build_callables": [
+        {
+          "args": [
+            {
+              "type": "RX",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.183947,
+              "is_hermitian": false,
+              "is_symmetric": true,
+              "is_unitary": true,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "RX(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0.184, herm=False, sym=True, unit=True, tr=1.966+0j)"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.183947,
+            "summary": "tuple(len=2, [RX(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0.184, herm=False, sym=True, unit=True, tr=1.966+0j), SProd(shape=(2, 2), wires=[0], norm=0.707"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "ABCCaptureMeta",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "<ABCCaptureMeta>"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.479426,
+            "summary": "tuple(len=2, [RX(shape=(2, 2), wires=[1], norm=1.414, imag_ratio=0.479, herm=False, sym=True, unit=True, tr=1.755+0j), SProd(shape=(2, 2), wires=[1], norm=0.707"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "ABCCaptureMeta",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "<ABCCaptureMeta>"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.73846,
+            "summary": "tuple(len=2, [Rot(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0.738, herm=False, sym=False, unit=True, tr=0.9483+0j), None])"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "ABCCaptureMeta",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "<ABCCaptureMeta>"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [CNOT(shape=(4, 4), wires=[0, 1], norm=2, imag_ratio=0, herm=True, sym=True, unit=True, tr=2+0j), None])"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "RZ",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.183947,
+              "is_hermitian": false,
+              "is_symmetric": true,
+              "is_unitary": true,
+              "is_diagonal": true,
+              "purity": null,
+              "summary": "RZ(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0.184, herm=False, sym=True, unit=True, tr=1.966+0j)"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.183947,
+            "summary": "tuple(len=2, [RZ(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0.184, herm=False, sym=True, unit=True, tr=1.966+0j), None])"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "RZ",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.183947,
+              "is_hermitian": false,
+              "is_symmetric": true,
+              "is_unitary": true,
+              "is_diagonal": true,
+              "purity": null,
+              "summary": "RZ(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0.184, herm=False, sym=True, unit=True, tr=1.966+0j)"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.183947,
+            "summary": "tuple(len=2, [RZ(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0.184, herm=False, sym=True, unit=True, tr=1.966+0j), None])"
+          }
+        }
+      ],
+      "_build_generator": [
+        {
+          "args": [
+            {
+              "type": "RX",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.183947,
+              "is_hermitian": false,
+              "is_symmetric": true,
+              "is_unitary": true,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "RX(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0.184, herm=False, sym=True, unit=True, tr=1.966+0j)"
+            }
+          ],
+          "return": {
+            "type": "PauliSentence",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "PauliSentence(shape=(2, 2), wires=[0], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "RY",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.0,
+              "is_hermitian": false,
+              "is_symmetric": false,
+              "is_unitary": true,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "RY(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0, herm=False, sym=False, unit=True, tr=1.966+0j)"
+            }
+          ],
+          "return": {
+            "type": "PauliSentence",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 1.0,
+            "is_hermitian": true,
+            "is_symmetric": false,
+            "is_unitary": false,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "PauliSentence(shape=(2, 2), wires=[0], norm=0.7071, imag_ratio=1, herm=True, sym=False, unit=False, tr=0+0j)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "RZ",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.183947,
+              "is_hermitian": false,
+              "is_symmetric": true,
+              "is_unitary": true,
+              "is_diagonal": true,
+              "purity": null,
+              "summary": "RZ(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0.184, herm=False, sym=True, unit=True, tr=1.966+0j)"
+            }
+          ],
+          "return": {
+            "type": "PauliSentence",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "PauliSentence(shape=(2, 2), wires=[0], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "PhaseShift",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.255701,
+              "is_hermitian": false,
+              "is_symmetric": true,
+              "is_unitary": true,
+              "is_diagonal": true,
+              "purity": null,
+              "summary": "PhaseShift(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0.256, herm=False, sym=True, unit=True, tr=1.932+0.3616j)"
+            }
+          ],
+          "return": {
+            "type": "NoneType",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "None"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "PhaseShift",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.255701,
+              "is_hermitian": false,
+              "is_symmetric": true,
+              "is_unitary": true,
+              "is_diagonal": true,
+              "purity": null,
+              "summary": "PhaseShift(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0.256, herm=False, sym=True, unit=True, tr=1.932+0.3616j)"
+            }
+          ],
+          "return": {
+            "type": "PauliSentence",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": 1.0,
+            "summary": "PauliSentence(shape=(2, 2), wires=[0], norm=1, imag_ratio=0, herm=True, sym=True, unit=False, tr=1+0j, purity=1, min_eig=0)"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "RZ",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.183947,
+              "is_hermitian": false,
+              "is_symmetric": true,
+              "is_unitary": true,
+              "is_diagonal": true,
+              "purity": null,
+              "summary": "RZ(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0.184, herm=False, sym=True, unit=True, tr=1.966+0j)"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 2,
+              "imag_ratio": 0.0,
+              "summary": "list(len=2, [0, 1])"
+            }
+          ],
+          "return": {
+            "type": "PauliSentence",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": false,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "PauliSentence(shape=(2, 2), wires=[0], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+          }
+        }
+      ],
+      "taper_operation": [
+        {
+          "args": [
+            {
+              "type": "RZ",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.183947,
+              "is_hermitian": false,
+              "is_symmetric": true,
+              "is_unitary": true,
+              "is_diagonal": true,
+              "purity": null,
+              "summary": "RZ(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0.184, herm=False, sym=True, unit=True, tr=1.966+0j)"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [Prod(shape=(4, 4), wires=[0, 1], norm=2, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [PauliX(shape=(2, 2), wires=[1], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            }
+          ],
+          "return": {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.183947,
+            "summary": "list(len=1, [Exp(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0.184, herm=False, sym=True, unit=True, tr=1.966+0j)])"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "RZ",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.183947,
+              "is_hermitian": false,
+              "is_symmetric": true,
+              "is_unitary": true,
+              "is_diagonal": true,
+              "purity": null,
+              "summary": "RZ(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0.184, herm=False, sym=True, unit=True, tr=1.966+0j)"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [Prod(shape=(4, 4), wires=[0, 1], norm=2, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [PauliX(shape=(2, 2), wires=[1], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            }
+          ],
+          "return": {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.183947,
+            "summary": "list(len=1, [Exp(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0.184, herm=False, sym=True, unit=True, tr=1.966+0j)])"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "RZ",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.183947,
+              "is_hermitian": false,
+              "is_symmetric": true,
+              "is_unitary": true,
+              "is_diagonal": true,
+              "purity": null,
+              "summary": "RZ(shape=(2, 2), wires=[1], norm=1.414, imag_ratio=0.184, herm=False, sym=True, unit=True, tr=1.966+0j)"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [Prod(shape=(4, 4), wires=[0, 1], norm=2, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [PauliX(shape=(2, 2), wires=[1], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            }
+          ],
+          "return": {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.183947,
+            "summary": "list(len=1, [Exp(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0.184, herm=False, sym=True, unit=True, tr=1.966+0j)])"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "RZ",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.183947,
+              "is_hermitian": false,
+              "is_symmetric": true,
+              "is_unitary": true,
+              "is_diagonal": true,
+              "purity": null,
+              "summary": "RZ(shape=(2, 2), wires=[1], norm=1.414, imag_ratio=0.184, herm=False, sym=True, unit=True, tr=1.966+0j)"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [Prod(shape=(4, 4), wires=[0, 1], norm=2, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [PauliX(shape=(2, 2), wires=[1], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            }
+          ],
+          "return": {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.183947,
+            "summary": "list(len=1, [Exp(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0.184, herm=False, sym=True, unit=True, tr=1.966+0j)])"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "RZ",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.183947,
+              "is_hermitian": false,
+              "is_symmetric": true,
+              "is_unitary": true,
+              "is_diagonal": true,
+              "purity": null,
+              "summary": "RZ(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0.184, herm=False, sym=True, unit=True, tr=1.966+0j)"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [Prod(shape=(4, 4), wires=[0, 1], norm=2, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [PauliX(shape=(2, 2), wires=[1], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            }
+          ],
+          "return": {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.183947,
+            "summary": "list(len=1, [Exp(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0.184, herm=False, sym=True, unit=True, tr=1.966+0j)])"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "RZ",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.183947,
+              "is_hermitian": false,
+              "is_symmetric": true,
+              "is_unitary": true,
+              "is_diagonal": true,
+              "purity": null,
+              "summary": "RZ(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0.184, herm=False, sym=True, unit=True, tr=1.966+0j)"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [Prod(shape=(4, 4), wires=[0, 1], norm=2, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "summary": "list(len=1, [PauliX(shape=(2, 2), wires=[1], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+            }
+          ],
+          "return": {
+            "type": "list",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 1,
+            "imag_ratio": 0.183947,
+            "summary": "list(len=1, [Exp(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0.184, herm=False, sym=True, unit=True, tr=1.966+0j)])"
+          }
+        }
+      ]
+    },
+    "exc_cache": {
+      "optimal_sector": [
+        {
+          "exc_type": "ValueError",
+          "msg": "The number of active electrons must be greater than zero;got 'electrons'=-2",
+          "args": [
+            "LinearCombination(shape=(8, 8), wires=[0, 1, 2], norm=2.35, imag_ratio=0.221, herm=True, sym=False, unit=False, tr=1.84+0j)",
+            "list(len=2, [Prod(shape=(4, 4), wires=[0, 2], norm=2, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j), PauliZ(shape=(2, 2), wires=[1], norm=1.414, imag_r",
+            "-2"
+          ]
+        },
+        {
+          "exc_type": "ValueError",
+          "msg": "The number of active electrons must be greater than zero;got 'electrons'=0",
+          "args": [
+            "LinearCombination(shape=(8, 8), wires=[0, 1, 2], norm=2.35, imag_ratio=0.221, herm=True, sym=False, unit=False, tr=1.84+0j)",
+            "list(len=2, [Prod(shape=(4, 4), wires=[0, 2], norm=2, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j), PauliZ(shape=(2, 2), wires=[1], norm=1.414, imag_r",
+            "0"
+          ]
+        }
+      ],
+      "_build_callables": [
+        {
+          "exc_type": "ValueError",
+          "msg": "Wires for the operation must be provided with 'op_wires' args if either of 'operation' or 'op_gen' is a callable, got None.",
+          "args": [
+            "RX(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0.184, herm=False, sym=True, unit=True, tr=1.966+0j)"
+          ]
+        },
+        {
+          "exc_type": "ValueError",
+          "msg": "Wires for the operation must be provided with 'op_wires' args if either of 'operation' or 'op_gen' is a callable, got None.",
+          "args": [
+            "<ABCCaptureMeta>"
+          ]
+        }
+      ],
+      "_build_generator": [
+        {
+          "exc_type": "ValueError",
+          "msg": "Generator for the operation needs to be a valid operator, but got <class 'float'>.",
+          "args": [
+            "RX(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0.184, herm=False, sym=True, unit=True, tr=1.966+0j)",
+            "list(len=1, [0])"
+          ]
+        },
+        {
+          "exc_type": "ValueError",
+          "msg": "Generator for the operation needs to be a valid operator, but got <class 'numpy.ndarray'>.",
+          "args": [
+            "RX(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0.184, herm=False, sym=True, unit=True, tr=1.966+0j)",
+            "list(len=1, [0])"
+          ]
+        }
+      ],
+      "taper_operation": [
+        {
+          "exc_type": "AttributeError",
+          "msg": "'NoneType' object has no attribute 'pauli_rep'",
+          "args": [
+            "PhaseShift(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0.256, herm=False, sym=True, unit=True, tr=1.932+0.3616j)",
+            "list(len=1, [Prod(shape=(4, 4), wires=[0, 1], norm=2, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])",
+            "list(len=1, [PauliX(shape=(2, 2), wires=[1], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+          ]
+        },
+        {
+          "exc_type": "AttributeError",
+          "msg": "'NoneType' object has no attribute 'pauli_rep'",
+          "args": [
+            "PhaseShift(shape=(2, 2), wires=[0], norm=1.414, imag_ratio=0.256, herm=False, sym=True, unit=True, tr=1.932+0.3616j)",
+            "list(len=1, [Prod(shape=(4, 4), wires=[0, 1], norm=2, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])",
+            "list(len=1, [PauliX(shape=(2, 2), wires=[1], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)])"
+          ]
+        }
+      ]
+    },
+    "base_meta": {
+      "profile": "gpt_astra",
+      "family": "GPT",
+      "protocol": "responses",
+      "endpoint_url": "https://drc.totokens.cc/responses",
+      "requested_model": "gpt-6-astra",
+      "api_calls": 3,
+      "max_calls": 8,
+      "input_tokens": 18936,
+      "output_tokens": 28220,
+      "reasoning_tokens": 15796,
+      "cached_tokens": 3968,
+      "cache_write_tokens": 0,
+      "total_tokens": 47156,
+      "base_tokens": 47156,
+      "p3_tokens": 0,
+      "p3_input_tokens": 0,
+      "p3_output_tokens": 0,
+      "p3_reasoning_tokens": 0,
+      "p3_cached_tokens": 0,
+      "llm_error_count": 0,
+      "llm_errors": [],
+      "length_truncations": 0,
+      "finish_reasons": [
+        "completed",
+        "completed",
+        "completed"
+      ],
+      "temperature_echoes": [
+        "1.0"
+      ],
+      "reasoning_echo_sample": {
+        "effort": "xhigh",
+        "context": "all_turns",
+        "summary": null,
+        "mode": "standard"
+      },
+      "call_records": [
+        {
+          "call_idx": 1,
+          "timestamp": "2026-12-24T23:41:33",
+          "returned_model": "gpt-6-astra",
+          "finish_reason": "completed",
+          "truncated": false,
+          "input_tokens": 4525,
+          "output_tokens": 20988,
+          "reasoning_tokens": 10797,
+          "cached_tokens": 0,
+          "cache_write_tokens": 0,
+          "temperature_echo": 1.0,
+          "reasoning_echo": {
+            "effort": "xhigh",
+            "context": "all_turns",
+            "summary": null,
+            "mode": "standard"
+          },
+          "wall_sec": 309.29,
+          "retries": 0
+        },
+        {
+          "call_idx": 2,
+          "timestamp": "2026-12-24T23:43:15",
+          "returned_model": "gpt-6-astra",
+          "finish_reason": "completed",
+          "truncated": false,
+          "input_tokens": 8196,
+          "output_tokens": 4440,
+          "reasoning_tokens": 3447,
+          "cached_tokens": 3968,
+          "cache_write_tokens": 0,
+          "temperature_echo": 1.0,
+          "reasoning_echo": {
+            "effort": "xhigh",
+            "context": "all_turns",
+            "summary": null,
+            "mode": "standard"
+          },
+          "wall_sec": 72.92,
+          "retries": 0
+        },
+        {
+          "call_idx": 3,
+          "timestamp": "2026-12-24T23:44:09",
+          "returned_model": "gpt-6-astra",
+          "finish_reason": "completed",
+          "truncated": false,
+          "input_tokens": 6215,
+          "output_tokens": 2792,
+          "reasoning_tokens": 1552,
+          "cached_tokens": 0,
+          "cache_write_tokens": 0,
+          "temperature_echo": 1.0,
+          "reasoning_echo": {
+            "effort": "xhigh",
+            "context": "all_turns",
+            "summary": null,
+            "mode": "standard"
+          },
+          "wall_sec": 42.11,
+          "retries": 0
+        }
+      ],
+      "gen_wall_sec": 491.46,
+      "base_wall_sec": 491.46,
+      "p3_wall_sec": 0.0,
+      "diag_probe_wall_sec": 0.0,
+      "returned_models": [
+        "gpt-6-astra"
+      ],
+      "token_usage_complete": true,
+      "infra_retry_count": 0,
+      "shared_base": "gpt_astra/pennylane.qchem.tapering/seed42"
+    }
+  },
+  "sha256": "18d977608b6e6dc7c534d71fc5cb66a399ee5f2e46d09c25b0065c620b19b025"
+}

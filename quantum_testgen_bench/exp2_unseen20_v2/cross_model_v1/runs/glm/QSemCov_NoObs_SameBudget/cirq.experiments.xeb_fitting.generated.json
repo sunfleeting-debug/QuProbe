@@ -1,0 +1,310 @@
+{
+  "schema": 1,
+  "generation_id": "d489e5fa7e1d4c2297ea9015192a2cb7",
+  "method": "QSemCov_NoObs_SameBudget",
+  "module_import": "cirq.experiments.xeb_fitting",
+  "freeze_id": "dde502c5a94d0fb2e5a0750bb0c9af7d5478e8c1a0428aaf447e6405bbdf0f44",
+  "base_id": "db44679395a16245a51f9912835f7862eb9f09b2cf1e093ff2fcd7c9d944b490",
+  "codes": {
+    "QSemCov_NoObs_SameBudget": "from __future__ import annotations\n\n# === Segment 0 ===\nimport importlib\nfrom concurrent.futures import ThreadPoolExecutor\nimport cirq\nimport numpy as np\nimport pandas as pd\nimport pytest\nimport scipy.optimize\nfrom cirq.experiments.xeb_fitting import XEBCharacterizationOptions, XEBCharacterizationResult, XEBPhasedFSimCharacterizationOptions, SqrtISwapXEBOptions, _CharacterizePhasedFsimParametersWithXebClosure, _fit_exponential_decay, _try_defaults_from_unitary, before_and_after_characterization, benchmark_2q_xeb_fidelities, characterize_phased_fsim_parameters_with_xeb, characterize_phased_fsim_parameters_with_xeb_by_pair, exponential_decay, fit_exponential_decays, parameterize_circuit, phased_fsim_angles_from_gate\nxeb_fitting = importlib.import_module('cirq.experiments.xeb_fitting')\n\ndef _sample_sampled_df() -> pd.DataFrame:\n    index = pd.MultiIndex.from_tuples([(0, 0), (0, 1)], names=['layer_i', 'cycle_depth'])\n    return pd.DataFrame({'sampled_probs': [np.array([0.4, 0.4, 0.1, 0.1]), np.array([0.5, 0.3, 0.1, 0.1])], 'pair': [('a', 'b'), ('a', 'b')]}, index=index)\n\n@pytest.mark.parametrize('cycle_depths,match', [([], 'non-empty'), ([0, 2], 'not.*available.*2')])\ndef test_benchmark_2q_xeb_fidelities_rejects_invalid_cycle_depths_s0_1(cycle_depths, match):\n    with pytest.raises(ValueError, match=match):\n        benchmark_2q_xeb_fidelities(_sample_sampled_df(), circuits=[], cycle_depths=cycle_depths)\n\ndef test_characterization_options_is_abstract_s0_2():\n    with pytest.raises(TypeError):\n        XEBCharacterizationOptions()\n\ndef test_phased_fsim_options_simplex_names_and_shape_s0_3():\n    options = XEBPhasedFSimCharacterizationOptions(theta_default=0.1, zeta_default=0.2, chi_default=0.3, gamma_default=0.4, phi_default=0.5)\n    simplex, names = options.get_initial_simplex_and_names(initial_simplex_step_size=0.25)\n    assert names == ['theta', 'zeta', 'chi', 'gamma', 'phi']\n    assert simplex.shape == (6, 5)\n    assert simplex[0].tolist() == pytest.approx([0.1, 0.2, 0.3, 0.4, 0.5])\n    for i in range(5):\n        expected = simplex[0].copy()\n        expected[i] += 0.25\n        assert simplex[i + 1].tolist() == pytest.approx(expected.tolist())\n\ndef test_phased_fsim_options_defaults_set_requires_all_or_none_s0_4():\n    all_unset = XEBPhasedFSimCharacterizationOptions()\n    all_set = XEBPhasedFSimCharacterizationOptions(theta_default=0.0, zeta_default=0.0, chi_default=0.0, gamma_default=0.0, phi_default=0.0)\n    assert all_unset.defaults_set() is False\n    assert all_set.defaults_set() is True\n\ndef test_options_json_dictionary_contains_angles_and_characterization_flags_s0_5():\n    options = XEBPhasedFSimCharacterizationOptions(characterize_theta=False, theta_default=0.1, zeta_default=0.2, chi_default=0.3, gamma_default=0.4, phi_default=0.5)\n    data = options._json_dict_()\n    assert data['characterize_theta'] is False\n    assert data['characterize_zeta'] is True\n    assert data['theta_default'] == pytest.approx(0.1)\n    assert data['phi_default'] == pytest.approx(0.5)\n\ndef test_exponential_decay_matches_exact_model_s0_6():\n    depths = np.arange(6)\n    result = exponential_decay(depths, a=0.8, layer_fid=0.99)\n    expected = 0.8 * 0.99 ** depths\n    assert result.tolist() == pytest.approx(expected.tolist(), rel=1e-14)\n    assert result[0] == pytest.approx(0.8)\n    assert np.all(np.diff(result) < 0)\n\ndef test_private_exponential_fit_handles_nonpositive_fidelities_s0_7():\n    a, layer_fid, a_std, layer_fid_std = _fit_exponential_decay(np.array([0, 1, 2]), np.array([0.0, 0.0, 0.0]))\n    assert a == 0\n    assert layer_fid == 0\n    assert np.isinf(a_std)\n    assert np.isinf(layer_fid_std)\n\ndef test_fit_exponential_decays_supports_layer_and_pair_indices_s0_8():\n    depths = np.arange(4)\n    rows = []\n    for layer_i in [0, 1]:\n        for pair_i, pair in [(0, ('a', 'b')), (1, ('c', 'd'))]:\n            for depth in depths:\n                rows.append({'layer_i': layer_i, 'pair_i': pair_i, 'pair': pair, 'cycle_depth': depth, 'fidelity': 0.9 * 0.98 ** depth, 'fidelity_variance': 1e-07})\n    fidelities_df = pd.DataFrame(rows)\n    result = fit_exponential_decays(fidelities_df)\n    assert len(result) == 4\n    assert result.index.names == ['layer_i', 'pair_i', 'pair']\n    assert np.all(result['a'].to_numpy() == pytest.approx(0.9, abs=0.0001))\n    assert np.all(result['layer_fid'].to_numpy() == pytest.approx(0.98, abs=0.0001))\n\ndef test_characterize_phased_fsim_parameters_optimizes_and_returns_pair_result_s0_9(monkeypatch, capsys):\n    sampled_df = pd.DataFrame({'pair': [('a', 'b')]})\n    options = XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characterize_zeta=False, characterize_chi=False, characterize_gamma=False, characterize_phi=False, theta_default=0.2, zeta_default=0.0, chi_default=0.0, gamma_default=0.0, phi_default=0.0)\n    benchmark_calls = []\n    minimize_calls = []\n\n    def fake_benchmark(df, circuits, cycle_depths, param_resolver=None, pool=None):\n        benchmark_calls.append((df, circuits, cycle_depths, param_resolver, pool))\n        params = dict(param_resolver or {})\n        theta = params.get('theta', 0.0)\n        return pd.DataFrame({'fidelity': [1.0 - 0.1 * theta ** 2]})\n\n    def fake_minimize(fun, x0, options=None, method=None):\n        minimize_calls.append((x0.copy(), options.copy(), method))\n        loss = fun(x0)\n        result = scipy.optimize.OptimizeResult(x=np.array([0.125]), fun=loss, success=True, message='deterministic test result')\n        return result\n    monkeypatch.setattr(xeb_fitting, 'benchmark_2q_xeb_fidelities', fake_benchmark)\n    monkeypatch.setattr(xeb_fitting.optimize, 'minimize', fake_minimize)\n    result = characterize_phased_fsim_parameters_with_xeb(sampled_df=sampled_df, parameterized_circuits=[], cycle_depths=[0, 1], options=options, initial_simplex_step_size=0.15, xatol=0.0001, fatol=1e-05, verbose=True)\n    assert isinstance(result, XEBCharacterizationResult)\n    assert set(result.optimization_results) == {('a', 'b')}\n    assert result.optimization_results['a', 'b'].success is True\n    assert result.final_params['a', 'b']['theta'] == pytest.approx(0.125)\n    assert set(result.final_params['a', 'b']) == {'theta'}\n    assert result.fidelities_df['fidelity'].iloc[0] == pytest.approx(1.0 - 0.1 * 0.125 ** 2)\n    assert minimize_calls[0][0].tolist() == pytest.approx([0.2])\n    assert minimize_calls[0][1]['initial_simplex'].shape == (2, 1)\n    assert minimize_calls[0][1]['initial_simplex'][1, 0] == pytest.approx(0.35)\n    assert minimize_calls[0][1]['xatol'] == 0.0001\n    assert minimize_calls[0][1]['fatol'] == 1e-05\n    assert minimize_calls[0][2] == 'nelder-mead'\n    assert len(benchmark_calls) == 2\n    assert benchmark_calls[0][3] == {'theta': pytest.approx(0.2)}\n    assert benchmark_calls[1][3] == {'theta': pytest.approx(0.125)}\n    output = capsys.readouterr().out\n    assert 'Simulating with' in output\n    assert 'theta' in output\n    assert 'Loss:' in output\n\ndef test_characterization_by_pair_aggregates_without_pool_s0_10(monkeypatch):\n    sampled_df = pd.DataFrame({'pair': [('a', 'b'), ('c', 'd'), ('a', 'b')], 'value': [1, 2, 3]})\n    calls = []\n\n    def fake_characterize(sampled_df, parameterized_circuits, cycle_depths, options, **kwargs):\n        pair = sampled_df['pair'].unique()[0]\n        calls.append((pair, sampled_df['value'].sum(), kwargs['verbose']))\n        return XEBCharacterizationResult(optimization_results={pair: scipy.optimize.OptimizeResult(x=np.array([1.0]), success=True)}, final_params={pair: {'theta': float(pair[0] == 'a')}}, fidelities_df=pd.DataFrame({'pair': [pair], 'fidelity': [0.9], 'cycle_depth': [0]}))\n    monkeypatch.setattr(xeb_fitting, 'characterize_phased_fsim_parameters_with_xeb', fake_characterize)\n    options = XEBPhasedFSimCharacterizationOptions(theta_default=0.0, zeta_default=0.0, chi_default=0.0, gamma_default=0.0, phi_default=0.0)\n    result = characterize_phased_fsim_parameters_with_xeb_by_pair(sampled_df, parameterized_circuits=[], cycle_depths=[0], options=options)\n    assert set(result.optimization_results) == {('a', 'b'), ('c', 'd')}\n    assert result.final_params['a', 'b']['theta'] == 1.0\n    assert result.final_params['c', 'd']['theta'] == 0.0\n    assert len(result.fidelities_df) == 2\n    assert sorted(calls) == [(('a', 'b'), 4, False), (('c', 'd'), 2, False)]\n\ndef test_characterization_by_pair_uses_executor_map_s0_11(monkeypatch):\n    sampled_df = pd.DataFrame({'pair': [('a', 'b'), ('c', 'd')]})\n\n    def fake_characterize(sampled_df, parameterized_circuits, cycle_depths, options, **kwargs):\n        pair = sampled_df['pair'].unique()[0]\n        return XEBCharacterizationResult(optimization_results={pair: scipy.optimize.OptimizeResult(success=True)}, final_params={pair: {'theta': 0.5}}, fidelities_df=pd.DataFrame({'pair': [pair], 'fidelity': [0.8], 'cycle_depth': [0]}))\n    monkeypatch.setattr(xeb_fitting, 'characterize_phased_fsim_parameters_with_xeb', fake_characterize)\n    options = XEBPhasedFSimCharacterizationOptions(theta_default=0.0, zeta_default=0.0, chi_default=0.0, gamma_default=0.0, phi_default=0.0)\n    with ThreadPoolExecutor(max_workers=2) as pool:\n        result = characterize_phased_fsim_parameters_with_xeb_by_pair(sampled_df, parameterized_circuits=[], cycle_depths=[0], options=options, pool=pool)\n    assert set(result.final_params) == {('a', 'b'), ('c', 'd')}\n    assert all((params['theta'] == 0.5 for params in result.final_params.values()))\n    assert len(result.fidelities_df) == 2\n\ndef test_closure_for_characterization_disables_verbosity_and_pool_s0_12(monkeypatch):\n    calls = {}\n\n    def fake_characterize(**kwargs):\n        calls.update(kwargs)\n        pair = kwargs['sampled_df']['pair'].unique()[0]\n        return XEBCharacterizationResult(optimization_results={pair: scipy.optimize.OptimizeResult()}, final_params={pair: {'theta': 0.1}}, fidelities_df=pd.DataFrame())\n    monkeypatch.setattr(xeb_fitting, 'characterize_phased_fsim_parameters_with_xeb', fake_characterize)\n    options = XEBPhasedFSimCharacterizationOptions(theta_default=0.0, zeta_default=0.0, chi_default=0.0, gamma_default=0.0, phi_default=0.0)\n    closure = _CharacterizePhasedFsimParametersWithXebClosure(parameterized_circuits=[], cycle_depths=[0], options=options, initial_simplex_step_size=0.2, xatol=0.0001, fatol=1e-05)\n    result = closure(pd.DataFrame({'pair': [('a', 'b')]}))\n    assert result.final_params['a', 'b']['theta'] == 0.1\n    assert calls['verbose'] is False\n    assert calls['pool'] is None\n    assert calls['initial_simplex_step_size'] == 0.2\n    assert calls['xatol'] == 0.0001\n    assert calls['fatol'] == 1e-05\n\n# === Segment 1 ===\nimport importlib\nfrom concurrent.futures import ThreadPoolExecutor\nimport cirq\nfrom cirq import ops\nimport numpy as np\nimport pandas as pd\nimport pytest\nimport scipy.optimize\nfrom cirq.experiments.xeb_fitting import XEBCharacterizationOptions, XEBCharacterizationResult, XEBPhasedFSimCharacterizationOptions, SqrtISwapXEBOptions, _CharacterizePhasedFsimParametersWithXebClosure, _fit_exponential_decay, _try_defaults_from_unitary, before_and_after_characterization, benchmark_2q_xeb_fidelities, characterize_phased_fsim_parameters_with_xeb, characterize_phased_fsim_parameters_with_xeb_by_pair, exponential_decay, fit_exponential_decays, parameterize_circuit, phased_fsim_angles_from_gate\nxeb_fitting = importlib.import_module('cirq.experiments.xeb_fitting')\n\ndef _sample_sampled_df_s1() -> pd.DataFrame:\n    index = pd.MultiIndex.from_tuples([(0, 0), (0, 1)], names=['layer_i', 'cycle_depth'])\n    return pd.DataFrame({'sampled_probs': [np.array([0.4, 0.4, 0.1, 0.1]), np.array([0.5, 0.3, 0.1, 0.1])], 'pair': [('a', 'b'), ('a', 'b')]}, index=index)\n\ndef test_phased_fsim_angles_from_known_gate_families_s1_1():\n    sqrt = phased_fsim_angles_from_gate(ops.SQRT_ISWAP)\n    sqrt_inv = phased_fsim_angles_from_gate(ops.SQRT_ISWAP_INV)\n    fsim = phased_fsim_angles_from_gate(ops.FSimGate(theta=0.2, phi=-0.3))\n    phased = phased_fsim_angles_from_gate(ops.PhasedFSimGate(theta=0.1, zeta=0.2, chi=0.3, gamma=0.4, phi=0.5))\n    assert sqrt['theta_default'] == pytest.approx(-np.pi / 4)\n    assert sqrt_inv['theta_default'] == pytest.approx(np.pi / 4)\n    assert sqrt['gamma_default'] == 0\n    assert fsim['theta_default'] == pytest.approx(0.2)\n    assert fsim['phi_default'] == pytest.approx(-0.3)\n    assert fsim['zeta_default'] == 0\n    assert phased == {'theta_default': pytest.approx(0.1), 'zeta_default': pytest.approx(0.2), 'chi_default': pytest.approx(0.3), 'gamma_default': pytest.approx(0.4), 'phi_default': pytest.approx(0.5)}\n\ndef test_phased_fsim_angles_from_unitary_reconstructs_gate_s1_2():\n    original = ops.PhasedFSimGate(theta=0.17, zeta=-0.23, chi=0.31, gamma=-0.11, phi=0.29)\n    matrix_gate = ops.MatrixGate(cirq.unitary(original))\n    defaults = phased_fsim_angles_from_gate(matrix_gate)\n    reconstructed = ops.PhasedFSimGate(theta=defaults['theta_default'], zeta=defaults['zeta_default'], chi=defaults['chi_default'], gamma=defaults['gamma_default'], phi=defaults['phi_default'])\n    assert np.allclose(cirq.unitary(reconstructed), cirq.unitary(original), atol=1e-07)\n\ndef test_unitary_angle_extraction_handles_zero_sin_and_cos_branches_s1_3():\n    identity = ops.MatrixGate(np.eye(4))\n    defaults = _try_defaults_from_unitary(identity)\n    assert defaults is not None\n    assert defaults['theta_default'] == pytest.approx(0.0, abs=1e-12)\n    assert defaults['zeta_default'] == pytest.approx(0.0, abs=1e-12)\n    assert defaults['chi_default'] == pytest.approx(0.0, abs=1e-12)\n    assert defaults['gamma_default'] == pytest.approx(0.0, abs=1e-12)\n    assert defaults['phi_default'] == pytest.approx(0.0, abs=1e-12)\n\n# === Segment 2 ===\nimport dataclasses\nimport importlib\nimport inspect\nfrom concurrent.futures import ThreadPoolExecutor\nimport cirq\nimport numpy as np\nimport pandas as pd\nimport pytest\nimport sympy\nfrom cirq.experiments.xeb_fitting import XEBCharacterizationResult, XEBPhasedFSimCharacterizationOptions, before_and_after_characterization, benchmark_2q_xeb_fidelities\nfrom cirq.experiments.xeb_simulation import simulate_2q_xeb_circuits\nxeb_fitting = importlib.import_module('cirq.experiments.xeb_fitting')\nQ0, Q1 = cirq.LineQubit.range(2)\n\ndef _prob_column_name(df: pd.DataFrame) -> str:\n    \"\"\"Find the array-valued probability column of a simulation dataframe.\"\"\"\n    for col in df.columns:\n        values = list(df[col])\n        if values and isinstance(values[0], (np.ndarray, list, tuple)):\n            return col\n    raise AssertionError(f'No array-valued column in {list(df.columns)}')\n\ndef _simulate(circuits_lib, cycle_depths, param_resolver=None, pool=None):\n    sim_df = simulate_2q_xeb_circuits(circuits=circuits_lib, cycle_depths=cycle_depths, param_resolver=param_resolver, pool=pool)\n    return sim_df\n\ndef _make_sampled_df(circuits_lib, cycle_depths, pairs, param_resolver=None, pool=None, noisy=False, seed=42):\n    \"\"\"Build a `sampled_df` compatible with the XEB benchmarking utilities.\"\"\"\n    sim_df = _simulate(circuits_lib, cycle_depths, param_resolver=param_resolver, pool=pool)\n    flat = sim_df.reset_index()\n    cols = list(flat.columns)\n    prob_col = _prob_column_name(flat)\n    if 'layer_i' in cols and 'cycle_depth' in cols:\n        layer_col, depth_col = ('layer_i', 'cycle_depth')\n        layer_vals = list(flat[layer_col])\n        depth_vals = list(flat[depth_col])\n    else:\n        layer_vals, depth_vals = ([], [])\n        for i in range(len(circuits_lib)):\n            for d in cycle_depths:\n                layer_vals.append(i)\n                depth_vals.append(d)\n        flat = flat.iloc[:len(layer_vals)]\n    probs = [np.asarray(v, dtype=float) for v in flat[prob_col]]\n    if noisy:\n        rng = np.random.default_rng(seed)\n        probs = [rng.dirichlet(np.ones(len(p))) for p in probs]\n    index = pd.MultiIndex.from_arrays([np.asarray(layer_vals), np.asarray(depth_vals)], names=['layer_i', 'cycle_depth'])\n    sampled_df = pd.DataFrame({'sampled_probs': probs, 'pair': [pairs[int(l)] for l in layer_vals]}, index=index)\n    return sampled_df\n\ndef _rows(df: pd.DataFrame) -> pd.DataFrame:\n    rows = df.reset_index()\n    assert 'fidelity' in rows.columns\n    assert 'pair' in rows.columns\n    assert 'cycle_depth' in rows.columns\n    return rows\n\ndef _make_result(final_params, fidelities_df) -> XEBCharacterizationResult:\n    kwargs = {}\n    for f in dataclasses.fields(XEBCharacterizationResult):\n        if f.name == 'final_params':\n            kwargs['final_params'] = final_params\n        elif f.name == 'fidelities_df':\n            kwargs['fidelities_df'] = fidelities_df\n        else:\n            kwargs[f.name] = None\n    return XEBCharacterizationResult(**kwargs)\n\ndef _make_options(**overrides) -> XEBPhasedFSimCharacterizationOptions:\n    \"\"\"Construct XEBPhasedFSimCharacterizationOptions without hard-coding its signature.\"\"\"\n    sig = inspect.signature(XEBPhasedFSimCharacterizationOptions)\n    kwargs = {}\n    for name, param in sig.parameters.items():\n        if name == 'self':\n            continue\n        if name in overrides:\n            kwargs[name] = overrides[name]\n        elif name.startswith('characterize_'):\n            kwargs[name] = True\n        elif name.endswith('_default'):\n            kwargs[name] = 0.25\n        elif param.default is not inspect.Parameter.empty:\n            continue\n        else:\n            kwargs[name] = None\n    return XEBPhasedFSimCharacterizationOptions(**kwargs)\n\ndef _default_field(options_cls, angle: str) -> str:\n    names = {f.name for f in dataclasses.fields(options_cls)}\n    for candidate in (f'{angle}_default', f'default_{angle}'):\n        if candidate in names:\n            return candidate\n    pytest.fail(f\"No default field for '{angle}' in {sorted(names)}\")\n\ndef _symbol_for(angle: str) -> sympy.Symbol:\n    for attr in (f'{angle.upper()}_SYMBOL', f'{angle}_SYMBOL'):\n        val = getattr(xeb_fitting, attr, None)\n        if isinstance(val, sympy.Symbol):\n            return val\n    return sympy.Symbol(angle)\n\ndef _fidelity_frame(pairs, cycle_depths, layer_fid, a):\n    \"\"\"A fidelities dataframe in the format produced by `benchmark_2q_xeb_fidelities`.\"\"\"\n    index = pd.Index(cycle_depths, name='cycle_depth')\n    rows = []\n    for pair in pairs:\n        for d in cycle_depths:\n            rows.append({'pair': pair, 'cycle_depth': d, 'fidelity': layer_fid * a ** d, 'fidelity_variance': 1e-06})\n    df = pd.DataFrame(rows)\n    return df.set_index('cycle_depth').sort_index()\n\ndef test_benchmark_2q_xeb_fidelities_raises_on_invalid_cycle_depths_s2_1():\n    circuit = cirq.Circuit(cirq.H(Q0), cirq.CNOT(Q0, Q1))\n    sampled_df = _make_sampled_df([circuit], [0], [('a', 'b')])\n    with pytest.raises(ValueError, match='non-empty'):\n        benchmark_2q_xeb_fidelities(sampled_df, [circuit], cycle_depths=[])\n    with pytest.raises(ValueError):\n        benchmark_2q_xeb_fidelities(sampled_df, [circuit], cycle_depths=[0, 5])\n\ndef test_get_parameterized_gate_uses_symbols_when_all_characterized_s2_2():\n    options = _make_options(characterize_theta=True, characterize_zeta=True, characterize_chi=True, characterize_gamma=True, characterize_phi=True)\n    gate = options.get_parameterized_gate()\n    assert isinstance(gate, cirq.PhasedFSimGate)\n    assert gate.num_qubits() == 2\n    assert gate.theta == _symbol_for('theta')\n    assert gate.zeta == _symbol_for('zeta')\n    assert gate.chi == _symbol_for('chi')\n    assert gate.gamma == _symbol_for('gamma')\n    assert gate.phi == _symbol_for('phi')\n\ndef test_get_parameterized_gate_uses_defaults_when_none_characterized_s2_3():\n    defaults = {'theta_default': 0.1, 'zeta_default': 0.2, 'chi_default': 0.3, 'gamma_default': 0.4, 'phi_default': 0.5}\n    options = _make_options(characterize_theta=False, characterize_zeta=False, characterize_chi=False, characterize_gamma=False, characterize_phi=False, **defaults)\n    gate = options.get_parameterized_gate()\n    assert isinstance(gate, cirq.PhasedFSimGate)\n    assert gate.theta == pytest.approx(0.1)\n    assert gate.zeta == pytest.approx(0.2)\n    assert gate.chi == pytest.approx(0.3)\n    assert gate.gamma == pytest.approx(0.4)\n    assert gate.phi == pytest.approx(0.5)\n\ndef test_get_parameterized_gate_mixes_symbols_and_defaults_s2_4():\n    options = _make_options(characterize_theta=True, characterize_zeta=False, characterize_chi=True, characterize_gamma=False, characterize_phi=False, theta_default=0.15, zeta_default=0.25, chi_default=0.35, gamma_default=0.45, phi_default=0.55)\n    gate = options.get_parameterized_gate()\n    assert gate.theta == _symbol_for('theta')\n    assert gate.chi == _symbol_for('chi')\n    assert gate.zeta == pytest.approx(0.25)\n    assert gate.gamma == pytest.approx(0.45)\n    assert gate.phi == pytest.approx(0.55)\n\n# === Segment 3 ===\nfrom unittest import mock\nimport cirq\nimport numpy as np\nimport pytest\nimport importlib\nxeb_fitting = importlib.import_module('cirq.experiments.xeb_fitting')\nfrom cirq.experiments.xeb_fitting import XEBPhasedFSimCharacterizationOptions, phased_fsim_angles_from_gate\n\ndef test_defaults_set_is_false_when_no_relevant_defaults_are_set_s3_1():\n    options = XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characterize_zeta=True, characterize_chi=False, characterize_gamma=False, characterize_phi=False, theta_default=None, zeta_default=None)\n    assert options.defaults_set() is False\n\ndef test_get_initial_simplex_and_names_raises_when_default_is_missing_s3_2():\n    options = XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characterize_zeta=False, characterize_chi=False, characterize_gamma=False, characterize_phi=False, theta_default=None)\n    with pytest.raises(ValueError, match='theta_default was not set'):\n        options.get_initial_simplex_and_names()\n\ndef test_get_initial_simplex_and_names_has_expected_values_and_geometry_s3_3():\n    options = XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characterize_zeta=True, characterize_chi=False, characterize_gamma=False, characterize_phi=False, theta_default=0.1, zeta_default=0.2)\n    simplex, names = options.get_initial_simplex_and_names(initial_simplex_step_size=0.05)\n    assert names == ['theta', 'zeta']\n    assert simplex.shape == (3, 2)\n    np.testing.assert_allclose(simplex, np.array([[0.1, 0.2], [0.15, 0.2], [0.1, 0.25]]), atol=1e-12)\n\ndef test_phased_fsim_angles_from_gate_reads_all_angles_from_phased_fsim_gate_s3_4():\n    gate = cirq.ops.PhasedFSimGate(theta=0.1, zeta=0.2, chi=0.3, gamma=0.4, phi=0.5)\n    assert phased_fsim_angles_from_gate(gate) == {'theta_default': 0.1, 'zeta_default': 0.2, 'chi_default': 0.3, 'gamma_default': 0.4, 'phi_default': 0.5}\n\n# === Segment 4 ===\nimport numpy as np\nimport pandas as pd\nimport pytest\nimport scipy.optimize\nimport cirq\nfrom cirq import ops\nfrom cirq.experiments import xeb_fitting\nfrom cirq.experiments.xeb_fitting import SqrtISwapXEBOptions, XEBCharacterizationResult, XEBPhasedFSimCharacterizationOptions, _CharacterizePhasedFsimParametersWithXebClosure, _fit_exponential_decay, _try_defaults_from_unitary, before_and_after_characterization, benchmark_2q_xeb_fidelities, characterize_phased_fsim_parameters_with_xeb_by_pair, exponential_decay, fit_exponential_decays, parameterize_circuit, phased_fsim_angles_from_gate\n\ndef test_qsc_noobs_r1_sqrt_iswap_and_fsim_dispatch_are_exact_s4_1():\n    assert phased_fsim_angles_from_gate(ops.SQRT_ISWAP) == {'theta_default': -np.pi / 4, 'zeta_default': 0.0, 'chi_default': 0.0, 'gamma_default': 0.0, 'phi_default': 0.0}\n    assert phased_fsim_angles_from_gate(ops.SQRT_ISWAP_INV) == {'theta_default': np.pi / 4, 'zeta_default': 0.0, 'chi_default': 0.0, 'gamma_default': 0.0, 'phi_default': 0.0}\n    inv_sqrt2 = 1 / np.sqrt(2)\n    expected_sqrt_iswap = np.array([[1, 0, 0, 0], [0, inv_sqrt2, 1j * inv_sqrt2, 0], [0, 1j * inv_sqrt2, inv_sqrt2, 0], [0, 0, 0, 1]], dtype=complex)\n    np.testing.assert_allclose(cirq.unitary(ops.SQRT_ISWAP), expected_sqrt_iswap, rtol=1e-06, atol=1e-07)\n    np.testing.assert_allclose(cirq.unitary(ops.SQRT_ISWAP_INV), expected_sqrt_iswap.conj().T, rtol=1e-06, atol=1e-07)\n    fsim = ops.FSimGate(theta=0.37, phi=0.83)\n    assert phased_fsim_angles_from_gate(fsim) == {'theta_default': 0.37, 'zeta_default': 0.0, 'chi_default': 0.0, 'gamma_default': 0.0, 'phi_default': 0.83}\n    expected_fsim = np.array([[1, 0, 0, 0], [0, np.cos(0.37), -1j * np.sin(0.37), 0], [0, -1j * np.sin(0.37), np.cos(0.37), 0], [0, 0, 0, np.exp(-1j * 0.83)]], dtype=complex)\n    np.testing.assert_allclose(cirq.unitary(fsim), expected_fsim, rtol=1e-06, atol=1e-07)\n\ndef test_qsc_noobs_r1_try_defaults_from_unitary_reconstructs_phased_fsim_s4_2():\n    gate = ops.PhasedFSimGate(theta=0.37, zeta=0.73, chi=0.41, gamma=0.29, phi=0.83)\n    defaults = _try_defaults_from_unitary(gate)\n    assert defaults is not None\n    assert set(defaults) == {'theta_default', 'phi_default', 'gamma_default', 'zeta_default', 'chi_default'}\n    reconstructed = ops.PhasedFSimGate(theta=defaults['theta_default'], phi=defaults['phi_default'], gamma=defaults['gamma_default'], zeta=defaults['zeta_default'], chi=defaults['chi_default'])\n    np.testing.assert_allclose(cirq.unitary(reconstructed), cirq.unitary(gate), rtol=1e-06, atol=1e-07)\n    rng = np.random.default_rng(42)\n    z = rng.normal(size=(4, 4)) + 1j * rng.normal(size=(4, 4))\n    q, r = np.linalg.qr(z)\n    phases = np.diag(r) / np.abs(np.diag(r))\n    unitary = q * phases\n    assert not np.allclose(unitary, unitary.conj().T)\n    assert not np.allclose(unitary, unitary.T)\n    generic_gate = ops.MatrixGate(unitary)\n    assert _try_defaults_from_unitary(generic_gate) is None\n    with pytest.raises(ValueError, match='Unknown default angles'):\n        phased_fsim_angles_from_gate(generic_gate)\n\ndef test_qsc_noobs_r1_options_simplex_names_and_parameterized_gate_s4_3():\n    options = XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characterize_zeta=True, characterize_chi=True, characterize_gamma=False, characterize_phi=False, theta_default=0.1, zeta_default=0.2, chi_default=0.3, gamma_default=0.4, phi_default=0.5)\n    simplex, names = options.get_initial_simplex_and_names(initial_simplex_step_size=0.25)\n    assert names == ['theta', 'zeta', 'chi']\n    expected = np.array([[0.1, 0.2, 0.3], [0.35, 0.2, 0.3], [0.1, 0.45, 0.3], [0.1, 0.2, 0.55]])\n    np.testing.assert_allclose(simplex, expected, rtol=1e-12, atol=1e-12)\n    gate = options.get_parameterized_gate()\n    assert isinstance(gate, ops.PhasedFSimGate)\n    assert gate.theta == xeb_fitting.THETA_SYMBOL\n    assert gate.zeta == xeb_fitting.ZETA_SYMBOL\n    assert gate.chi == xeb_fitting.CHI_SYMBOL\n    assert gate.gamma == 0.4\n    assert gate.phi == 0.5\n    resolved = cirq.resolve_parameters(gate, {'theta': 0.37, 'zeta': 0.73, 'chi': 0.41})\n    expected_resolved = ops.PhasedFSimGate(theta=0.37, zeta=0.73, chi=0.41, gamma=0.4, phi=0.5)\n    np.testing.assert_allclose(cirq.unitary(resolved), cirq.unitary(expected_resolved), rtol=1e-06, atol=1e-07)\n\ndef test_qsc_noobs_r1_options_defaults_contract_and_json_s4_4():\n    empty = XEBPhasedFSimCharacterizationOptions()\n    assert empty.defaults_set() is False\n    assert empty._json_dict_() == {'characterize_theta': True, 'characterize_zeta': True, 'characterize_chi': True, 'characterize_gamma': True, 'characterize_phi': True, 'theta_default': None, 'zeta_default': None, 'chi_default': None, 'gamma_default': None, 'phi_default': None}\n    partial = XEBPhasedFSimCharacterizationOptions(theta_default=0.37)\n    with pytest.raises(ValueError, match='Some angles are set.*zeta.*chi.*gamma.*phi'):\n        partial.defaults_set()\n    complete = XEBPhasedFSimCharacterizationOptions(theta_default=0.1, zeta_default=0.2, chi_default=0.3, gamma_default=0.4, phi_default=0.5)\n    assert complete.defaults_set() is True\n    sqrt_options = SqrtISwapXEBOptions()\n    assert sqrt_options.theta_default == -np.pi / 4\n    assert sqrt_options.zeta_default == 0.0\n    assert sqrt_options.chi_default == 0.0\n    assert sqrt_options.gamma_default == 0.0\n    assert sqrt_options.phi_default == 0.0\n\ndef test_qsc_noobs_r1_should_parameterize_all_documented_gate_families_s4_5():\n    q0, q1 = cirq.LineQubit.range(2)\n    options = XEBPhasedFSimCharacterizationOptions(theta_default=0.1, zeta_default=0.2, chi_default=0.3, gamma_default=0.4, phi_default=0.5)\n    assert options.should_parameterize(ops.PhasedFSimGate(theta=0.37, zeta=0.73, chi=0.41).on(q0, q1))\n    assert options.should_parameterize(ops.ISwapPowGate(exponent=0.37).on(q0, q1))\n    assert options.should_parameterize(ops.FSimGate(theta=0.37, phi=0.73).on(q0, q1))\n    assert not options.should_parameterize(ops.CZPowGate(exponent=0.37).on(q0, q1))\n    assert not options.should_parameterize(ops.X(q0))\n\ndef test_qsc_noobs_r1_benchmark_rejects_invalid_cycle_depths_s4_6():\n    index = pd.MultiIndex.from_tuples([(0, 0), (0, 1)], names=['layer_i', 'cycle_depth'])\n    sampled_df = pd.DataFrame({'sampled_probs': [np.full(16, 1 / 16), np.full(16, 1 / 16)], 'pair': [('a', 'b'), ('a', 'b')]}, index=index)\n    with pytest.raises(ValueError, match='non-empty'):\n        benchmark_2q_xeb_fidelities(sampled_df, [], cycle_depths=[])\n    with pytest.raises(ValueError, match='not.*available.*\\\\[2\\\\]'):\n        benchmark_2q_xeb_fidelities(sampled_df, [], cycle_depths=[2])\n\ndef test_qsc_noobs_r1_exponential_decay_and_nonlinear_fit_are_exact_s4_7():\n    depths = np.arange(7)\n    a = 0.8\n    layer_fid = 0.93\n    values = exponential_decay(depths, a, layer_fid)\n    np.testing.assert_allclose(values, a * layer_fid ** depths, rtol=1e-14, atol=1e-14)\n    fitted_a, fitted_fid, a_std, fid_std = _fit_exponential_decay(depths, values)\n    assert fitted_a == pytest.approx(a, rel=1e-07, abs=1e-08)\n    assert fitted_fid == pytest.approx(layer_fid, rel=1e-07, abs=1e-08)\n    assert np.isfinite(a_std) and a_std >= 0\n    assert np.isfinite(fid_std) and fid_std >= 0\n    edge = _fit_exponential_decay(np.array([0, 1]), np.array([0.0, 0.0]))\n    assert edge == (0, 0, np.inf, np.inf)\n\ndef test_qsc_noobs_r1_characterization_by_pair_partitions_inputs_and_merges_results_s4_8(monkeypatch):\n    sampled_df = pd.DataFrame({'pair': ['a', 'a', 'b', 'b'], 'cycle_depth': [0, 1, 0, 1], 'sampled_probs': [np.full(16, 1 / 16)] * 4})\n    options = object()\n    captured = []\n\n    def fake_characterize(**kwargs):\n        captured.append(kwargs)\n        pair = kwargs['sampled_df']['pair'].iloc[0]\n        optimization = scipy.optimize.OptimizeResult(x=np.array([0.1, 0.2]), fun=0.25, success=True)\n        return XEBCharacterizationResult(optimization_results={pair: optimization}, final_params={pair: {'theta': 0.1 + 0.01 * len(pair), 'zeta': 0.2}}, fidelities_df=pd.DataFrame({'pair': [pair], 'cycle_depth': [0], 'fidelity': [0.9], 'fidelity_variance': [0.01]}))\n    monkeypatch.setattr(xeb_fitting, 'characterize_phased_fsim_parameters_with_xeb', fake_characterize)\n    result = characterize_phased_fsim_parameters_with_xeb_by_pair(sampled_df=sampled_df, parameterized_circuits=[], cycle_depths=[0, 1], options=options, initial_simplex_step_size=0.2, xatol=0.003, fatol=0.004)\n    assert [call['sampled_df']['pair'].unique().tolist() for call in captured] == [['a'], ['b']]\n    for call in captured:\n        assert call['options'] is options\n        assert call['cycle_depths'] == [0, 1]\n        assert call['initial_simplex_step_size'] == 0.2\n        assert call['xatol'] == 0.003\n        assert call['fatol'] == 0.004\n        assert call['verbose'] is False\n        assert call['pool'] is None\n    assert set(result.final_params) == {'a', 'b'}\n    assert result.final_params['a'] == {'theta': 0.11, 'zeta': 0.2}\n    assert result.final_params['b'] == {'theta': 0.11, 'zeta': 0.2}\n    assert set(result.optimization_results) == {'a', 'b'}\n    assert result.fidelities_df['pair'].tolist() == ['a', 'b']\n\n# === Segment 5 ===\nimport numpy as np\nimport pandas as pd\nimport pytest\nimport scipy.optimize\nimport cirq\nfrom cirq import ops\nfrom cirq.experiments import xeb_fitting\nfrom cirq.experiments.xeb_fitting import XEBCharacterizationResult, XEBPhasedFSimCharacterizationOptions, _fit_exponential_decay, before_and_after_characterization, benchmark_2q_xeb_fidelities, fit_exponential_decays, parameterize_circuit, phased_fsim_angles_from_gate\n\ndef test_qsc_noobs_r1_benchmark_uses_first_principles_fidelity_and_variance_s5_1(monkeypatch):\n    rng = np.random.default_rng(42)\n    pure = rng.random((2, 16)) + 0.1\n    sampled = rng.random((2, 16)) + 0.2\n    pure /= pure.sum(axis=1, keepdims=True)\n    sampled /= sampled.sum(axis=1, keepdims=True)\n    index = pd.MultiIndex.from_tuples([(0, 0), (0, 1)], names=['layer_i', 'cycle_depth'])\n    sampled_df = pd.DataFrame({'sampled_probs': list(sampled), 'pair': [('a', 'b'), ('a', 'b')]}, index=index)\n\n    def fake_simulate(**kwargs):\n        np.testing.assert_array_equal(kwargs['cycle_depths'], [0, 1])\n        return pd.DataFrame({'pure_probs': list(pure)}, index=index)\n    monkeypatch.setattr(xeb_fitting, 'simulate_2q_xeb_circuits', fake_simulate)\n    result = benchmark_2q_xeb_fidelities(sampled_df, [cirq.Circuit(cirq.CZ(*cirq.LineQubit.range(2)))])\n    assert {'cycle_depth', 'fidelity', 'fidelity_variance', 'pair'}.issubset(result.columns)\n    if 'layer_i' in result.columns:\n        assert result['layer_i'].tolist() == [0, 0]\n    assert sorted(result['cycle_depth'].tolist()) == [0, 1]\n    for depth in [0, 1]:\n        row = result.loc[result['cycle_depth'] == depth].iloc[0]\n        p = pure[depth]\n        q = sampled[depth]\n        e_u = np.sum(p ** 2)\n        u_u = np.sum(p) / 4\n        m_u = np.sum(p * q)\n        var_m_u = np.sum(p ** 3 * (1 - p))\n        x = e_u - u_u\n        y = m_u - u_u\n        expected_fidelity = x * y / x ** 2\n        expected_variance = var_m_u / x ** 2\n        assert row.fidelity == pytest.approx(expected_fidelity, rel=1e-12, abs=1e-12)\n        assert row.fidelity_variance == pytest.approx(expected_variance, rel=1e-12, abs=1e-12)\n        assert row.pair == ('a', 'b')\n\n# === Segment 6 ===\nimport cirq\nimport numpy as np\nimport pandas as pd\nimport pytest\nfrom cirq.experiments import xeb_fitting\nfrom cirq.experiments.xeb_fitting import XEBCharacterizationResult, XEBPhasedFSimCharacterizationOptions, before_and_after_characterization, benchmark_2q_xeb_fidelities, fit_exponential_decays, parameterize_circuit\n\ndef test_qsc_noobs_r2_benchmark_pair_i_grouping_path_s6_1(monkeypatch):\n    pure_probs = np.array([0.5, 0.25, 0.125, 0.125], dtype=float)\n    sampled_probs = np.array([0.4, 0.3, 0.2, 0.1], dtype=float)\n    pair = (cirq.LineQubit(0), cirq.LineQubit(1))\n\n    def fake_simulate_2q_xeb_circuits(**kwargs):\n        return pd.DataFrame({'pure_probs': [pure_probs]}, index=pd.Index([2], name='cycle_depth'))\n    monkeypatch.setattr(xeb_fitting, 'simulate_2q_xeb_circuits', fake_simulate_2q_xeb_circuits)\n    sampled_df = pd.DataFrame({'sampled_probs': [sampled_probs], 'layer_i': [3], 'pair_i': [7], 'pair': [pair]}, index=pd.Index([2], name='cycle_depth'))\n    result = benchmark_2q_xeb_fidelities(sampled_df, [cirq.Circuit()])\n    assert result['layer_i'].tolist() == [3]\n    assert result['pair_i'].tolist() == [7]\n    assert result['cycle_depth'].tolist() == [2]\n    assert result['pair'].iloc[0] == pair\n    e_u = np.sum(pure_probs ** 2)\n    u_u = np.sum(pure_probs) / 4\n    m_u = np.sum(pure_probs * sampled_probs)\n    x = e_u - u_u\n    y = m_u - u_u\n    np.testing.assert_allclose(result['fidelity'].iloc[0], x * y / x ** 2, rtol=1e-12, atol=1e-12)\n    expected_variance = np.sum(pure_probs ** 3 * (1 - pure_probs)) / x ** 2\n    np.testing.assert_allclose(result['fidelity_variance'].iloc[0], expected_variance, rtol=1e-12, atol=1e-12)\n\ndef test_qsc_noobs_r2_benchmark_rejects_ambiguous_pair_in_group_s6_2(monkeypatch):\n    pure_probs = np.array([0.5, 0.25, 0.125, 0.125], dtype=float)\n    sampled_probs = np.array([0.4, 0.3, 0.2, 0.1], dtype=float)\n    pairs = [(cirq.LineQubit(0), cirq.LineQubit(1)), (cirq.LineQubit(0), cirq.LineQubit(2))]\n\n    def fake_simulate_2q_xeb_circuits(**kwargs):\n        return pd.DataFrame({'pure_probs': [pure_probs, pure_probs]}, index=pd.Index([0, 0], name='cycle_depth'))\n    monkeypatch.setattr(xeb_fitting, 'simulate_2q_xeb_circuits', fake_simulate_2q_xeb_circuits)\n    sampled_df = pd.DataFrame({'sampled_probs': [sampled_probs, sampled_probs], 'pair': pairs}, index=pd.Index([0, 0], name='cycle_depth'))\n    with pytest.raises(AssertionError, match='multiple values for pair'):\n        benchmark_2q_xeb_fidelities(sampled_df, [cirq.Circuit()])\n\ndef test_qsc_noobs_r2_benchmark_cycle_depth_contract_s6_3(monkeypatch):\n    monkeypatch.setattr(xeb_fitting, 'simulate_2q_xeb_circuits', lambda **kwargs: pd.DataFrame({'pure_probs': [np.full(4, 0.25)]}, index=pd.Index([0], name='cycle_depth')))\n    sampled_df = pd.DataFrame({'sampled_probs': [np.full(4, 0.25)]}, index=pd.Index([0], name='cycle_depth'))\n    with pytest.raises(ValueError, match='non-empty array_like'):\n        benchmark_2q_xeb_fidelities(sampled_df, [cirq.Circuit()], cycle_depths=[])\n    with pytest.raises(ValueError, match='not available in.*sampled_df'):\n        benchmark_2q_xeb_fidelities(sampled_df, [cirq.Circuit()], cycle_depths=[2])\n\ndef test_qsc_noobs_r2_before_after_uses_actual_exponential_fit_s6_4():\n    pair = (cirq.LineQubit(0), cirq.LineQubit(1))\n    depths = np.array([0, 1, 2, 3], dtype=int)\n    pre_fidelities = 0.97 ** depths\n    post_fidelities = 0.99 ** depths\n\n    def make_frame(fidelities):\n        return pd.DataFrame({'pair': [pair] * len(depths), 'cycle_depth': depths, 'fidelity': fidelities, 'fidelity_variance': np.zeros(len(depths))})\n    pre_input = make_frame(pre_fidelities)\n    post_input = make_frame(post_fidelities)\n    independent_fit = fit_exponential_decays(pre_input)\n    np.testing.assert_allclose(independent_fit['layer_fid'].to_numpy(), [0.97], rtol=2e-05, atol=2e-06)\n    np.testing.assert_allclose(independent_fit['a'].to_numpy(), [1.0], rtol=2e-05, atol=2e-06)\n    characterization_result = XEBCharacterizationResult(optimization_results={pair: None}, final_params={pair: {'theta': 0.37, 'zeta': 0.73}}, fidelities_df=post_input)\n    result = before_and_after_characterization(pre_input, characterization_result)\n    np.testing.assert_allclose(result['layer_fid_0'].to_numpy(), [0.97], rtol=2e-05, atol=2e-06)\n    np.testing.assert_allclose(result['layer_fid_c'].to_numpy(), [0.99], rtol=2e-05, atol=2e-06)\n    np.testing.assert_allclose(result['theta'].to_numpy(), [0.37], rtol=0, atol=0)\n    np.testing.assert_allclose(result['zeta'].to_numpy(), [0.73], rtol=0, atol=0)\n    assert result['characterized_angles'].iloc[0] == {'theta': 0.37, 'zeta': 0.73}\n\n# === Segment 7 ===\nimport cirq\nimport numpy as np\nimport pandas as pd\nimport pytest\nimport sympy\nfrom cirq.experiments import xeb_fitting\nfrom cirq.experiments.xeb_fitting import XEBCharacterizationResult, XEBPhasedFSimCharacterizationOptions, before_and_after_characterization, benchmark_2q_xeb_fidelities, parameterize_circuit\n\ndef test_qsc_noobs_r2_benchmark_explicit_depths_and_missing_pair_key_s7_1(monkeypatch):\n    pure_probs = np.array([0.5, 0.25, 0.125, 0.125], dtype=float)\n    sampled_probs = np.array([0.4, 0.3, 0.2, 0.1], dtype=float)\n    captured = {}\n\n    def fake_simulate_2q_xeb_circuits(**kwargs):\n        captured.update(kwargs)\n        return pd.DataFrame({'pure_probs': [pure_probs]}, index=pd.Index([0], name='cycle_depth'))\n    monkeypatch.setattr(xeb_fitting, 'simulate_2q_xeb_circuits', fake_simulate_2q_xeb_circuits)\n    sampled_df = pd.DataFrame({'sampled_probs': [sampled_probs]}, index=pd.Index([0], name='cycle_depth'))\n    circuits = [cirq.Circuit(cirq.I(cirq.LineQubit(0)), cirq.I(cirq.LineQubit(1)))]\n    result = benchmark_2q_xeb_fidelities(sampled_df, circuits, cycle_depths=[0])\n    assert captured['cycle_depths'] == [0]\n    assert captured['circuits'] is circuits\n    assert captured['param_resolver'] is None\n    assert result['cycle_depth'].tolist() == [0]\n    e_u = np.sum(pure_probs ** 2)\n    u_u = np.sum(pure_probs) / 4\n    m_u = np.sum(pure_probs * sampled_probs)\n    x = e_u - u_u\n    y = m_u - u_u\n    expected_fidelity = x * y / x ** 2\n    expected_variance = np.sum(pure_probs ** 3 * (1 - pure_probs)) * x ** 2 / x ** 4\n    np.testing.assert_allclose(result['fidelity'].iloc[0], expected_fidelity, rtol=1e-12, atol=1e-12)\n    np.testing.assert_allclose(result['fidelity_variance'].iloc[0], expected_variance, rtol=1e-12, atol=1e-12)\n    assert expected_fidelity == pytest.approx(2 / 3, rel=1e-12)\n    assert expected_variance == pytest.approx(53 / 6, rel=1e-12)\n    assert 'pair' not in result.columns\n\ndef test_qsc_noobs_r2_before_after_characterization_exact_angle_mapping_s7_2(monkeypatch):\n    pairs = [(cirq.LineQubit(0), cirq.LineQubit(1)), (cirq.LineQubit(0), cirq.LineQubit(2))]\n    pair_column = [pairs[0], pairs[1], pairs[0], pairs[1]]\n    pre_input = pd.DataFrame({'pair': pair_column, 'cycle_depth': [0, 1, 0, 1], 'fidelity': [1.0, 0.9, 1.0, 0.8], 'fidelity_variance': [0.0, 0.0, 0.0, 0.0]})\n    post_input = pd.DataFrame({'pair': pair_column, 'cycle_depth': [0, 1, 0, 1], 'fidelity': [1.0, 0.95, 1.0, 0.75], 'fidelity_variance': [0.0, 0.0, 0.0, 0.0]})\n    pair_index = pd.Index(pairs, tupleize_cols=False, name='pair')\n    pre_fit = pd.DataFrame({'a': [0.98, 0.97], 'layer_fid': [0.9, 0.8], 'a_std': [0.01, 0.02], 'layer_fid_std': [0.03, 0.04]}, index=pair_index)\n    post_fit = pd.DataFrame({'a': [0.99, 0.96], 'layer_fid': [0.95, 0.75], 'a_std': [0.005, 0.01], 'layer_fid_std': [0.015, 0.02]}, index=pair_index)\n    fit_calls = []\n\n    def fake_fit_exponential_decays(frame):\n        fit_calls.append(frame)\n        return pre_fit if fit_calls[-1] is pre_input else post_fit\n    monkeypatch.setattr(xeb_fitting, 'fit_exponential_decays', fake_fit_exponential_decays)\n    final_params = {pairs[0]: {'theta': 0.11, 'zeta': 0.22, 'chi': 0.33, 'gamma': 0.44, 'phi': 0.55}, pairs[1]: {'theta': 1.11, 'zeta': 1.22, 'chi': 1.33, 'gamma': 1.44, 'phi': 1.55}}\n    characterization_result = XEBCharacterizationResult(optimization_results={pair: None for pair in pairs}, final_params=final_params, fidelities_df=post_input)\n    result = before_and_after_characterization(pre_input, characterization_result)\n    assert len(fit_calls) == 2\n    assert fit_calls[0] is pre_input\n    assert fit_calls[1] is post_input\n    assert result.index.tolist() == pairs\n    np.testing.assert_allclose(result['a_0'], [0.98, 0.97], rtol=0, atol=0)\n    np.testing.assert_allclose(result['a_c'], [0.99, 0.96], rtol=0, atol=0)\n    np.testing.assert_allclose(result['layer_fid_0'], [0.9, 0.8], rtol=0, atol=0)\n    np.testing.assert_allclose(result['layer_fid_c'], [0.95, 0.75], rtol=0, atol=0)\n    np.testing.assert_allclose(result['theta'], [0.11, 1.11], rtol=0, atol=0)\n    np.testing.assert_allclose(result['zeta'], [0.22, 1.22], rtol=0, atol=0)\n    np.testing.assert_allclose(result['chi'], [0.33, 1.33], rtol=0, atol=0)\n    np.testing.assert_allclose(result['gamma'], [0.44, 1.44], rtol=0, atol=0)\n    np.testing.assert_allclose(result['phi'], [0.55, 1.55], rtol=0, atol=0)\n    assert result['characterized_angles'].tolist() == [final_params[pairs[0]], final_params[pairs[1]]]\n\ndef test_qsc_noobs_r2_parameterize_circuit_without_target_gate_family_s7_3():\n    q0, q1 = cirq.LineQubit.range(2)\n    options = XEBPhasedFSimCharacterizationOptions(characterize_theta=True, characterize_zeta=True, characterize_chi=True, characterize_gamma=True, characterize_phi=True, theta_default=0.37, zeta_default=0.73, chi_default=-0.19, gamma_default=0.41, phi_default=-0.53)\n    original_gate = cirq.PhasedFSimGate(theta=0.11, zeta=0.22, chi=0.33, gamma=0.44, phi=0.55)\n    circuit = cirq.Circuit(cirq.Moment(original_gate.on(q0, q1)), cirq.Moment(cirq.X(q0), cirq.Y(q1)))\n    parameterized = parameterize_circuit(circuit, options)\n    expected_gate = options.get_parameterized_gate()\n    assert parameterized[0].operations[0].gate == expected_gate\n    assert parameterized[0].operations[0].qubits == (q0, q1)\n    assert parameterized[1].operations[0].gate == cirq.X\n    assert parameterized[1].operations[1].gate == cirq.Y\n    assert isinstance(expected_gate.theta, sympy.Symbol)\n    assert isinstance(expected_gate.zeta, sympy.Symbol)\n    assert isinstance(expected_gate.chi, sympy.Symbol)\n    assert isinstance(expected_gate.gamma, sympy.Symbol)\n    assert isinstance(expected_gate.phi, sympy.Symbol)\n    assert len(parameterized) == 2\n    assert parameterized[0].operations[0].gate != original_gate\n"
+  },
+  "gen_meta": {
+    "profile": "glm",
+    "family": "GLM",
+    "protocol": "chat_completions",
+    "endpoint_url": "https://api.tokenhub.market/v1/chat/completions",
+    "requested_model": "glm-5.3",
+    "api_calls": 12,
+    "p3_calls_used": 4,
+    "p3_max_calls": 4,
+    "enable_qsemcov": false,
+    "enable_equiv_gate": true,
+    "input_tokens": 68832,
+    "output_tokens": 111908,
+    "reasoning_tokens": 77510,
+    "cached_tokens": 16064,
+    "cache_write_tokens": 0,
+    "total_tokens": 180740,
+    "base_tokens": 112049,
+    "p3_tokens": 68691,
+    "p3_input_tokens": 29419,
+    "p3_output_tokens": 39272,
+    "p3_reasoning_tokens": 25192,
+    "p3_cached_tokens": 2048,
+    "p3_cache_write_tokens": 0,
+    "llm_error_count": 0,
+    "p3_llm_error_count": 0,
+    "llm_errors": [],
+    "length_truncations": 1,
+    "p3_length_truncations": 0,
+    "finish_reasons": [
+      "stop",
+      "stop",
+      "stop",
+      "stop"
+    ],
+    "temperature_echoes": [],
+    "reasoning_echo_sample": null,
+    "call_records": [
+      {
+        "call_idx": 1,
+        "timestamp": "2026-12-24T08:47:25",
+        "returned_model": "glm-5.3",
+        "finish_reason": "stop",
+        "truncated": false,
+        "input_tokens": 9960,
+        "output_tokens": 11451,
+        "reasoning_tokens": 6033,
+        "cached_tokens": 640,
+        "cache_write_tokens": 0,
+        "temperature_echo": null,
+        "reasoning_echo": null,
+        "wall_sec": 72.3,
+        "retries": 0
+      },
+      {
+        "call_idx": 2,
+        "timestamp": "2026-12-24T08:51:39",
+        "returned_model": "glm-5.3",
+        "finish_reason": "stop",
+        "truncated": false,
+        "input_tokens": 5124,
+        "output_tokens": 14811,
+        "reasoning_tokens": 11667,
+        "cached_tokens": 128,
+        "cache_write_tokens": 0,
+        "temperature_echo": null,
+        "reasoning_echo": null,
+        "wall_sec": 178.18,
+        "retries": 0
+      },
+      {
+        "call_idx": 3,
+        "timestamp": "2026-12-24T08:53:46",
+        "returned_model": "glm-5.3",
+        "finish_reason": "stop",
+        "truncated": false,
+        "input_tokens": 9900,
+        "output_tokens": 8438,
+        "reasoning_tokens": 4977,
+        "cached_tokens": 640,
+        "cache_write_tokens": 0,
+        "temperature_echo": null,
+        "reasoning_echo": null,
+        "wall_sec": 53.99,
+        "retries": 0
+      },
+      {
+        "call_idx": 4,
+        "timestamp": "2026-12-24T08:55:28",
+        "returned_model": "glm-5.3",
+        "finish_reason": "stop",
+        "truncated": false,
+        "input_tokens": 4435,
+        "output_tokens": 4572,
+        "reasoning_tokens": 2515,
+        "cached_tokens": 640,
+        "cache_write_tokens": 0,
+        "temperature_echo": null,
+        "reasoning_echo": null,
+        "wall_sec": 27.34,
+        "retries": 0
+      }
+    ],
+    "gen_wall_sec": 1563.0,
+    "base_wall_sec": 947.06,
+    "p3_wall_sec": 615.94,
+    "diag_probe_wall_sec": 64.19,
+    "returned_models": [
+      "glm-5.3"
+    ],
+    "toolbox_sha256": "e28a9c40cbe8c839e85ce1c4b2b4103b435cc13cf96579895c2dade2db55b52c",
+    "qsemcov_sha256": "f50f247e8b7093909b8082f7bd25b1d80cefd76f361b65fbf041ac34a81a93a2",
+    "candidate_fn_stats": {
+      "cand_passed_fns": 18,
+      "cand_failed_fns": 10,
+      "cand_total_fns": 28,
+      "accepted_fns": 18,
+      "rejected_runtime_d": 0,
+      "candidate_fp_rate_pct": 35.71
+    },
+    "qsemcov_initial_pct": null,
+    "qsemcov_final_pct": null,
+    "qsemcov_logs": [],
+    "round_logs": [
+      {
+        "tag": "NOOBS_R1",
+        "attempt": 1,
+        "verdict": "ASSERTION_FAIL",
+        "wall_sec": 22.985,
+        "equiv_gate_status": "REJECTED_SOME",
+        "equiv_gate_rejected": [
+          "test_qsc_noobs_r1_parameterize_circuit_preserves_qubits_and_replaces_targets"
+        ],
+        "qsemcov_after_pct": null,
+        "continued_after_pass": false,
+        "cand_passed_fns": 9,
+        "cand_failed_fns": 4,
+        "cand_total_fns": 13,
+        "rejected_runtime_d": 0,
+        "accepted_fns": 9
+      },
+      {
+        "tag": "NOOBS_R1",
+        "attempt": 2,
+        "verdict": "ASSERTION_FAIL",
+        "wall_sec": 21.091,
+        "equiv_gate_status": "REJECTED_SOME",
+        "equiv_gate_rejected": [
+          "test_qsc_noobs_r1_parameterize_circuit_preserves_qubits_and_replaces_targets"
+        ],
+        "qsemcov_after_pct": null,
+        "continued_after_pass": false,
+        "cand_passed_fns": 2,
+        "cand_failed_fns": 3,
+        "cand_total_fns": 5,
+        "rejected_runtime_d": 0,
+        "accepted_fns": 2
+      },
+      {
+        "tag": "NOOBS_R2",
+        "attempt": 1,
+        "verdict": "ASSERTION_FAIL",
+        "wall_sec": 23.222,
+        "equiv_gate_status": "NOT_TRIGGERED",
+        "equiv_gate_rejected": [],
+        "qsemcov_after_pct": null,
+        "continued_after_pass": false,
+        "cand_passed_fns": 4,
+        "cand_failed_fns": 3,
+        "cand_total_fns": 7,
+        "rejected_runtime_d": 0,
+        "accepted_fns": 4
+      },
+      {
+        "tag": "NOOBS_R2",
+        "attempt": 2,
+        "verdict": "VALID_PASS",
+        "wall_sec": 16.971,
+        "equiv_gate_status": "VERIFIED_CLEAN",
+        "equiv_gate_rejected": [],
+        "qsemcov_after_pct": null,
+        "continued_after_pass": false,
+        "cand_passed_fns": 3,
+        "cand_failed_fns": 0,
+        "cand_total_fns": 3,
+        "rejected_runtime_d": 0,
+        "accepted_fns": 3
+      }
+    ],
+    "eqgate_audit": [
+      {
+        "tag": "NOOBS_R1",
+        "attempt": 1,
+        "gate_status": "REJECTED_SOME",
+        "triggered_count": 1,
+        "pre_gate_test_count": 9,
+        "kept_test_count": 8,
+        "rejected_count": 1,
+        "pre_gate_tests": [
+          "test_qsc_noobs_r1_benchmark_rejects_invalid_cycle_depths",
+          "test_qsc_noobs_r1_characterization_by_pair_partitions_inputs_and_merges_results",
+          "test_qsc_noobs_r1_exponential_decay_and_nonlinear_fit_are_exact",
+          "test_qsc_noobs_r1_options_defaults_contract_and_json",
+          "test_qsc_noobs_r1_options_simplex_names_and_parameterized_gate",
+          "test_qsc_noobs_r1_parameterize_circuit_preserves_qubits_and_replaces_targets",
+          "test_qsc_noobs_r1_should_parameterize_all_documented_gate_families",
+          "test_qsc_noobs_r1_sqrt_iswap_and_fsim_dispatch_are_exact",
+          "test_qsc_noobs_r1_try_defaults_from_unitary_reconstructs_phased_fsim"
+        ],
+        "kept_tests": [
+          "test_qsc_noobs_r1_benchmark_rejects_invalid_cycle_depths",
+          "test_qsc_noobs_r1_characterization_by_pair_partitions_inputs_and_merges_results",
+          "test_qsc_noobs_r1_exponential_decay_and_nonlinear_fit_are_exact",
+          "test_qsc_noobs_r1_options_defaults_contract_and_json",
+          "test_qsc_noobs_r1_options_simplex_names_and_parameterized_gate",
+          "test_qsc_noobs_r1_should_parameterize_all_documented_gate_families",
+          "test_qsc_noobs_r1_sqrt_iswap_and_fsim_dispatch_are_exact",
+          "test_qsc_noobs_r1_try_defaults_from_unitary_reconstructs_phased_fsim"
+        ],
+        "rejected": [
+          {
+            "name": "test_qsc_noobs_r1_parameterize_circuit_preserves_qubits_and_replaces_targets",
+            "transform": "GLOBAL_PHASE_CIRCUIT"
+          }
+        ]
+      },
+      {
+        "tag": "NOOBS_R1",
+        "attempt": 2,
+        "gate_status": "REJECTED_SOME",
+        "triggered_count": 1,
+        "pre_gate_test_count": 2,
+        "kept_test_count": 1,
+        "rejected_count": 1,
+        "pre_gate_tests": [
+          "test_qsc_noobs_r1_benchmark_uses_first_principles_fidelity_and_variance",
+          "test_qsc_noobs_r1_parameterize_circuit_preserves_qubits_and_replaces_targets"
+        ],
+        "kept_tests": [
+          "test_qsc_noobs_r1_benchmark_uses_first_principles_fidelity_and_variance"
+        ],
+        "rejected": [
+          {
+            "name": "test_qsc_noobs_r1_parameterize_circuit_preserves_qubits_and_replaces_targets",
+            "transform": "GLOBAL_PHASE_CIRCUIT"
+          }
+        ]
+      },
+      {
+        "tag": "NOOBS_R2",
+        "attempt": 1,
+        "gate_status": "NOT_TRIGGERED",
+        "triggered_count": 0,
+        "pre_gate_test_count": 4,
+        "kept_test_count": 4,
+        "rejected_count": 0,
+        "pre_gate_tests": [
+          "test_qsc_noobs_r2_before_after_uses_actual_exponential_fit",
+          "test_qsc_noobs_r2_benchmark_cycle_depth_contract",
+          "test_qsc_noobs_r2_benchmark_pair_i_grouping_path",
+          "test_qsc_noobs_r2_benchmark_rejects_ambiguous_pair_in_group"
+        ],
+        "kept_tests": [
+          "test_qsc_noobs_r2_before_after_uses_actual_exponential_fit",
+          "test_qsc_noobs_r2_benchmark_cycle_depth_contract",
+          "test_qsc_noobs_r2_benchmark_pair_i_grouping_path",
+          "test_qsc_noobs_r2_benchmark_rejects_ambiguous_pair_in_group"
+        ],
+        "rejected": []
+      },
+      {
+        "tag": "NOOBS_R2",
+        "attempt": 2,
+        "gate_status": "VERIFIED_CLEAN",
+        "triggered_count": 1,
+        "pre_gate_test_count": 3,
+        "kept_test_count": 3,
+        "rejected_count": 0,
+        "pre_gate_tests": [
+          "test_qsc_noobs_r2_before_after_characterization_exact_angle_mapping",
+          "test_qsc_noobs_r2_benchmark_explicit_depths_and_missing_pair_key",
+          "test_qsc_noobs_r2_parameterize_circuit_without_target_gate_family"
+        ],
+        "kept_tests": [
+          "test_qsc_noobs_r2_before_after_characterization_exact_angle_mapping",
+          "test_qsc_noobs_r2_benchmark_explicit_depths_and_missing_pair_key",
+          "test_qsc_noobs_r2_parameterize_circuit_without_target_gate_family"
+        ],
+        "rejected": []
+      }
+    ],
+    "eqgate_rejected_total": 2,
+    "token_usage_complete": true,
+    "infra_retry_count": 0,
+    "shared_base": "glm/cirq.experiments.xeb_fitting/seed42",
+    "task_order": 3
+  },
+  "base_state": null,
+  "sha256": "57bec03d5b9af692506e6f620ed988fa32f96b98dd898d1094cd92707f6d4a91"
+}

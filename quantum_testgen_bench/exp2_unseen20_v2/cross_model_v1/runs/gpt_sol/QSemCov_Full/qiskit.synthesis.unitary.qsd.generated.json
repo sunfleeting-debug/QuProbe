@@ -1,0 +1,242 @@
+{
+  "schema": 1,
+  "generation_id": "adf77eea5d7a48a4a20fbec624bd8904",
+  "method": "QSemCov_Full",
+  "module_import": "qiskit.synthesis.unitary.qsd",
+  "freeze_id": "9747b26b95c89d78d164314da4938119e861fda039366bfb4526072a4baec1c0",
+  "base_id": "6fb068b36b87ea8942c77af9d5af056a43317d2ae435514028f86fddf0d7cf2b",
+  "codes": {
+    "QSemCov_Full": "# === Segment 0 ===\nimport warnings\nimport numpy as np\nimport pytest\nfrom qiskit.synthesis.unitary.qsd import CXGate, OneQubitEulerDecomposer, Operator, QuantumCircuit, TwoQubitBasisDecomposer, UnitaryGate, _EPS, _apply_a2, _block_zxz_decomp, _closest_unitary, _demultiplex, _extract_multiplex_blocks, _get_ucrz, _off_diagonals_are_zero, qs_decomposition\n\ndef _random_unitary(dim, seed=42):\n    rng = np.random.default_rng(seed)\n    matrix = rng.normal(size=(dim, dim)) + 1j * rng.normal(size=(dim, dim))\n    qmat, rmat = np.linalg.qr(matrix)\n    diagonal = np.diag(rmat)\n    return qmat * (diagonal / np.abs(diagonal))\n\ndef _without_deprecation_warnings(function, *args, **kwargs):\n    with warnings.catch_warnings():\n        warnings.simplefilter('ignore', DeprecationWarning)\n        return function(*args, **kwargs)\n\ndef _assert_unitary(matrix, atol=2e-10):\n    identity = np.eye(matrix.shape[0], dtype=complex)\n    np.testing.assert_allclose(matrix.conj().T @ matrix, identity, rtol=0, atol=atol)\n    np.testing.assert_allclose(matrix @ matrix.conj().T, identity, rtol=0, atol=atol)\n\ndef _assert_circuit_matches(circuit, expected, atol=2e-08):\n    assert circuit.num_qubits == expected.shape[0].bit_length() - 1\n    assert circuit.num_clbits == 0\n    actual = Operator(circuit).data\n    np.testing.assert_allclose(actual, expected, rtol=0, atol=atol)\n    _assert_unitary(actual, atol=atol)\n\ndef _cx_count(circuit):\n    return circuit.decompose(reps=8).count_ops().get('cx', 0)\n\ndef _controlled_block_matrix(um0, um1, control):\n    \"\"\"Embed blocks using Qiskit's little-endian physical qubit numbering.\"\"\"\n    dim = 2 * um0.shape[0]\n    zero_indices = [index for index in range(dim) if not index >> control & 1]\n    one_indices = [index for index in range(dim) if index >> control & 1]\n    matrix = np.zeros((dim, dim), dtype=complex)\n    matrix[np.ix_(zero_indices, zero_indices)] = um0\n    matrix[np.ix_(one_indices, one_indices)] = um1\n    return matrix\n\ndef _multiplexer_pair(block_dim, hermitian):\n    eigenvectors = _random_unitary(block_dim, seed=42)\n    if hermitian:\n        eigenvalues = np.where(np.arange(block_dim) % 2, -1.0, 1.0)\n    else:\n        eigenvalues = np.exp(1j * np.linspace(0.23, 2.31, block_dim))\n    relative = eigenvectors * eigenvalues @ eigenvectors.conj().T\n    um1 = _random_unitary(block_dim, seed=43)\n    return (relative @ um1, um1)\n\ndef _qsd2q_gate(matrix):\n    circuit = QuantumCircuit(2, name='qsd2q')\n    circuit.append(UnitaryGate(matrix), [0, 1])\n    return circuit.to_gate()\n\n@pytest.mark.parametrize('nqubits', [1, 2, 3])\n@pytest.mark.parametrize('use_callable_fallback', [False, True])\ndef test_qs_decomposition_identity_is_empty_s0_1(nqubits, use_callable_fallback):\n\n    def unexpected_decomposer_call(_matrix):\n        pytest.fail('Identity synthesis must not invoke a custom decomposer.')\n    kwargs = {}\n    if use_callable_fallback:\n        kwargs['decomposer_1q'] = unexpected_decomposer_call\n    matrix = np.eye(1 << nqubits, dtype=complex)\n    circuit = _without_deprecation_warnings(qs_decomposition, matrix, **kwargs)\n    _assert_circuit_matches(circuit, matrix, atol=0)\n    assert len(circuit.data) == 0\n    assert float(circuit.global_phase) == 0.0\n\n@pytest.mark.parametrize('nqubits', [1, 2, 3])\ndef test_qs_decomposition_dense_complex_unitary_s0_2(nqubits):\n    matrix = np.exp(0.371j) * _random_unitary(1 << nqubits, seed=42 + nqubits)\n    original = matrix.copy()\n    circuit = qs_decomposition(matrix)\n    _assert_circuit_matches(circuit, matrix)\n    np.testing.assert_array_equal(matrix, original)\n    if nqubits == 1:\n        assert _cx_count(circuit) == 0\n    elif nqubits == 2:\n        assert _cx_count(circuit) == 3\n    else:\n        assert 0 < _cx_count(circuit) <= 24\n\n@pytest.mark.parametrize('nqubits', [1, 2, 3])\ndef test_qs_decomposition_preserves_nontrivial_global_phase_s0_3(nqubits):\n    phase = 0.437\n    matrix = np.exp(1j * phase) * np.eye(1 << nqubits, dtype=complex)\n    circuit = qs_decomposition(matrix)\n    _assert_circuit_matches(circuit, matrix)\n    np.testing.assert_allclose(Operator(circuit).data[0, 0], np.exp(1j * phase), rtol=0, atol=2e-08)\n\n@pytest.mark.parametrize('basis', ['ZYZ', 'ZXZ'])\n@pytest.mark.parametrize('nqubits', [1, 2, 3])\ndef test_qs_decomposition_accepts_typed_decomposers_without_deprecation_s0_4(basis, nqubits):\n    matrix = _random_unitary(1 << nqubits, seed=47)\n    kwargs = {}\n    if nqubits in (1, 3):\n        kwargs['decomposer_1q'] = OneQubitEulerDecomposer(basis)\n    if nqubits in (2, 3):\n        kwargs['decomposer_2q'] = TwoQubitBasisDecomposer(CXGate(), euler_basis=basis)\n    with warnings.catch_warnings(record=True) as caught:\n        warnings.simplefilter('always', DeprecationWarning)\n        circuit = qs_decomposition(matrix, **kwargs)\n    assert [str(item.message) for item in caught if issubclass(item.category, DeprecationWarning)] == []\n    _assert_circuit_matches(circuit, matrix)\n    if nqubits == 1:\n        middle_rotation = 'ry' if basis == 'ZYZ' else 'rx'\n        assert dict(circuit.count_ops()) == {'rz': 2, middle_rotation: 1}\n    elif nqubits == 2:\n        assert _cx_count(circuit) == 3\n\n@pytest.mark.parametrize('use_callable_fallback', [False, True])\ndef test_qs_decomposition_optimization_flags_preserve_matrix_and_reduce_cx_s0_5(use_callable_fallback):\n    matrix = _random_unitary(8, seed=42)\n    kwargs = {}\n    if use_callable_fallback:\n\n        def decompose_1q(block):\n            return OneQubitEulerDecomposer('ZYZ')(block)\n        kwargs['decomposer_1q'] = decompose_1q\n    counts = {}\n    for opt_a1, opt_a2 in [(False, False), (True, False), (False, True), (True, True)]:\n        circuit = _without_deprecation_warnings(qs_decomposition, matrix, opt_a1=opt_a1, opt_a2=opt_a2, **kwargs)\n        _assert_circuit_matches(circuit, matrix)\n        counts[opt_a1, opt_a2] = _cx_count(circuit)\n    default_circuit = _without_deprecation_warnings(qs_decomposition, matrix, **kwargs)\n    _assert_circuit_matches(default_circuit, matrix)\n    assert 0 < counts[True, True] < counts[False, False] <= 24\n    assert counts[True, False] < counts[False, False]\n    assert counts[False, True] <= counts[False, False]\n    assert counts[True, True] <= counts[True, False]\n    assert counts[True, True] <= counts[False, True]\n    assert _cx_count(default_circuit) == counts[True, True]\n\ndef test_qs_decomposition_callable_1q_is_warned_and_receives_original_matrix_s0_6():\n    matrix = np.exp(0.29j) * _random_unitary(2)\n    received = []\n\n    def decompose_1q(block):\n        received.append(block.copy())\n        return OneQubitEulerDecomposer('ZXZ')(block)\n    with pytest.warns(DeprecationWarning, match='OneQubitEulerDecomposer.*decomposer_1q') as caught:\n        circuit = qs_decomposition(matrix, decomposer_1q=decompose_1q)\n    assert len(caught) == 1\n    assert len(received) == 1\n    np.testing.assert_array_equal(received[0], matrix)\n    _assert_circuit_matches(circuit, matrix)\n\ndef test_qs_decomposition_callable_2q_receives_closest_unitary_s0_7():\n    unitary = _random_unitary(4)\n    matrix = unitary @ np.diag([0.94, 1.03, 1.08, 0.97])\n    original = matrix.copy()\n    received = []\n\n    def decompose_2q(block):\n        received.append(block.copy())\n        circuit = QuantumCircuit(2)\n        circuit.append(UnitaryGate(block), [0, 1])\n        return circuit\n    with pytest.warns(DeprecationWarning, match='TwoQubitBasisDecomposer.*decomposer_2q') as caught:\n        circuit = qs_decomposition(matrix, decomposer_2q=decompose_2q)\n    assert len(caught) == 1\n    assert len(received) == 1\n    np.testing.assert_allclose(received[0], unitary, rtol=0, atol=2e-12)\n    _assert_unitary(received[0], atol=2e-12)\n    _assert_circuit_matches(circuit, unitary)\n    np.testing.assert_array_equal(matrix, original)\n\n@pytest.mark.parametrize('nqubits', [1, 2])\ndef test_qs_decomposition_fallback_uses_default_for_other_base_case_s0_8(nqubits):\n    matrix = _random_unitary(1 << nqubits)\n\n    def unexpected_decomposer_call(_matrix):\n        pytest.fail('A decomposer for the other base-case size was called.')\n    argument = 'decomposer_2q' if nqubits == 1 else 'decomposer_1q'\n    with pytest.warns(DeprecationWarning, match=argument):\n        circuit = qs_decomposition(matrix, **{argument: unexpected_decomposer_call})\n    _assert_circuit_matches(circuit, matrix)\n    assert _cx_count(circuit) == (0 if nqubits == 1 else 3)\n\ndef test_qs_decomposition_recursive_2q_a2_defers_synthesis_s0_9():\n    matrix = _random_unitary(4)\n\n    def unexpected_decomposer_call(_matrix):\n        pytest.fail('The one-qubit decomposer must not handle a two-qubit block.')\n    circuit = _without_deprecation_warnings(qs_decomposition, matrix, decomposer_1q=unexpected_decomposer_call, opt_a2=True, _depth=1)\n    _assert_circuit_matches(circuit, matrix)\n    assert circuit.name == 'qsd2q'\n    assert dict(circuit.count_ops()) == {'unitary': 1}\n    np.testing.assert_allclose(Operator(circuit.data[0].operation).data, matrix, rtol=0, atol=2e-12)\n\n@pytest.mark.parametrize('argument', ['opt_a1', 'opt_a2'])\n@pytest.mark.parametrize('value', [False, True])\ndef test_qs_decomposition_explicit_optimization_option_is_deprecated_s0_10(argument, value):\n    matrix = _random_unitary(2)\n    with pytest.warns(DeprecationWarning, match=argument):\n        circuit = qs_decomposition(matrix, **{argument: value})\n    _assert_circuit_matches(circuit, matrix)\n\n@pytest.mark.parametrize('matrix', [pytest.param(np.ones(2, dtype=complex), id='one-dimensional'), pytest.param(np.ones((2, 2, 2), dtype=complex), id='three-dimensional')])\ndef test_qs_decomposition_rejects_invalid_matrix_rank_s0_11(matrix):\n    with pytest.raises((TypeError, ValueError)):\n        qs_decomposition(matrix)\n\ndef test_qs_decomposition_rejects_nonnumeric_matrix_entries_s0_12():\n    with pytest.raises(ValueError, match='complex|convert'):\n        qs_decomposition([['not-a-number', 0], [0, 1]])\n\n@pytest.mark.parametrize('argument,nqubits', [('decomposer_1q', 1), ('decomposer_2q', 2)])\ndef test_qs_decomposition_rejects_noncallable_decomposer_s0_13(argument, nqubits):\n    matrix = _random_unitary(1 << nqubits)\n    with pytest.raises(TypeError, match='not callable'):\n        qs_decomposition(matrix, **{argument: object()})\n\n@pytest.mark.parametrize('control', [0, 1, 2])\ndef test_qs_decomposition_native_multiplexer_all_control_positions_s0_14(control):\n    um0 = _random_unitary(4, seed=42)\n    um1 = _random_unitary(4, seed=43)\n    matrix = _controlled_block_matrix(um0, um1, control)\n    circuit = qs_decomposition(matrix)\n    _assert_circuit_matches(circuit, matrix)\n\n@pytest.mark.parametrize('control', [0, 1, 2])\n@pytest.mark.parametrize('opt_a2', [None, False])\ndef test_qs_decomposition_fallback_multiplexer_fast_path_s0_15(monkeypatch, control, opt_a2):\n    um0 = _random_unitary(4, seed=42)\n    um1 = _random_unitary(4, seed=43)\n    matrix = _controlled_block_matrix(um0, um1, control)\n    calls = []\n\n    def decompose_1q(block):\n        return OneQubitEulerDecomposer()(block)\n\n    def record_demultiplex(*args, **kwargs):\n        calls.append((args[0].copy(), args[1].copy(), kwargs.copy()))\n        return _demultiplex(*args, **kwargs)\n    monkeypatch.setattr('qiskit.synthesis.unitary.qsd._demultiplex', record_demultiplex)\n    circuit = _without_deprecation_warnings(qs_decomposition, matrix, decomposer_1q=decompose_1q, opt_a2=opt_a2)\n    _assert_circuit_matches(circuit, matrix)\n    assert len(calls) == 1\n    actual_um0, actual_um1, options = calls[0]\n    np.testing.assert_array_equal(actual_um0, um0)\n    np.testing.assert_array_equal(actual_um1, um1)\n    assert options['_ctrl_index'] == control\n    assert options['_vw_type'] == 'all'\n    assert options['opt_a1'] is True\n    assert options['opt_a2'] is False\n\n@pytest.mark.parametrize('singular_values', [pytest.param([0.2, 0.7, 1.5, 2.3], id='invertible'), pytest.param([1.0, 1.0, 1.0, 1.0], id='already-unitary'), pytest.param([0.0, 0.0, 0.8, 1.7], id='rank-deficient'), pytest.param([0.0, 0.0, 0.0, 0.0], id='zero')])\ndef test_closest_unitary_polar_factor_and_optimal_distance_s0_16(singular_values):\n    singular_values = np.asarray(singular_values)\n    left = _random_unitary(4, seed=42)\n    right = _random_unitary(4, seed=43)\n    matrix = left @ np.diag(singular_values) @ right.conj().T\n    original = matrix.copy()\n    result = _closest_unitary(matrix)\n    _assert_unitary(result, atol=2e-12)\n    np.testing.assert_array_equal(matrix, original)\n    np.testing.assert_allclose(_closest_unitary(result), result, rtol=0, atol=2e-12)\n    positive_factor = result.conj().T @ matrix\n    np.testing.assert_allclose(positive_factor, positive_factor.conj().T, rtol=0, atol=2e-12)\n    np.testing.assert_allclose(np.linalg.eigvalsh(positive_factor), np.sort(singular_values), rtol=0, atol=2e-12)\n    assert np.linalg.norm(matrix - result, 'fro') == pytest.approx(np.linalg.norm(singular_values - 1), rel=0, abs=2e-12)\n    if np.all(singular_values > 0):\n        np.testing.assert_allclose(result, left @ right.conj().T, rtol=0, atol=2e-12)\n\n@pytest.mark.parametrize('dim', [2, 4, 8])\n@pytest.mark.parametrize('structure', ['dense', 'identity', 'block_diagonal', 'block_off_diagonal'])\ndef test_block_zxz_unitary_factors_reconstruct_input_s0_17(dim, structure):\n    half = dim // 2\n    identity = np.eye(half, dtype=complex)\n    zero = np.zeros((half, half), dtype=complex)\n    if structure == 'dense':\n        matrix = _random_unitary(dim)\n    elif structure == 'identity':\n        matrix = np.eye(dim, dtype=complex)\n    else:\n        block0 = _random_unitary(half, seed=42)\n        block1 = _random_unitary(half, seed=43)\n        if structure == 'block_diagonal':\n            matrix = np.block([[block0, zero], [zero, block1]])\n        else:\n            matrix = np.block([[zero, block0], [block1, zero]])\n    original = matrix.copy()\n    a1, a2, bmat, cmat = _block_zxz_decomp(matrix)\n    for factor in (a1, a2, bmat, cmat):\n        _assert_unitary(factor, atol=3e-11)\n    left = np.block([[a1, zero], [zero, a2]])\n    middle = 0.5 * np.block([[identity + bmat, identity - bmat], [identity - bmat, identity + bmat]])\n    right = np.block([[identity, zero], [zero, cmat]])\n    np.testing.assert_allclose(left @ middle @ right, matrix, rtol=0, atol=3e-11)\n    np.testing.assert_array_equal(matrix, original)\n\n@pytest.mark.parametrize('nqubits,k', [(1, 0), (2, 0), (2, 1), (3, 0), (3, 1), (3, 2)])\ndef test_extract_multiplex_blocks_matches_computational_basis_slices_s0_18(nqubits, k):\n    dim = 1 << nqubits\n    entries = np.arange(dim * dim, dtype=float).reshape(dim, dim)\n    matrix = entries + 1j * (np.flip(entries) + 0.25)\n    original = matrix.copy()\n    bit = nqubits - 1 - k\n    zeros = [index for index in range(dim) if not index >> bit & 1]\n    ones = [index for index in range(dim) if index >> bit & 1]\n    expected = (matrix[np.ix_(zeros, zeros)], matrix[np.ix_(ones, ones)], matrix[np.ix_(zeros, ones)], matrix[np.ix_(ones, zeros)])\n    actual = _extract_multiplex_blocks(matrix, k)\n    for actual_block, expected_block in zip(actual, expected):\n        np.testing.assert_array_equal(actual_block, expected_block)\n    np.testing.assert_array_equal(matrix, original)\n\ndef test_extract_multiplex_blocks_rejects_non_power_of_two_dimension_s0_19():\n    with pytest.raises(ValueError, match='reshape'):\n        _extract_multiplex_blocks(np.ones((3, 3), dtype=complex), 0)\n\n@pytest.mark.parametrize('value01,value10,expected', [(0j, 0j, True), (5e-13j, 7.5e-13, True), (1e-12, 0j, True), (1.01e-12, 0j, False), (0j, -1.01e-12j, False), (8e-13 + 8e-13j, 0j, False)])\ndef test_off_diagonals_are_zero_absolute_tolerance_s0_20(value01, value10, expected):\n    block01 = np.zeros((2, 2), dtype=complex)\n    block10 = np.zeros((2, 2), dtype=complex)\n    block01[0, 1] = value01\n    block10[1, 0] = value10\n    assert _off_diagonals_are_zero(block01, block10) == expected\n    assert _off_diagonals_are_zero(block10, block01) == expected\n    assert _off_diagonals_are_zero(block01, block10, atol=2e-12)\n    assert _off_diagonals_are_zero(block01, block10, atol=0) == (value01 == 0 and value10 == 0)\n\n@pytest.mark.parametrize('hermitian', [False, True])\n@pytest.mark.parametrize('block_dim,control', [(2, 0), (2, None), (4, 0), (4, 1), (4, None)])\ndef test_demultiplex_full_reconstruction_and_factor_identities_s0_21(block_dim, control, hermitian):\n    um0, um1 = _multiplexer_pair(block_dim, hermitian)\n    product = um0 @ um1.conj().T\n    assert np.allclose(product, product.conj().T, rtol=0, atol=1e-12) == hermitian\n    circuit, vmat, wmat = _without_deprecation_warnings(_demultiplex, um0, um1, opt_a1=True, opt_a2=False, _vw_type='all', _ctrl_index=control)\n    _assert_unitary(vmat, atol=2e-12)\n    _assert_unitary(wmat, atol=2e-12)\n    dmat = vmat.conj().T @ um0 @ wmat.conj().T\n    np.testing.assert_allclose(dmat, np.diag(np.diag(dmat)), rtol=0, atol=2e-12)\n    np.testing.assert_allclose(np.abs(np.diag(dmat)), np.ones(block_dim), rtol=0, atol=2e-12)\n    np.testing.assert_allclose(vmat @ dmat.conj().T @ wmat, um1, rtol=0, atol=2e-12)\n    np.testing.assert_allclose(vmat @ dmat @ dmat @ vmat.conj().T, product, rtol=0, atol=2e-12)\n    actual_control = block_dim.bit_length() - 1 if control is None else control\n    expected = _controlled_block_matrix(um0, um1, actual_control)\n    _assert_circuit_matches(circuit, expected)\n\n@pytest.mark.parametrize('vw_type', ['all', 'only_w', 'only_v'])\n@pytest.mark.parametrize('opt_a1', [False, True])\ndef test_demultiplex_partial_circuits_and_omitted_cx_s0_22(vw_type, opt_a1):\n    um0, um1 = _multiplexer_pair(4, hermitian=False)\n    circuit, vmat, wmat = _without_deprecation_warnings(_demultiplex, um0, um1, opt_a1=opt_a1, opt_a2=False, _vw_type=vw_type)\n    dmat = vmat.conj().T @ um0 @ wmat.conj().T\n    np.testing.assert_allclose(dmat, np.diag(np.diag(dmat)), rtol=0, atol=2e-12)\n    zero = np.zeros((4, 4), dtype=complex)\n    center = np.block([[dmat, zero], [zero, dmat.conj().T]])\n    embedded_v = np.kron(np.eye(2), vmat)\n    embedded_w = np.kron(np.eye(2), wmat)\n    closing_cx = QuantumCircuit(3)\n    closing_cx.cx(1, 2)\n    cx_matrix = Operator(closing_cx).data\n    if vw_type == 'all':\n        expected = embedded_v @ center @ embedded_w\n    elif vw_type == 'only_w':\n        expected = center @ embedded_w\n        if opt_a1:\n            expected = cx_matrix @ expected\n    else:\n        expected = embedded_v @ center\n        if opt_a1:\n            expected = expected @ cx_matrix\n    _assert_circuit_matches(circuit, expected)\n\n@pytest.mark.parametrize('sign', [1, -1])\ndef test_demultiplex_degenerate_equal_or_opposite_blocks_s0_23(sign):\n    um1 = _random_unitary(4)\n    um0 = sign * um1\n    circuit, vmat, wmat = _without_deprecation_warnings(_demultiplex, um0, um1, _vw_type='all')\n    _assert_unitary(vmat, atol=2e-12)\n    _assert_unitary(wmat, atol=2e-12)\n    _assert_circuit_matches(circuit, _controlled_block_matrix(um0, um1, control=2))\n\n@pytest.mark.parametrize('nqubits', [2, 3])\n@pytest.mark.parametrize('complete', [False, True])\ndef test_get_ucrz_matches_controlled_rz_and_gray_code_cx_sequence_s0_24(nqubits, complete):\n    original_angles = [0.27, -0.31] if nqubits == 2 else [0.17, -0.83, 1.12, 2.03]\n    circuit = _get_ucrz(nqubits, original_angles.copy(), _vw_type='all' if complete else None)\n    diagonal = [np.exp((1j if index & 1 else -1j) * original_angles[index >> 1] / 2) for index in range(1 << nqubits)]\n    expected = np.diag(diagonal)\n    if not complete:\n        closing_cx = QuantumCircuit(nqubits)\n        closing_cx.cx(nqubits - 1, 0)\n        expected = Operator(closing_cx).data @ expected\n    _assert_circuit_matches(circuit, expected, atol=2e-12)\n    assert circuit.count_ops().get('rz', 0) == len(original_angles)\n    assert circuit.count_ops().get('cx', 0) == len(original_angles) - (0 if complete else 1)\n    actual_pairs = [tuple((circuit.find_bit(qubit).index for qubit in instruction.qubits)) for instruction in circuit.data if instruction.operation.name == 'cx']\n    expected_pairs = [(1, 0), (1, 0)] if nqubits == 2 else [(1, 0), (2, 0), (1, 0), (2, 0)]\n    if not complete:\n        expected_pairs = expected_pairs[:-1]\n    assert actual_pairs == expected_pairs\n\n@pytest.mark.parametrize('angle', [0.0, _EPS / 2, _EPS, 2 * _EPS, -2 * _EPS])\n@pytest.mark.parametrize('complete', [False, True])\ndef test_get_ucrz_rotation_threshold_and_zero_angle_cancellation_s0_25(angle, complete):\n    circuit = _get_ucrz(3, [angle] * 4, _vw_type='all' if complete else None)\n    retained = abs(angle) > _EPS\n    reference = QuantumCircuit(3)\n    if retained:\n        reference.rz(angle, 0)\n    if not complete:\n        reference.cx(2, 0)\n    _assert_circuit_matches(circuit, Operator(reference).data, atol=1e-14)\n    assert circuit.count_ops().get('rz', 0) == int(retained)\n    assert circuit.count_ops().get('cx', 0) == (4 if complete else 3)\n\ndef test_apply_a2_without_marked_blocks_preserves_operator_and_basis_s0_26():\n    circuit = QuantumCircuit(3)\n    circuit.global_phase = 0.317\n    circuit.u(0.21, -0.38, 0.73, 0)\n    circuit.cx(0, 1)\n    circuit.u(-0.44, 0.19, 0.61, 2)\n    circuit.cx(1, 2)\n    circuit.rz(0.51, 1)\n    expected = Operator(circuit).data\n    result = _apply_a2(circuit)\n    _assert_circuit_matches(result, expected)\n    assert set(result.count_ops()) <= {'u', 'cx'}\n    assert _cx_count(result) == 2\n\n@pytest.mark.parametrize('nblocks', [2, 3])\ndef test_apply_a2_multiple_blocks_preserves_operator_and_saves_one_cx_per_link_s0_27(nblocks):\n    circuit = QuantumCircuit(3)\n    circuit.global_phase = 0.283\n    for index in range(nblocks):\n        matrix = _random_unitary(4, seed=42 + index)\n        circuit.append(_qsd2q_gate(matrix), [0, 1])\n        if index < nblocks - 1:\n            circuit.rz(-0.13 * (index + 1), 0)\n            circuit.ry(0.29 * (index + 1), 2)\n    expected = Operator(circuit).data\n    result = _apply_a2(circuit)\n    _assert_circuit_matches(result, expected)\n    assert result.count_ops().get('qsd2q', 0) == 0\n    optimized_cx = _cx_count(result)\n    assert optimized_cx == 2 * (nblocks - 1) + 3\n    assert 3 * nblocks - optimized_cx == nblocks - 1\n\n# === Segment 1 ===\nimport numpy as np\nimport pytest\nfrom qiskit.quantum_info import Operator\nfrom qiskit.circuit import QuantumCircuit\nfrom qiskit.circuit.library import UnitaryGate\nfrom qiskit.synthesis.unitary.qsd import _apply_a2, qs_decomposition\n\n@pytest.mark.parametrize('representation', ['nested_list', 'real', 'negative_strides'])\ndef test_qs_decomposition_accepts_array_like_and_strided_inputs_s1_1(representation):\n    rng = np.random.default_rng(42)\n    if representation == 'real':\n        matrix, _ = np.linalg.qr(rng.normal(size=(4, 4)))\n        supplied = matrix\n    else:\n        raw = rng.normal(size=(4, 4)) + 1j * rng.normal(size=(4, 4))\n        matrix, triangular = np.linalg.qr(raw)\n        diagonal = np.diag(triangular)\n        matrix = matrix * (diagonal / np.abs(diagonal))\n        if representation == 'nested_list':\n            supplied = matrix.tolist()\n        else:\n            matrix = matrix[::-1, ::-1]\n            supplied = matrix\n            assert all((stride < 0 for stride in supplied.strides))\n            assert not supplied.flags.c_contiguous\n    normalized = np.ascontiguousarray(supplied, dtype=np.complex128)\n    np.testing.assert_array_equal(normalized, matrix)\n    assert normalized.flags.c_contiguous\n    circuit = qs_decomposition(normalized)\n    assert circuit.num_qubits == 2\n    assert circuit.num_clbits == 0\n    actual = Operator(circuit).data\n    np.testing.assert_allclose(actual, matrix, rtol=0, atol=2e-08)\n    np.testing.assert_allclose(actual.conj().T @ actual, np.eye(4), rtol=0, atol=2e-08)\n\n# === Segment 2 ===\nimport numpy as np\nfrom qiskit.circuit import QuantumCircuit\nfrom qiskit.circuit.library import UnitaryGate\nfrom qiskit.quantum_info import Operator\nfrom qiskit.synthesis.unitary.qsd import _apply_a2\n\ndef test_apply_a2_single_marked_block_is_renamed_without_changing_unitary_s2_1():\n    rng = np.random.default_rng(42)\n    raw = rng.normal(size=(4, 4)) + 1j * rng.normal(size=(4, 4))\n    matrix, triangular = np.linalg.qr(raw)\n    diagonal = np.diag(triangular)\n    matrix = matrix * (diagonal / np.abs(diagonal))\n    block = QuantumCircuit(2, name='qsd2q')\n    block.append(UnitaryGate(matrix), [0, 1])\n    circuit = QuantumCircuit(3)\n    circuit.global_phase = -0.239\n    circuit.h(2)\n    circuit.append(block.to_gate(), [0, 1])\n    circuit.rz(0.47, 2)\n    expected = Operator(circuit).data.copy()\n    result = _apply_a2(circuit)\n    assert result.num_qubits == 3\n    assert result.num_clbits == 0\n    np.testing.assert_allclose(Operator(result).data, expected, rtol=0, atol=2e-08)\n    assert sorted((len(instruction.qubits) for instruction in result.data)) == [1, 1, 2]\n    two_qubit_instructions = [instruction for instruction in result.data if len(instruction.qubits) == 2]\n    assert len(two_qubit_instructions) == 1\n    retained_block = two_qubit_instructions[0]\n    assert retained_block.operation.name != 'qsd2q'\n    assert [result.find_bit(qubit).index for qubit in retained_block.qubits] == [0, 1]\n    np.testing.assert_allclose(Operator(retained_block.operation).data, matrix, rtol=0, atol=2e-12)\n    single_qubit_instructions = [instruction for instruction in result.data if len(instruction.qubits) == 1]\n    assert [instruction.operation.name for instruction in single_qubit_instructions] == ['u', 'u']\n    assert [result.find_bit(instruction.qubits[0]).index for instruction in single_qubit_instructions] == [2, 2]\n\n# === Segment 3 ===\nimport warnings\nimport numpy as np\nimport pytest\nfrom qiskit.quantum_info import Operator, Pauli\nfrom qiskit.synthesis.unitary.qsd import CXGate, OneQubitEulerDecomposer, QuantumCircuit, TwoQubitBasisDecomposer, UnitaryGate, _EPS, _apply_a2, _block_zxz_decomp, _closest_unitary, _demultiplex, _extract_multiplex_blocks, _get_ucrz, _off_diagonals_are_zero, qs_decomposition\n\ndef _qsc_r2_unitary(dimension, seed):\n    rng = np.random.default_rng(seed)\n    z = rng.normal(size=(dimension, dimension)) + 1j * rng.normal(size=(dimension, dimension))\n    q, r = np.linalg.qr(z)\n    return q * (np.diag(r) / np.abs(np.diag(r)))\n\ndef _qsc_r2_assert_circuit(circuit, reference):\n    actual = Operator(circuit).data\n    dimension = reference.shape[0]\n    np.testing.assert_allclose(actual.conj().T @ actual, np.eye(dimension), rtol=1e-06, atol=1e-07)\n    np.testing.assert_allclose(abs(np.trace(reference.conj().T @ actual)) / dimension, 1.0, rtol=1e-06, atol=1e-07)\n    nqubits = dimension.bit_length() - 1\n    for label in ('I' * (nqubits - 1) + 'Y', 'X' + 'I' * (nqubits - 1)):\n        observable = Pauli(label).to_matrix()\n        actual_transfer = actual.conj().T @ observable @ actual\n        reference_transfer = reference.conj().T @ observable @ reference\n        np.testing.assert_allclose(actual_transfer, reference_transfer, rtol=1e-06, atol=1e-07)\n\n@pytest.mark.parametrize('dimension', [2, 4, 8])\ndef test_qsc_r2_default_and_explicit_decomposers_preserve_complex_unitaries_s3_1(dimension):\n    unitary = _qsc_r2_unitary(dimension, 400 + dimension)\n    default = qs_decomposition(unitary)\n    configured = qs_decomposition(unitary, decomposer_1q=OneQubitEulerDecomposer('ZYZ'), decomposer_2q=TwoQubitBasisDecomposer(CXGate()))\n    assert default.num_qubits == dimension.bit_length() - 1\n    assert configured.num_qubits == default.num_qubits\n    _qsc_r2_assert_circuit(default, unitary)\n    _qsc_r2_assert_circuit(configured, unitary)\n    _qsc_r2_assert_circuit(default.inverse(), unitary.conj().T)\n\n@pytest.mark.parametrize('opt_a1,opt_a2', [(False, False), (True, False), (False, True), (True, True)])\ndef test_qsc_r2_python_and_accelerated_paths_agree_s3_2(opt_a1, opt_a2):\n    unitary = _qsc_r2_unitary(8, 821)\n    one_qubit = OneQubitEulerDecomposer('U')\n\n    def custom_one_qubit(matrix):\n        return one_qubit(matrix)\n    with warnings.catch_warnings():\n        warnings.simplefilter('ignore', DeprecationWarning)\n        accelerated = qs_decomposition(unitary, opt_a1=opt_a1, opt_a2=opt_a2)\n        python_path = qs_decomposition(unitary, opt_a1=opt_a1, opt_a2=opt_a2, decomposer_1q=custom_one_qubit)\n    _qsc_r2_assert_circuit(accelerated, unitary)\n    _qsc_r2_assert_circuit(python_path, unitary)\n\ndef test_qsc_r2_custom_callable_warning_and_quantitative_result_s3_3():\n    unitary = _qsc_r2_unitary(2, 94)\n    calls = []\n    decomposer = OneQubitEulerDecomposer('ZYZ')\n\n    def custom(matrix):\n        calls.append(np.array(matrix, copy=True))\n        return decomposer(matrix)\n    with pytest.warns(DeprecationWarning, match='decomposer_1q'):\n        circuit = qs_decomposition(unitary, decomposer_1q=custom)\n    assert len(calls) == 1\n    np.testing.assert_allclose(calls[0], unitary, rtol=1e-06, atol=1e-07)\n    _qsc_r2_assert_circuit(circuit, unitary)\n\n@pytest.mark.parametrize('dimension', [2, 4, 8])\ndef test_qsc_r2_identity_has_no_operations_s3_4(dimension):\n    circuit = qs_decomposition(np.eye(dimension, dtype=complex))\n    assert circuit.num_qubits == dimension.bit_length() - 1\n    assert len(circuit.data) == 0\n    _qsc_r2_assert_circuit(circuit, np.eye(dimension))\n\n@pytest.mark.parametrize('k', [0, 1, 2])\ndef test_qsc_r2_extract_blocks_matches_explicit_bit_indexing_s3_5(k):\n    unitary = _qsc_r2_unitary(8, 317)\n    blocks = _extract_multiplex_blocks(unitary, k)\n    bit = 2 - k\n    indices = [[index for index in range(8) if index >> bit & 1 == value] for value in (0, 1)]\n    for block, (row_bit, column_bit) in zip(blocks, [(0, 0), (1, 1), (0, 1), (1, 0)]):\n        expected = unitary[np.ix_(indices[row_bit], indices[column_bit])]\n        np.testing.assert_allclose(block, expected, rtol=1e-06, atol=1e-07)\n    assert not _off_diagonals_are_zero(blocks[2], blocks[3])\n\ndef test_qsc_r2_extract_blocks_invalid_dimension_s3_6():\n    with pytest.raises(ValueError, match='reshape'):\n        _extract_multiplex_blocks(np.eye(3), 0)\n\ndef test_qsc_r2_off_diagonal_absolute_tolerance_checks_both_complex_blocks_s3_7():\n    tolerance = 1e-12\n    zero = np.zeros((2, 2), dtype=complex)\n    small = zero.copy()\n    small[0, 1] = 0.5j * tolerance\n    large = zero.copy()\n    large[1, 0] = 2j * tolerance\n    assert _off_diagonals_are_zero(zero, zero)\n    assert _off_diagonals_are_zero(small, small, atol=tolerance)\n    assert not _off_diagonals_are_zero(large, zero, atol=tolerance)\n    assert not _off_diagonals_are_zero(zero, large, atol=tolerance)\n    assert not _off_diagonals_are_zero(small, zero, atol=0)\n    assert _off_diagonals_are_zero(large, large, atol=3 * tolerance)\n\n@pytest.mark.parametrize('dimension', [4, 8])\ndef test_qsc_r2_block_zxz_reconstructs_original_matrix_s3_8(dimension):\n    unitary = _qsc_r2_unitary(dimension, 711 + dimension)\n    a1, a2, b, c = _block_zxz_decomp(unitary)\n    half = dimension // 2\n    identity = np.eye(half)\n    zero = np.zeros((half, half))\n    block_hadamard = np.block([[identity, identity], [identity, -identity]]) / np.sqrt(2)\n    for factor in (a1, a2, b, c):\n        np.testing.assert_allclose(factor.conj().T @ factor, identity, rtol=1e-06, atol=1e-07)\n    reconstructed = np.block([[a1, zero], [zero, a2]]) @ block_hadamard @ np.block([[identity, zero], [zero, b]]) @ block_hadamard @ np.block([[identity, zero], [zero, c]])\n    np.testing.assert_allclose(reconstructed, unitary, rtol=1e-06, atol=1e-07)\n\ndef test_qsc_r2_closest_unitary_polar_factor_and_covariance_s3_9():\n    left = _qsc_r2_unitary(4, 29)\n    right = _qsc_r2_unitary(4, 30)\n    singular_values = np.array([0.13, 0.74, 1.41, 2.37])\n    matrix = left @ np.diag(singular_values) @ right.conj().T\n    expected = left @ right.conj().T\n    actual = _closest_unitary(matrix)\n    np.testing.assert_allclose(actual, expected, rtol=1e-06, atol=1e-07)\n    np.testing.assert_allclose(actual.conj().T @ actual, np.eye(4), atol=1e-07)\n    np.testing.assert_allclose(np.linalg.norm(matrix - actual, 'fro') ** 2, np.sum((singular_values - 1) ** 2), rtol=1e-06, atol=1e-07)\n    basis = _qsc_r2_unitary(4, 31)\n    np.testing.assert_allclose(_closest_unitary(basis @ matrix @ basis.conj().T), basis @ actual @ basis.conj().T, rtol=1e-06, atol=1e-07)\n    np.testing.assert_allclose(_closest_unitary(matrix.conj().T), actual.conj().T, rtol=1e-06, atol=1e-07)\n\n@pytest.mark.parametrize('control', [0, 1])\n@pytest.mark.parametrize('hermitian_product', [False, True])\ndef test_qsc_r2_demultiplex_layout_and_eigenfactor_identities_s3_10(control, hermitian_product):\n    um1 = _qsc_r2_unitary(2, 119)\n    if hermitian_product:\n        basis = _qsc_r2_unitary(2, 120)\n        um0 = basis @ np.diag([1, -1]) @ basis.conj().T @ um1\n    else:\n        um0 = _qsc_r2_unitary(2, 121)\n    with warnings.catch_warnings():\n        warnings.simplefilter('ignore', DeprecationWarning)\n        circuit, vmat, wmat = _demultiplex(um0, um1, _ctrl_index=control)\n    dmat = vmat.conj().T @ um0 @ wmat.conj().T\n    np.testing.assert_allclose(dmat, np.diag(np.diag(dmat)), atol=1e-07)\n    np.testing.assert_allclose(vmat @ dmat @ wmat, um0, atol=1e-07)\n    np.testing.assert_allclose(vmat @ dmat.conj().T @ wmat, um1, atol=1e-07)\n    for factor in (vmat, wmat):\n        np.testing.assert_allclose(factor.conj().T @ factor, np.eye(2), atol=1e-07)\n    expected = np.zeros((4, 4), dtype=complex)\n    target = 1 - control\n    for row in range(4):\n        for column in range(4):\n            row_control = row >> control & 1\n            column_control = column >> control & 1\n            if row_control == column_control:\n                block = um0 if row_control == 0 else um1\n                expected[row, column] = block[row >> target & 1, column >> target & 1]\n    _qsc_r2_assert_circuit(circuit, expected)\n\n@pytest.mark.parametrize('mode', ['only_w', 'only_v'])\ndef test_qsc_r2_demultiplex_partial_factors_reconstruct_full_multiplexer_s3_11(mode):\n    um0 = _qsc_r2_unitary(2, 681)\n    um1 = _qsc_r2_unitary(2, 682)\n    with warnings.catch_warnings():\n        warnings.simplefilter('ignore', DeprecationWarning)\n        circuit, vmat, wmat = _demultiplex(um0, um1, opt_a1=False, _vw_type=mode)\n    completed = circuit.copy()\n    if mode == 'only_w':\n        completed.unitary(vmat, [0])\n    else:\n        prefix = QuantumCircuit(2)\n        prefix.unitary(wmat, [0])\n        completed = prefix.compose(completed)\n    zero = np.zeros((2, 2), dtype=complex)\n    _qsc_r2_assert_circuit(completed, np.block([[um0, zero], [zero, um1]]))\n\ndef test_qsc_r2_ucrz_gray_code_angles_and_omitted_final_cx_s3_12():\n    angles = np.array([0.37, -0.73, 1.13, -1.79])\n    full = _get_ucrz(3, angles.copy(), _vw_type='all')\n    truncated = _get_ucrz(3, angles.copy())\n    expected_diagonal = np.array([np.exp(1j * sign * angle / 2) for angle in angles for sign in (-1, 1)])\n    _qsc_r2_assert_circuit(full, np.diag(expected_diagonal))\n    assert full.count_ops().get('cx', 0) == 4\n    assert truncated.count_ops().get('cx', 0) == 3\n    completed = truncated.copy()\n    completed.cx(2, 0)\n    _qsc_r2_assert_circuit(completed, np.diag(expected_diagonal))\n    tiny = _get_ucrz(2, np.array([_EPS / 4, _EPS / 4]), _vw_type='all')\n    assert tiny.count_ops().get('rz', 0) == 0\n    _qsc_r2_assert_circuit(tiny, np.eye(4))\n\n@pytest.mark.parametrize('block_count', [0, 1, 3])\ndef test_qsc_r2_apply_a2_preserves_phase_rich_marked_blocks_s3_13(block_count):\n    circuit = QuantumCircuit(3)\n    circuit.rz(0.37, 2)\n    circuit.ry(-0.73, 0)\n    for index in range(block_count):\n        block = QuantumCircuit(2, name='qsd2q')\n        block.append(UnitaryGate(_qsc_r2_unitary(4, 901 + index)), [0, 1])\n        circuit.append(block.to_gate(), [0, 1])\n        circuit.rz(0.19 + index * 0.11, 2)\n    circuit.cx(2, 0)\n    circuit.rx(0.43, 1)\n    reference = Operator(circuit).data.copy()\n    result = _apply_a2(circuit)\n    assert result.num_qubits == 3\n    _qsc_r2_assert_circuit(result, reference)\n"
+  },
+  "gen_meta": {
+    "profile": "gpt_sol",
+    "family": "GPT",
+    "protocol": "responses",
+    "endpoint_url": "https://ai.xxcy.shop/v1/responses",
+    "requested_model": "gpt-6.1-sol",
+    "api_calls": 5,
+    "p3_calls_used": 2,
+    "p3_max_calls": 4,
+    "enable_qsemcov": true,
+    "enable_equiv_gate": true,
+    "input_tokens": 23345,
+    "output_tokens": 50649,
+    "reasoning_tokens": 38737,
+    "cached_tokens": 4488,
+    "cache_write_tokens": 0,
+    "total_tokens": 73994,
+    "base_tokens": 39432,
+    "p3_tokens": 34562,
+    "p3_input_tokens": 14738,
+    "p3_output_tokens": 19824,
+    "p3_reasoning_tokens": 16526,
+    "p3_cached_tokens": 0,
+    "p3_cache_write_tokens": 0,
+    "llm_error_count": 0,
+    "p3_llm_error_count": 0,
+    "llm_errors": [],
+    "length_truncations": 1,
+    "p3_length_truncations": 1,
+    "finish_reasons": [
+      "incomplete:max_output_tokens",
+      "completed"
+    ],
+    "temperature_echoes": [
+      "1.0"
+    ],
+    "reasoning_echo_sample": {
+      "effort": "medium",
+      "context": "all_turns",
+      "summary": null,
+      "mode": "standard"
+    },
+    "call_records": [
+      {
+        "call_idx": 1,
+        "timestamp": "2026-12-24T19:32:27",
+        "returned_model": "gpt-6.1-sol",
+        "finish_reason": "incomplete:max_output_tokens",
+        "truncated": true,
+        "input_tokens": 7448,
+        "output_tokens": 16384,
+        "reasoning_tokens": 16384,
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "temperature_echo": 1.0,
+        "reasoning_echo": {
+          "effort": "max",
+          "context": "all_turns",
+          "summary": null,
+          "mode": "standard"
+        },
+        "wall_sec": 344.89,
+        "retries": 0
+      },
+      {
+        "call_idx": 2,
+        "timestamp": "2026-12-24T19:33:35",
+        "returned_model": "gpt-6.1-sol",
+        "finish_reason": "completed",
+        "truncated": false,
+        "input_tokens": 7290,
+        "output_tokens": 3440,
+        "reasoning_tokens": 142,
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "temperature_echo": 1.0,
+        "reasoning_echo": {
+          "effort": "medium",
+          "context": "all_turns",
+          "summary": null,
+          "mode": "standard"
+        },
+        "wall_sec": 59.34,
+        "retries": 0
+      }
+    ],
+    "gen_wall_sec": 1120.48,
+    "base_wall_sec": 677.55,
+    "p3_wall_sec": 442.93,
+    "diag_probe_wall_sec": 11.32,
+    "returned_models": [
+      "gpt-6.1-sol"
+    ],
+    "toolbox_sha256": "e28a9c40cbe8c839e85ce1c4b2b4103b435cc13cf96579895c2dade2db55b52c",
+    "qsemcov_sha256": "f50f247e8b7093909b8082f7bd25b1d80cefd76f361b65fbf041ac34a81a93a2",
+    "candidate_fn_stats": {
+      "cand_passed_fns": 13,
+      "cand_failed_fns": 0,
+      "cand_total_fns": 13,
+      "accepted_fns": 13,
+      "rejected_runtime_d": 0,
+      "candidate_fp_rate_pct": 0.0
+    },
+    "qsemcov_initial_pct": 100.0,
+    "qsemcov_final_pct": 100.0,
+    "qsemcov_logs": [
+      {
+        "tag": "R1_pre",
+        "wall_sec": 1.687,
+        "error": "",
+        "qsemcov_pct": 100.0,
+        "aic_satisfied": 15,
+        "aic_total": 15,
+        "aic_collapsed": 0,
+        "tds_keys_hit": 0,
+        "tds_keys_total": 0,
+        "pcv_satisfied": 3,
+        "pcv_total": 3,
+        "pcv_collapsed": 0
+      },
+      {
+        "tag": "R2_pre",
+        "wall_sec": 1.667,
+        "error": "",
+        "qsemcov_pct": 100.0,
+        "aic_satisfied": 15,
+        "aic_total": 15,
+        "aic_collapsed": 0,
+        "tds_keys_hit": 0,
+        "tds_keys_total": 0,
+        "pcv_satisfied": 3,
+        "pcv_total": 3,
+        "pcv_collapsed": 0
+      },
+      {
+        "tag": "QSEMCOV_R2_att1_post",
+        "wall_sec": 1.717,
+        "error": "",
+        "qsemcov_pct": 100.0,
+        "aic_satisfied": 15,
+        "aic_total": 15,
+        "aic_collapsed": 0,
+        "tds_keys_hit": 0,
+        "tds_keys_total": 0,
+        "pcv_satisfied": 3,
+        "pcv_total": 3,
+        "pcv_collapsed": 0
+      },
+      {
+        "tag": "FINAL",
+        "wall_sec": 1.758,
+        "error": "",
+        "qsemcov_pct": 100.0,
+        "aic_satisfied": 15,
+        "aic_total": 15,
+        "aic_collapsed": 0,
+        "tds_keys_hit": 0,
+        "tds_keys_total": 0,
+        "pcv_satisfied": 3,
+        "pcv_total": 3,
+        "pcv_collapsed": 0
+      }
+    ],
+    "round_logs": [
+      {
+        "tag": "QSEMCOV_R2",
+        "attempt": 1,
+        "verdict": "VALID_PASS",
+        "wall_sec": 2.192,
+        "equiv_gate_status": "VERIFIED_CLEAN",
+        "equiv_gate_rejected": [],
+        "qsemcov_after_pct": 100.0,
+        "continued_after_pass": false,
+        "cand_passed_fns": 13,
+        "cand_failed_fns": 0,
+        "cand_total_fns": 13,
+        "rejected_runtime_d": 0,
+        "accepted_fns": 13
+      }
+    ],
+    "eqgate_audit": [
+      {
+        "tag": "QSEMCOV_R2",
+        "attempt": 1,
+        "gate_status": "VERIFIED_CLEAN",
+        "triggered_count": 21,
+        "pre_gate_test_count": 13,
+        "kept_test_count": 13,
+        "rejected_count": 0,
+        "pre_gate_tests": [
+          "test_qsc_r2_apply_a2_preserves_phase_rich_marked_blocks",
+          "test_qsc_r2_block_zxz_reconstructs_original_matrix",
+          "test_qsc_r2_closest_unitary_polar_factor_and_covariance",
+          "test_qsc_r2_custom_callable_warning_and_quantitative_result",
+          "test_qsc_r2_default_and_explicit_decomposers_preserve_complex_unitaries",
+          "test_qsc_r2_demultiplex_layout_and_eigenfactor_identities",
+          "test_qsc_r2_demultiplex_partial_factors_reconstruct_full_multiplexer",
+          "test_qsc_r2_extract_blocks_invalid_dimension",
+          "test_qsc_r2_extract_blocks_matches_explicit_bit_indexing",
+          "test_qsc_r2_identity_has_no_operations",
+          "test_qsc_r2_off_diagonal_absolute_tolerance_checks_both_complex_blocks",
+          "test_qsc_r2_python_and_accelerated_paths_agree",
+          "test_qsc_r2_ucrz_gray_code_angles_and_omitted_final_cx"
+        ],
+        "kept_tests": [
+          "test_qsc_r2_apply_a2_preserves_phase_rich_marked_blocks",
+          "test_qsc_r2_block_zxz_reconstructs_original_matrix",
+          "test_qsc_r2_closest_unitary_polar_factor_and_covariance",
+          "test_qsc_r2_custom_callable_warning_and_quantitative_result",
+          "test_qsc_r2_default_and_explicit_decomposers_preserve_complex_unitaries",
+          "test_qsc_r2_demultiplex_layout_and_eigenfactor_identities",
+          "test_qsc_r2_demultiplex_partial_factors_reconstruct_full_multiplexer",
+          "test_qsc_r2_extract_blocks_invalid_dimension",
+          "test_qsc_r2_extract_blocks_matches_explicit_bit_indexing",
+          "test_qsc_r2_identity_has_no_operations",
+          "test_qsc_r2_off_diagonal_absolute_tolerance_checks_both_complex_blocks",
+          "test_qsc_r2_python_and_accelerated_paths_agree",
+          "test_qsc_r2_ucrz_gray_code_angles_and_omitted_final_cx"
+        ],
+        "rejected": []
+      }
+    ],
+    "eqgate_rejected_total": 0,
+    "token_usage_complete": true,
+    "infra_retry_count": 0,
+    "shared_base": "gpt_sol/qiskit.synthesis.unitary.qsd/seed42",
+    "task_order": 2,
+    "pre_gate_py_sha256": "4ce2bbcb45b5dab6ebdf94032c3617681ebad43c83a50e49b87781c60fc8aa36"
+  },
+  "base_state": null,
+  "sha256": "fffd8eaaa9e9813f9e7c1b6589d2477d6c22087c082f7850e8cdd8e2ab02e3de"
+}

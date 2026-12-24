@@ -1,0 +1,1441 @@
+{
+  "module_import": "qiskit.synthesis.unitary.qsd",
+  "base_code": "# === Segment 0 ===\nimport numpy as np\nimport pytest\nfrom qiskit.synthesis.unitary.qsd import CXGate, OneQubitEulerDecomposer, Operator, QuantumCircuit, TwoQubitBasisDecomposer, UnitaryGate, _EPS, _apply_a2, _block_zxz_decomp, _closest_unitary, _demultiplex, _extract_multiplex_blocks, _get_ucrz, _off_diagonals_are_zero, qs_decomposition\npytestmark = pytest.mark.filterwarnings('ignore:.*qs_decomposition.*:DeprecationWarning')\nATOL = 2e-09\n\ndef _random_unitary(dim, seed=42):\n    rng = np.random.default_rng(seed)\n    matrix = rng.normal(size=(dim, dim)) + 1j * rng.normal(size=(dim, dim))\n    q, r = np.linalg.qr(matrix)\n    phases = np.diag(r)\n    return q * (phases / np.abs(phases))[None, :]\n\ndef _assert_unitary(matrix, atol=ATOL):\n    identity = np.eye(matrix.shape[0], dtype=complex)\n    np.testing.assert_allclose(matrix.conj().T @ matrix, identity, atol=atol, rtol=0)\n    np.testing.assert_allclose(matrix @ matrix.conj().T, identity, atol=atol, rtol=0)\n\ndef _assert_implements(circuit, expected, atol=ATOL):\n    assert circuit.num_qubits == expected.shape[0].bit_length() - 1\n    assert circuit.num_clbits == 0\n    actual = Operator(circuit).data\n    np.testing.assert_allclose(actual, expected, atol=atol, rtol=0)\n    _assert_unitary(actual, atol)\n\ndef _matrix_circuit(matrix, name=None):\n    circuit = QuantumCircuit(matrix.shape[0].bit_length() - 1, name=name)\n    circuit.append(UnitaryGate(matrix), list(range(circuit.num_qubits)))\n    return circuit\n\ndef _flat_circuit(circuit):\n    return circuit.decompose(reps=8)\n\ndef _cx_count(circuit):\n    return _flat_circuit(circuit).count_ops().get('cx', 0)\n\ndef _block_diag(a, b):\n    zero = np.zeros_like(a)\n    return np.block([[a, zero], [zero, b]])\n\ndef _multiplexer_matrix(um0, um1, control):\n    \"\"\"Independent oracle using little-endian computational-basis indices.\"\"\"\n    dim = 2 * um0.shape[0]\n    result = np.zeros((dim, dim), dtype=complex)\n    for bit, block in enumerate((um0, um1)):\n        indices = [i for i in range(dim) if i >> control & 1 == bit]\n        result[np.ix_(indices, indices)] = block\n    return result\n\n@pytest.mark.parametrize('nqubits', [1, 2, 3])\ndef test_qs_identity_is_an_empty_exact_circuit_s0_1(nqubits):\n    matrix = np.eye(2 ** nqubits, dtype=complex)\n    circuit = qs_decomposition(matrix)\n    _assert_implements(circuit, matrix)\n    assert len(circuit.data) == 0\n    assert float(circuit.global_phase) == pytest.approx(0, abs=1e-14)\n\n@pytest.mark.parametrize('nqubits', [1, 2, 3])\ndef test_qs_dense_complex_unitary_preserves_global_phase_and_input_s0_2(nqubits):\n    matrix = np.exp(0.371j) * _random_unitary(2 ** nqubits)\n    original = matrix.copy()\n    circuit = qs_decomposition(matrix)\n    _assert_implements(circuit, matrix)\n    np.testing.assert_array_equal(matrix, original)\n    flat = _flat_circuit(circuit)\n    _assert_implements(flat, matrix)\n    assert all((item.operation.num_qubits <= 2 for item in flat.data))\n    assert all((item.operation.num_clbits == 0 for item in flat.data))\n    cx_count = flat.count_ops().get('cx', 0)\n    if nqubits == 1:\n        assert cx_count == 0\n    elif nqubits == 2:\n        assert cx_count == 3\n    else:\n        assert 0 < cx_count <= 24\n\n@pytest.mark.parametrize('representation', ['list', 'tuple', 'fortran', 'strided'])\ndef test_qs_accepts_array_like_and_noncontiguous_inputs_s0_3(representation):\n    expected = _random_unitary(4)\n    if representation == 'list':\n        supplied = expected.tolist()\n    elif representation == 'tuple':\n        supplied = tuple((tuple(row) for row in expected))\n    elif representation == 'fortran':\n        supplied = np.asfortranarray(expected)\n        assert supplied.flags.f_contiguous\n    else:\n        storage = np.zeros((8, 8), dtype=complex)\n        storage[::2, ::2] = expected\n        supplied = storage[::2, ::2]\n        assert not supplied.flags.c_contiguous\n    _assert_implements(qs_decomposition(supplied), expected)\n    np.testing.assert_array_equal(np.asarray(supplied), expected)\n\ndef test_qs_accepts_real_array_like_input_s0_4():\n    expected = np.array([[0, 1], [1, 0]], dtype=complex)\n    _assert_implements(qs_decomposition([[0.0, 1.0], [1.0, 0.0]]), expected)\n\n@pytest.mark.parametrize('nqubits', [1, 2, 3])\ndef test_qs_supported_decomposer_instances_s0_5(nqubits):\n    matrix = _random_unitary(2 ** nqubits)\n    circuit = qs_decomposition(matrix, decomposer_1q=OneQubitEulerDecomposer('ZYZ'), decomposer_2q=TwoQubitBasisDecomposer(CXGate(), euler_basis='ZYZ'))\n    _assert_implements(circuit, matrix)\n    if nqubits == 1:\n        assert set(circuit.count_ops()) <= {'rz', 'ry'}\n        assert len(circuit.data) > 0\n    elif nqubits == 2:\n        assert set(circuit.count_ops()) <= {'rz', 'ry', 'cx'}\n        assert circuit.count_ops().get('cx', 0) == 3\n    else:\n        assert 0 < _cx_count(circuit) <= 24\n\ndef test_qs_optimization_flags_warn_and_reduce_entangling_cost_s0_6():\n    matrix = _random_unitary(8)\n    counts = {}\n    for opt_a1 in (False, True):\n        for opt_a2 in (False, True):\n            with pytest.warns(DeprecationWarning) as captured:\n                circuit = qs_decomposition(matrix, opt_a1=opt_a1, opt_a2=opt_a2)\n            messages = [str(item.message) for item in captured]\n            assert any(('opt_a1' in message for message in messages))\n            assert any(('opt_a2' in message for message in messages))\n            _assert_implements(circuit, matrix)\n            counts[opt_a1, opt_a2] = _cx_count(circuit)\n    assert 0 < counts[False, False] <= 24\n    assert counts[True, False] <= counts[False, False]\n    assert counts[False, True] <= counts[False, False]\n    assert counts[True, True] <= min(counts[True, False], counts[False, True])\n    assert counts[True, True] < counts[False, False]\n\n@pytest.mark.parametrize('nqubits', [1, 2, 3])\ndef test_qs_python_identity_shortcut_does_not_call_decomposers_s0_7(nqubits):\n    calls = []\n\n    def forbidden_decomposer(matrix):\n        calls.append(matrix.copy())\n        raise AssertionError('Identity synthesis must not invoke a decomposer')\n    with pytest.warns(DeprecationWarning) as captured:\n        circuit = qs_decomposition(np.eye(2 ** nqubits), decomposer_1q=forbidden_decomposer, decomposer_2q=forbidden_decomposer)\n    messages = [str(item.message) for item in captured]\n    assert len(messages) == 2\n    assert any(('OneQubitEulerDecomposer' in message for message in messages))\n    assert any(('TwoQubitBasisDecomposer' in message for message in messages))\n    assert calls == []\n    assert len(circuit.data) == 0\n    _assert_implements(circuit, np.eye(2 ** nqubits))\n\n@pytest.mark.parametrize('dim,argument,expected_calls', [(2, 'decomposer_1q', 1), (2, 'decomposer_2q', 0), (4, 'decomposer_1q', 0), (4, 'decomposer_2q', 1)])\ndef test_qs_python_small_dimension_dispatch_and_projection_s0_8(dim, argument, expected_calls):\n    expected = _random_unitary(dim)\n    supplied = expected @ np.diag([0.7, 1.2, 0.9, 1.4]) if dim == 4 else expected.copy()\n    original = supplied.copy()\n    calls = []\n\n    def recording_decomposer(matrix):\n        calls.append(matrix.copy())\n        return _matrix_circuit(matrix)\n    with pytest.warns(DeprecationWarning, match=argument):\n        circuit = qs_decomposition(supplied, **{argument: recording_decomposer})\n    _assert_implements(circuit, expected)\n    np.testing.assert_array_equal(supplied, original)\n    assert len(calls) == expected_calls\n    for received in calls:\n        np.testing.assert_allclose(received, expected, atol=1e-12, rtol=0)\n        _assert_unitary(received)\n\n@pytest.mark.parametrize('opt_a2,depth,deferred', [(True, 1, True), (True, 0, False), (False, 1, False), (None, 1, False)])\ndef test_qs_python_two_qubit_deferred_synthesis_s0_9(opt_a2, depth, deferred):\n    matrix = _random_unitary(4)\n\n    def unused_decomposer(_):\n        raise AssertionError('The two-qubit branch must not use this callback')\n    circuit = qs_decomposition(matrix, opt_a2=opt_a2, decomposer_1q=unused_decomposer, _depth=depth)\n    _assert_implements(circuit, matrix)\n    if deferred:\n        assert circuit.name == 'qsd2q'\n        assert len(circuit.data) == 1\n        assert circuit.data[0].operation.name == 'unitary'\n        np.testing.assert_allclose(Operator(circuit.data[0].operation).data, matrix, atol=1e-12, rtol=0)\n    else:\n        assert circuit.name != 'qsd2q'\n        assert _cx_count(circuit) == 3\n\n@pytest.mark.parametrize('opt_a1', [False, True])\n@pytest.mark.parametrize('opt_a2', [None, False, True])\ndef test_qs_python_general_recursive_branch_s0_10(opt_a1, opt_a2):\n    matrix = np.exp(-0.217j) * _random_unitary(8)\n    original = matrix.copy()\n    circuit = qs_decomposition(matrix, opt_a1=opt_a1, opt_a2=opt_a2, decomposer_1q=_matrix_circuit)\n    _assert_implements(circuit, matrix)\n    np.testing.assert_array_equal(matrix, original)\n    flat = _flat_circuit(circuit)\n    assert all((item.operation.num_qubits <= 2 for item in flat.data))\n    assert 0 < flat.count_ops().get('cx', 0) <= 24\n\n@pytest.mark.parametrize('control', [0, 1, 2])\n@pytest.mark.parametrize('opt_a2', [None, False])\n@pytest.mark.parametrize('python_fallback', [False, True])\ndef test_qs_detects_multiplexers_on_each_control_s0_11(control, opt_a2, python_fallback):\n    um0 = _random_unitary(4)\n    um1 = np.exp(0.29j) * _random_unitary(4, seed=43)\n    matrix = _multiplexer_matrix(um0, um1, control)\n    kwargs = {'decomposer_1q': _matrix_circuit} if python_fallback else {}\n    circuit = qs_decomposition(matrix, opt_a2=opt_a2, **kwargs)\n    _assert_implements(circuit, matrix)\n    assert 0 < _cx_count(circuit) <= 10\n    if python_fallback:\n        assert len(circuit.data) == 3\n        remaining = [q for q in range(3) if q != control]\n        layouts = [[circuit.find_bit(q).index for q in item.qubits] for item in circuit.data]\n        assert layouts == [remaining, [control] + remaining, remaining]\n\ndef test_qs_propagates_callback_failure_s0_12():\n    matrix = _random_unitary(2)\n    calls = []\n\n    def failing_decomposer(received):\n        calls.append(received.copy())\n        raise ValueError('deliberate decomposer failure')\n    with pytest.warns(DeprecationWarning, match='decomposer_1q'):\n        with pytest.raises(ValueError, match='deliberate decomposer failure'):\n            qs_decomposition(matrix, decomposer_1q=failing_decomposer)\n    assert len(calls) == 1\n    np.testing.assert_array_equal(calls[0], matrix)\n\n@pytest.mark.parametrize('matrix', [[['not-a-number', 0], [0, 1]], [[object(), 0], [0, 1]]], ids=['nonnumeric-string', 'nonconvertible-object'])\ndef test_qs_rejects_non_numeric_entries_s0_13(matrix):\n    with pytest.raises((TypeError, ValueError)):\n        qs_decomposition(matrix)\n\n@pytest.mark.parametrize('dim,argument', [(2, 'decomposer_1q'), (4, 'decomposer_2q')])\ndef test_qs_rejects_noncallable_decomposer_s0_14(dim, argument):\n    with pytest.raises(TypeError, match='not callable'):\n        qs_decomposition(_random_unitary(dim), **{argument: object()})\n\n@pytest.mark.parametrize('dim,kind', [(2, 'dense'), (4, 'dense'), (8, 'dense'), (4, 'identity'), (4, 'diagonal'), (4, 'antidiagonal')])\ndef test_block_zxz_unitary_factors_and_reconstruction_s0_15(dim, kind):\n    half = dim // 2\n    if kind == 'dense':\n        matrix = _random_unitary(dim)\n    elif kind == 'identity':\n        matrix = np.eye(dim, dtype=complex)\n    else:\n        a, b = (_random_unitary(half), _random_unitary(half, seed=43))\n        zero = np.zeros_like(a)\n        matrix = _block_diag(a, b) if kind == 'diagonal' else np.block([[zero, a], [b, zero]])\n    original = matrix.copy()\n    a1, a2, b, c = _block_zxz_decomp(matrix)\n    for factor in (a1, a2, b, c):\n        assert factor.shape == (half, half)\n        _assert_unitary(factor)\n    identity = np.eye(half, dtype=complex)\n    hadamard = np.kron(np.array([[1, 1], [1, -1]], dtype=complex) / np.sqrt(2), identity)\n    reconstructed = _block_diag(a1, a2) @ hadamard @ _block_diag(identity, b) @ hadamard @ _block_diag(identity, c)\n    np.testing.assert_allclose(reconstructed, matrix, atol=ATOL, rtol=0)\n    np.testing.assert_array_equal(matrix, original)\n\n@pytest.mark.parametrize('dim', [2, 4, 8])\ndef test_closest_unitary_polar_factor_and_optimal_distance_s0_16(dim):\n    left, right = (_random_unitary(dim), _random_unitary(dim, seed=43))\n    singular_values = np.linspace(0.3, 1.8, dim)\n    matrix = left @ np.diag(singular_values) @ right.conj().T\n    original = matrix.copy()\n    projected = _closest_unitary(matrix)\n    _assert_unitary(projected, atol=1e-12)\n    np.testing.assert_allclose(projected, left @ right.conj().T, atol=1e-12, rtol=0)\n    np.testing.assert_array_equal(matrix, original)\n    np.testing.assert_allclose(_closest_unitary(projected), projected, atol=1e-12, rtol=0)\n    assert np.linalg.norm(matrix - projected, 'fro') ** 2 == pytest.approx(np.sum((singular_values - 1) ** 2), abs=1e-12)\n    positive = projected.conj().T @ matrix\n    np.testing.assert_allclose(positive, positive.conj().T, atol=1e-12, rtol=0)\n    np.testing.assert_allclose(np.linalg.eigvalsh(positive), singular_values, atol=1e-12, rtol=0)\n\n@pytest.mark.parametrize('singular_values', [np.zeros(4), np.array([0.0, 0.4, 1.6, 2.0])])\ndef test_closest_unitary_rank_deficient_projection_s0_17(singular_values):\n    matrix = _random_unitary(4) @ np.diag(singular_values) @ _random_unitary(4, seed=43).conj().T\n    projected = _closest_unitary(matrix)\n    _assert_unitary(projected, atol=1e-12)\n    assert np.linalg.norm(matrix - projected, 'fro') ** 2 == pytest.approx(np.sum((singular_values - 1) ** 2), abs=1e-12)\n\n@pytest.mark.parametrize('matrix', [np.ones(3), np.array([[np.nan, 0], [0, 1]]), np.array([[np.inf, 0], [0, 1]])], ids=['one-dimensional', 'nan', 'infinity'])\ndef test_closest_unitary_rejects_invalid_svd_inputs_s0_18(matrix):\n    with pytest.raises(ValueError):\n        _closest_unitary(matrix)\n\n@pytest.mark.parametrize('block_dim,control', [(2, 0), (2, 1), (4, 0), (4, 1), (4, 2), (4, None)])\n@pytest.mark.parametrize('hermitian_product', [False, True])\ndef test_demultiplex_eigensolver_branches_and_layout_s0_19(block_dim, control, hermitian_product):\n    um1 = _random_unitary(block_dim, seed=43)\n    if hermitian_product:\n        eigenvectors = _random_unitary(block_dim)\n        reflection = eigenvectors @ np.diag([-1, 1] * (block_dim // 2)) @ eigenvectors.conj().T\n        um0 = reflection @ um1\n    else:\n        um0 = _random_unitary(block_dim)\n    product = um0 @ um1.conj().T\n    assert bool(np.allclose(product, product.conj().T)) == hermitian_product\n    original0, original1 = (um0.copy(), um1.copy())\n    circuit, vmat, wmat = _demultiplex(um0, um1, opt_a1=True, opt_a2=False, _vw_type='all', _ctrl_index=control)\n    _assert_unitary(vmat)\n    _assert_unitary(wmat)\n    dmat = vmat.conj().T @ um0 @ wmat.conj().T\n    np.testing.assert_allclose(dmat, np.diag(np.diag(dmat)), atol=ATOL, rtol=0)\n    np.testing.assert_allclose(np.abs(np.diag(dmat)), np.ones(block_dim), atol=ATOL, rtol=0)\n    np.testing.assert_allclose(vmat @ dmat @ wmat, um0, atol=ATOL, rtol=0)\n    np.testing.assert_allclose(vmat @ dmat.conj() @ wmat, um1, atol=ATOL, rtol=0)\n    actual_control = block_dim.bit_length() - 1 if control is None else control\n    _assert_implements(circuit, _multiplexer_matrix(um0, um1, actual_control))\n    np.testing.assert_array_equal(um0, original0)\n    np.testing.assert_array_equal(um1, original1)\n\n@pytest.mark.parametrize('vw_type', ['only_w', 'only_v'])\n@pytest.mark.parametrize('opt_a1', [False, True])\ndef test_demultiplex_partial_factors_and_omitted_cnot_s0_20(vw_type, opt_a1):\n    um0, um1 = (_random_unitary(4), _random_unitary(4, seed=43))\n    control = 1\n    circuit, vmat, wmat = _demultiplex(um0, um1, opt_a1=opt_a1, opt_a2=False, _vw_type=vw_type, _ctrl_index=control)\n    _assert_unitary(vmat)\n    _assert_unitary(wmat)\n    dmat = vmat.conj().T @ um0 @ wmat.conj().T\n    np.testing.assert_allclose(dmat, np.diag(np.diag(dmat)), atol=ATOL, rtol=0)\n    rotation = _multiplexer_matrix(dmat, dmat.conj(), control)\n    embedded_v = _multiplexer_matrix(vmat, vmat, control)\n    embedded_w = _multiplexer_matrix(wmat, wmat, control)\n    final_cx = QuantumCircuit(3)\n    final_cx.cx(2, control)\n    cx_matrix = Operator(final_cx).data\n    if vw_type == 'only_w':\n        expected = rotation @ embedded_w\n        if opt_a1:\n            expected = cx_matrix @ expected\n    else:\n        expected = embedded_v @ rotation\n        if opt_a1:\n            expected = expected @ cx_matrix\n    _assert_implements(circuit, expected)\n    assert len(circuit.data) == 2\n\ndef test_demultiplex_rejects_incompatible_dimensions_s0_21():\n    with pytest.raises(ValueError):\n        _demultiplex(np.eye(2), np.eye(4))\n\n@pytest.mark.parametrize('nqubits', [2, 3])\n@pytest.mark.parametrize('kind', ['generic', 'zero', 'constant', 'below', 'boundary', 'above'])\ndef test_get_ucrz_analytic_operator_threshold_and_gray_code_s0_22(nqubits, kind):\n    size = 2 ** (nqubits - 1)\n    constants = {'zero': 0.0, 'constant': 0.42, 'below': _EPS / 4, 'boundary': _EPS, 'above': 2 * _EPS}\n    original = np.array([0.31, -0.72, 1.27, -1.91])[:size] if kind == 'generic' else np.full(size, constants[kind])\n    transformed = np.array([sum(((-1) ** (j & (i ^ i >> 1)).bit_count() * original[j] for j in range(size))) / size for i in range(size)])\n    ideal = np.diag(np.column_stack((np.exp(-0.5j * original), np.exp(0.5j * original))).ravel())\n    final_cx = QuantumCircuit(nqubits)\n    final_cx.cx(nqubits - 1, 0)\n    final_cx_matrix = Operator(final_cx).data\n    for full in (False, True):\n        angles = original.copy()\n        circuit = _get_ucrz(nqubits, angles, _vw_type='all' if full else None)\n        np.testing.assert_allclose(angles, transformed, atol=1e-15, rtol=0)\n        expected = ideal if full else final_cx_matrix @ ideal\n        _assert_implements(circuit, expected, atol=1e-10)\n        expected_angles = transformed[np.abs(transformed) > _EPS]\n        actual_angles = [float(item.operation.params[0]) for item in circuit.data if item.operation.name == 'rz']\n        np.testing.assert_allclose(actual_angles, expected_angles, atol=1e-15, rtol=0)\n        assert circuit.count_ops().get('rz', 0) == len(expected_angles)\n        assert circuit.count_ops().get('cx', 0) == size - 1 + int(full)\n        assert set(circuit.count_ops()) <= {'rz', 'cx'}\n        expected_pairs = [((k & -k).bit_length(), 0) for k in range(1, size)]\n        if full:\n            expected_pairs.append((nqubits - 1, 0))\n        actual_pairs = [tuple((circuit.find_bit(q).index for q in item.qubits)) for item in circuit.data if item.operation.name == 'cx']\n        assert actual_pairs == expected_pairs\n\ndef test_apply_a2_without_deferred_blocks_s0_23():\n    circuit = QuantumCircuit(3)\n    circuit.global_phase = 0.173\n    circuit.h(0)\n    circuit.ry(0.31, 1)\n    circuit.cx(0, 2)\n    circuit.rz(-0.29, 2)\n    expected = Operator(circuit).data.copy()\n    optimized = _apply_a2(circuit)\n    _assert_implements(optimized, expected)\n    assert set(optimized.count_ops()) <= {'u', 'cx'}\n    assert optimized.count_ops().get('cx', 0) == 1\n\n@pytest.mark.parametrize('block_count', [2, 3])\ndef test_apply_a2_absorbs_diagonals_between_deferred_blocks_s0_24(block_count):\n    circuit = QuantumCircuit(3)\n    circuit.global_phase = -0.193\n    for index in range(block_count):\n        block = _matrix_circuit(_random_unitary(4, seed=42 + index), name='qsd2q')\n        circuit.append(block.to_gate(), [0, 1])\n        if index < block_count - 1:\n            circuit.rz(0.23 * (index + 1), 0)\n            circuit.h(2)\n            circuit.cx(1, 2)\n    expected = Operator(circuit).data.copy()\n    optimized = _apply_a2(circuit)\n    _assert_implements(optimized, expected)\n    assert optimized.count_ops().get('qsd2q', 0) == 0\n    flat = _flat_circuit(optimized)\n    _assert_implements(flat, expected)\n    assert all((item.operation.num_qubits <= 2 for item in flat.data))\n    bound = 2 * (block_count - 1) + 3 + (block_count - 1)\n    assert 0 < flat.count_ops().get('cx', 0) <= bound\n    assert flat.count_ops().get('cx', 0) < 3 * block_count + block_count - 1\n\n@pytest.mark.parametrize('nqubits', [1, 2, 3])\ndef test_extract_multiplex_blocks_matches_independent_indexing_s0_25(nqubits):\n    dim = 2 ** nqubits\n    rng = np.random.default_rng(42)\n    matrix = rng.normal(size=(dim, dim)) + 1j * rng.normal(size=(dim, dim))\n    original = matrix.copy()\n    for k in range(nqubits):\n        blocks = _extract_multiplex_blocks(matrix, k)\n        bit = nqubits - 1 - k\n        zeros = [i for i in range(dim) if i >> bit & 1 == 0]\n        ones = [i for i in range(dim) if i >> bit & 1 == 1]\n        index_pairs = [(zeros, zeros), (ones, ones), (zeros, ones), (ones, zeros)]\n        reconstructed = np.zeros_like(matrix)\n        assert len(blocks) == 4\n        for block, (rows, columns) in zip(blocks, index_pairs):\n            expected = matrix[np.ix_(rows, columns)]\n            np.testing.assert_array_equal(block, expected)\n            reconstructed[np.ix_(rows, columns)] = block\n        np.testing.assert_array_equal(reconstructed, matrix)\n    np.testing.assert_array_equal(matrix, original)\n\n@pytest.mark.parametrize('matrix', [np.eye(6), np.ones((4, 3))])\ndef test_extract_multiplex_blocks_rejects_incompatible_shape_s0_26(matrix):\n    with pytest.raises(ValueError):\n        _extract_multiplex_blocks(matrix, 0)\n\n@pytest.mark.parametrize('left,right,atol,expected', [(0.0, 0.0, 1e-12, True), (5e-13, -5e-13j, 1e-12, True), (1e-12, -1e-12j, 1e-12, True), (1.01e-12, 0.0, 1e-12, False), (0.0, 1.01e-12j, 1e-12, False), (1e-08, -1e-08j, 1e-07, True), (1e-08, 0.0, 1e-09, False), (0.0, 0.0, 0.0, True), (0.0, 1e-16, 0.0, False), (np.nan, 0.0, 1e-12, False), (0.0, np.inf, 1e-12, False)])\ndef test_off_diagonals_zero_tolerance_and_both_operands_s0_27(left, right, atol, expected):\n    um01 = np.zeros((4, 4), dtype=complex)\n    um10 = np.zeros((4, 4), dtype=complex)\n    um01[1, 3] = left\n    um10[2, 0] = right\n    assert bool(_off_diagonals_are_zero(um01, um10, atol=atol)) == expected\n\ndef test_off_diagonals_zero_default_tolerance_s0_28():\n    zero = np.zeros((2, 2), dtype=complex)\n    boundary = zero.copy()\n    boundary[0, 1] = 1e-12\n    outside = zero.copy()\n    outside[1, 0] = 2e-12j\n    assert _off_diagonals_are_zero(boundary, zero)\n    assert not _off_diagonals_are_zero(outside, zero)\n    assert not _off_diagonals_are_zero(zero, outside)\n",
+  "base_test_names": [
+    "test_apply_a2_absorbs_diagonals_between_deferred_blocks_s0_24",
+    "test_apply_a2_without_deferred_blocks_s0_23",
+    "test_block_zxz_unitary_factors_and_reconstruction_s0_15",
+    "test_closest_unitary_polar_factor_and_optimal_distance_s0_16",
+    "test_closest_unitary_rank_deficient_projection_s0_17",
+    "test_closest_unitary_rejects_invalid_svd_inputs_s0_18",
+    "test_demultiplex_eigensolver_branches_and_layout_s0_19",
+    "test_demultiplex_partial_factors_and_omitted_cnot_s0_20",
+    "test_demultiplex_rejects_incompatible_dimensions_s0_21",
+    "test_extract_multiplex_blocks_matches_independent_indexing_s0_25",
+    "test_extract_multiplex_blocks_rejects_incompatible_shape_s0_26",
+    "test_get_ucrz_analytic_operator_threshold_and_gray_code_s0_22",
+    "test_off_diagonals_zero_default_tolerance_s0_28",
+    "test_off_diagonals_zero_tolerance_and_both_operands_s0_27",
+    "test_qs_accepts_array_like_and_noncontiguous_inputs_s0_3",
+    "test_qs_accepts_real_array_like_input_s0_4",
+    "test_qs_dense_complex_unitary_preserves_global_phase_and_input_s0_2",
+    "test_qs_detects_multiplexers_on_each_control_s0_11",
+    "test_qs_identity_is_an_empty_exact_circuit_s0_1",
+    "test_qs_optimization_flags_warn_and_reduce_entangling_cost_s0_6",
+    "test_qs_propagates_callback_failure_s0_12",
+    "test_qs_python_general_recursive_branch_s0_10",
+    "test_qs_python_identity_shortcut_does_not_call_decomposers_s0_7",
+    "test_qs_python_small_dimension_dispatch_and_projection_s0_8",
+    "test_qs_python_two_qubit_deferred_synthesis_s0_9",
+    "test_qs_rejects_non_numeric_entries_s0_13",
+    "test_qs_rejects_noncallable_decomposer_s0_14",
+    "test_qs_supported_decomposer_instances_s0_5"
+  ],
+  "accepted_snippets": [
+    "import numpy as np\n\nimport pytest\n\nfrom qiskit.synthesis.unitary.qsd import (\n    CXGate,\n    OneQubitEulerDecomposer,\n    Operator,\n    QuantumCircuit,\n    TwoQubitBasisDecomposer,\n    UnitaryGate,\n    _EPS,\n    _apply_a2,\n    _block_zxz_decomp,\n    _closest_unitary,\n    _demultiplex,\n    _extract_multiplex_blocks,\n    _get_ucrz,\n    _off_diagonals_are_zero,\n    qs_decomposition,\n)\n\npytestmark = pytest.mark.filterwarnings(\n    r\"ignore:.*qs_decomposition.*:DeprecationWarning\"\n)\n\nATOL = 2e-9\n\ndef _random_unitary(dim, seed=42):\n    rng = np.random.default_rng(seed)\n    matrix = rng.normal(size=(dim, dim)) + 1j * rng.normal(size=(dim, dim))\n    q, r = np.linalg.qr(matrix)\n    phases = np.diag(r)\n    return q * (phases / np.abs(phases))[None, :]\n\ndef _assert_unitary(matrix, atol=ATOL):\n    identity = np.eye(matrix.shape[0], dtype=complex)\n    np.testing.assert_allclose(\n        matrix.conj().T @ matrix, identity, atol=atol, rtol=0\n    )\n    np.testing.assert_allclose(\n        matrix @ matrix.conj().T, identity, atol=atol, rtol=0\n    )\n\ndef _assert_implements(circuit, expected, atol=ATOL):\n    assert circuit.num_qubits == expected.shape[0].bit_length() - 1\n    assert circuit.num_clbits == 0\n    actual = Operator(circuit).data\n    # Compare full operators, including global phase.\n    np.testing.assert_allclose(actual, expected, atol=atol, rtol=0)\n    _assert_unitary(actual, atol)\n\ndef _matrix_circuit(matrix, name=None):\n    circuit = QuantumCircuit(matrix.shape[0].bit_length() - 1, name=name)\n    circuit.append(UnitaryGate(matrix), list(range(circuit.num_qubits)))\n    return circuit\n\ndef _flat_circuit(circuit):\n    return circuit.decompose(reps=8)\n\ndef _cx_count(circuit):\n    return _flat_circuit(circuit).count_ops().get(\"cx\", 0)\n\ndef _block_diag(a, b):\n    zero = np.zeros_like(a)\n    return np.block([[a, zero], [zero, b]])\n\ndef _multiplexer_matrix(um0, um1, control):\n    \"\"\"Independent oracle using little-endian computational-basis indices.\"\"\"\n    dim = 2 * um0.shape[0]\n    result = np.zeros((dim, dim), dtype=complex)\n    for bit, block in enumerate((um0, um1)):\n        indices = [i for i in range(dim) if ((i >> control) & 1) == bit]\n        result[np.ix_(indices, indices)] = block\n    return result\n\n@pytest.mark.parametrize(\"nqubits\", [1, 2, 3])\ndef test_qs_identity_is_an_empty_exact_circuit(nqubits):\n    matrix = np.eye(2**nqubits, dtype=complex)\n    circuit = qs_decomposition(matrix)\n\n    _assert_implements(circuit, matrix)\n    assert len(circuit.data) == 0\n    assert float(circuit.global_phase) == pytest.approx(0, abs=1e-14)\n\n@pytest.mark.parametrize(\"nqubits\", [1, 2, 3])\ndef test_qs_dense_complex_unitary_preserves_global_phase_and_input(nqubits):\n    matrix = np.exp(0.371j) * _random_unitary(2**nqubits)\n    original = matrix.copy()\n\n    circuit = qs_decomposition(matrix)\n\n    _assert_implements(circuit, matrix)\n    np.testing.assert_array_equal(matrix, original)\n    flat = _flat_circuit(circuit)\n    _assert_implements(flat, matrix)\n    assert all(item.operation.num_qubits <= 2 for item in flat.data)\n    assert all(item.operation.num_clbits == 0 for item in flat.data)\n    cx_count = flat.count_ops().get(\"cx\", 0)\n    if nqubits == 1:\n        assert cx_count == 0\n    elif nqubits == 2:\n        assert cx_count == 3\n    else:\n        assert 0 < cx_count <= 24\n\n@pytest.mark.parametrize(\"representation\", [\"list\", \"tuple\", \"fortran\", \"strided\"])\ndef test_qs_accepts_array_like_and_noncontiguous_inputs(representation):\n    expected = _random_unitary(4)\n    if representation == \"list\":\n        supplied = expected.tolist()\n    elif representation == \"tuple\":\n        supplied = tuple(tuple(row) for row in expected)\n    elif representation == \"fortran\":\n        supplied = np.asfortranarray(expected)\n        assert supplied.flags.f_contiguous\n    else:\n        storage = np.zeros((8, 8), dtype=complex)\n        storage[::2, ::2] = expected\n        supplied = storage[::2, ::2]\n        assert not supplied.flags.c_contiguous\n\n    _assert_implements(qs_decomposition(supplied), expected)\n    np.testing.assert_array_equal(np.asarray(supplied), expected)\n\ndef test_qs_accepts_real_array_like_input():\n    expected = np.array([[0, 1], [1, 0]], dtype=complex)\n    _assert_implements(qs_decomposition([[0.0, 1.0], [1.0, 0.0]]), expected)\n\n@pytest.mark.parametrize(\"nqubits\", [1, 2, 3])\ndef test_qs_supported_decomposer_instances(nqubits):\n    matrix = _random_unitary(2**nqubits)\n    circuit = qs_decomposition(\n        matrix,\n        decomposer_1q=OneQubitEulerDecomposer(\"ZYZ\"),\n        decomposer_2q=TwoQubitBasisDecomposer(CXGate(), euler_basis=\"ZYZ\"),\n    )\n\n    _assert_implements(circuit, matrix)\n    if nqubits == 1:\n        assert set(circuit.count_ops()) <= {\"rz\", \"ry\"}\n        assert len(circuit.data) > 0\n    elif nqubits == 2:\n        assert set(circuit.count_ops()) <= {\"rz\", \"ry\", \"cx\"}\n        assert circuit.count_ops().get(\"cx\", 0) == 3\n    else:\n        assert 0 < _cx_count(circuit) <= 24\n\ndef test_qs_optimization_flags_warn_and_reduce_entangling_cost():\n    matrix = _random_unitary(8)\n    counts = {}\n\n    for opt_a1 in (False, True):\n        for opt_a2 in (False, True):\n            with pytest.warns(DeprecationWarning) as captured:\n                circuit = qs_decomposition(\n                    matrix, opt_a1=opt_a1, opt_a2=opt_a2\n                )\n            messages = [str(item.message) for item in captured]\n            assert any(\"opt_a1\" in message for message in messages)\n            assert any(\"opt_a2\" in message for message in messages)\n            _assert_implements(circuit, matrix)\n            counts[opt_a1, opt_a2] = _cx_count(circuit)\n\n    assert 0 < counts[False, False] <= 24\n    assert counts[True, False] <= counts[False, False]\n    assert counts[False, True] <= counts[False, False]\n    assert counts[True, True] <= min(counts[True, False], counts[False, True])\n    assert counts[True, True] < counts[False, False]\n\n@pytest.mark.parametrize(\"nqubits\", [1, 2, 3])\ndef test_qs_python_identity_shortcut_does_not_call_decomposers(nqubits):\n    calls = []\n\n    def forbidden_decomposer(matrix):\n        calls.append(matrix.copy())\n        raise AssertionError(\"Identity synthesis must not invoke a decomposer\")\n\n    with pytest.warns(DeprecationWarning) as captured:\n        circuit = qs_decomposition(\n            np.eye(2**nqubits),\n            decomposer_1q=forbidden_decomposer,\n            decomposer_2q=forbidden_decomposer,\n        )\n\n    messages = [str(item.message) for item in captured]\n    assert len(messages) == 2\n    assert any(\"OneQubitEulerDecomposer\" in message for message in messages)\n    assert any(\"TwoQubitBasisDecomposer\" in message for message in messages)\n    assert calls == []\n    assert len(circuit.data) == 0\n    _assert_implements(circuit, np.eye(2**nqubits))\n\n@pytest.mark.parametrize(\n    \"dim,argument,expected_calls\",\n    [\n        (2, \"decomposer_1q\", 1),\n        (2, \"decomposer_2q\", 0),\n        (4, \"decomposer_1q\", 0),\n        (4, \"decomposer_2q\", 1),\n    ],\n)\ndef test_qs_python_small_dimension_dispatch_and_projection(\n    dim, argument, expected_calls\n):\n    expected = _random_unitary(dim)\n    # The Python two-qubit branch explicitly computes the polar projection.\n    supplied = (\n        expected @ np.diag([0.7, 1.2, 0.9, 1.4])\n        if dim == 4 else expected.copy()\n    )\n    original = supplied.copy()\n    calls = []\n\n    def recording_decomposer(matrix):\n        calls.append(matrix.copy())\n        return _matrix_circuit(matrix)\n\n    with pytest.warns(DeprecationWarning, match=argument):\n        circuit = qs_decomposition(supplied, **{argument: recording_decomposer})\n\n    _assert_implements(circuit, expected)\n    np.testing.assert_array_equal(supplied, original)\n    assert len(calls) == expected_calls\n    for received in calls:\n        np.testing.assert_allclose(received, expected, atol=1e-12, rtol=0)\n        _assert_unitary(received)\n\n@pytest.mark.parametrize(\n    \"opt_a2,depth,deferred\",\n    [(True, 1, True), (True, 0, False), (False, 1, False), (None, 1, False)],\n)\ndef test_qs_python_two_qubit_deferred_synthesis(opt_a2, depth, deferred):\n    matrix = _random_unitary(4)\n\n    def unused_decomposer(_):\n        raise AssertionError(\"The two-qubit branch must not use this callback\")\n\n    circuit = qs_decomposition(\n        matrix, opt_a2=opt_a2, decomposer_1q=unused_decomposer, _depth=depth\n    )\n\n    _assert_implements(circuit, matrix)\n    if deferred:\n        assert circuit.name == \"qsd2q\"\n        assert len(circuit.data) == 1\n        assert circuit.data[0].operation.name == \"unitary\"\n        np.testing.assert_allclose(\n            Operator(circuit.data[0].operation).data,\n            matrix, atol=1e-12, rtol=0,\n        )\n    else:\n        assert circuit.name != \"qsd2q\"\n        assert _cx_count(circuit) == 3\n\n@pytest.mark.parametrize(\"opt_a1\", [False, True])\n@pytest.mark.parametrize(\"opt_a2\", [None, False, True])\ndef test_qs_python_general_recursive_branch(opt_a1, opt_a2):\n    matrix = np.exp(-0.217j) * _random_unitary(8)\n    original = matrix.copy()\n\n    circuit = qs_decomposition(\n        matrix, opt_a1=opt_a1, opt_a2=opt_a2, decomposer_1q=_matrix_circuit\n    )\n\n    _assert_implements(circuit, matrix)\n    np.testing.assert_array_equal(matrix, original)\n    flat = _flat_circuit(circuit)\n    assert all(item.operation.num_qubits <= 2 for item in flat.data)\n    assert 0 < flat.count_ops().get(\"cx\", 0) <= 24\n\n@pytest.mark.parametrize(\"control\", [0, 1, 2])\n@pytest.mark.parametrize(\"opt_a2\", [None, False])\n@pytest.mark.parametrize(\"python_fallback\", [False, True])\ndef test_qs_detects_multiplexers_on_each_control(\n    control, opt_a2, python_fallback\n):\n    um0 = _random_unitary(4)\n    um1 = np.exp(0.29j) * _random_unitary(4, seed=43)\n    matrix = _multiplexer_matrix(um0, um1, control)\n    kwargs = {\"decomposer_1q\": _matrix_circuit} if python_fallback else {}\n\n    circuit = qs_decomposition(matrix, opt_a2=opt_a2, **kwargs)\n\n    _assert_implements(circuit, matrix)\n    assert 0 < _cx_count(circuit) <= 10\n    if python_fallback:\n        assert len(circuit.data) == 3\n        remaining = [q for q in range(3) if q != control]\n        layouts = [\n            [circuit.find_bit(q).index for q in item.qubits]\n            for item in circuit.data\n        ]\n        assert layouts == [remaining, [control] + remaining, remaining]\n\ndef test_qs_propagates_callback_failure():\n    matrix = _random_unitary(2)\n    calls = []\n\n    def failing_decomposer(received):\n        calls.append(received.copy())\n        raise ValueError(\"deliberate decomposer failure\")\n\n    with pytest.warns(DeprecationWarning, match=\"decomposer_1q\"):\n        with pytest.raises(ValueError, match=\"deliberate decomposer failure\"):\n            qs_decomposition(matrix, decomposer_1q=failing_decomposer)\n\n    assert len(calls) == 1\n    np.testing.assert_array_equal(calls[0], matrix)\n\n@pytest.mark.parametrize(\n    \"matrix\",\n    [[[\"not-a-number\", 0], [0, 1]], [[object(), 0], [0, 1]]],\n    ids=[\"nonnumeric-string\", \"nonconvertible-object\"],\n)\ndef test_qs_rejects_non_numeric_entries(matrix):\n    with pytest.raises((TypeError, ValueError)):\n        qs_decomposition(matrix)\n\n@pytest.mark.parametrize(\n    \"dim,argument\", [(2, \"decomposer_1q\"), (4, \"decomposer_2q\")]\n)\ndef test_qs_rejects_noncallable_decomposer(dim, argument):\n    with pytest.raises(TypeError, match=\"not callable\"):\n        qs_decomposition(_random_unitary(dim), **{argument: object()})\n\n@pytest.mark.parametrize(\n    \"dim,kind\",\n    [\n        (2, \"dense\"), (4, \"dense\"), (8, \"dense\"),\n        (4, \"identity\"), (4, \"diagonal\"), (4, \"antidiagonal\"),\n    ],\n)\ndef test_block_zxz_unitary_factors_and_reconstruction(dim, kind):\n    half = dim // 2\n    if kind == \"dense\":\n        matrix = _random_unitary(dim)\n    elif kind == \"identity\":\n        matrix = np.eye(dim, dtype=complex)\n    else:\n        a, b = _random_unitary(half), _random_unitary(half, seed=43)\n        zero = np.zeros_like(a)\n        matrix = (\n            _block_diag(a, b)\n            if kind == \"diagonal\" else np.block([[zero, a], [b, zero]])\n        )\n    original = matrix.copy()\n\n    a1, a2, b, c = _block_zxz_decomp(matrix)\n\n    for factor in (a1, a2, b, c):\n        assert factor.shape == (half, half)\n        _assert_unitary(factor)\n    identity = np.eye(half, dtype=complex)\n    hadamard = np.kron(\n        np.array([[1, 1], [1, -1]], dtype=complex) / np.sqrt(2), identity\n    )\n    reconstructed = (\n        _block_diag(a1, a2) @ hadamard @ _block_diag(identity, b)\n        @ hadamard @ _block_diag(identity, c)\n    )\n    np.testing.assert_allclose(reconstructed, matrix, atol=ATOL, rtol=0)\n    np.testing.assert_array_equal(matrix, original)\n\n@pytest.mark.parametrize(\"dim\", [2, 4, 8])\ndef test_closest_unitary_polar_factor_and_optimal_distance(dim):\n    left, right = _random_unitary(dim), _random_unitary(dim, seed=43)\n    singular_values = np.linspace(0.3, 1.8, dim)\n    matrix = left @ np.diag(singular_values) @ right.conj().T\n    original = matrix.copy()\n\n    projected = _closest_unitary(matrix)\n\n    _assert_unitary(projected, atol=1e-12)\n    np.testing.assert_allclose(\n        projected, left @ right.conj().T, atol=1e-12, rtol=0\n    )\n    np.testing.assert_array_equal(matrix, original)\n    np.testing.assert_allclose(\n        _closest_unitary(projected), projected, atol=1e-12, rtol=0\n    )\n    assert np.linalg.norm(matrix - projected, \"fro\") ** 2 == pytest.approx(\n        np.sum((singular_values - 1) ** 2), abs=1e-12\n    )\n    positive = projected.conj().T @ matrix\n    np.testing.assert_allclose(positive, positive.conj().T, atol=1e-12, rtol=0)\n    np.testing.assert_allclose(\n        np.linalg.eigvalsh(positive), singular_values, atol=1e-12, rtol=0\n    )\n\n@pytest.mark.parametrize(\n    \"singular_values\", [np.zeros(4), np.array([0.0, 0.4, 1.6, 2.0])]\n)\ndef test_closest_unitary_rank_deficient_projection(singular_values):\n    matrix = (\n        _random_unitary(4) @ np.diag(singular_values)\n        @ _random_unitary(4, seed=43).conj().T\n    )\n    projected = _closest_unitary(matrix)\n\n    _assert_unitary(projected, atol=1e-12)\n    # The minimizer is not unique, but the minimum distance is.\n    assert np.linalg.norm(matrix - projected, \"fro\") ** 2 == pytest.approx(\n        np.sum((singular_values - 1) ** 2), abs=1e-12\n    )\n\n@pytest.mark.parametrize(\n    \"matrix\",\n    [\n        np.ones(3),\n        np.array([[np.nan, 0], [0, 1]]),\n        np.array([[np.inf, 0], [0, 1]]),\n    ],\n    ids=[\"one-dimensional\", \"nan\", \"infinity\"],\n)\ndef test_closest_unitary_rejects_invalid_svd_inputs(matrix):\n    with pytest.raises(ValueError):\n        _closest_unitary(matrix)\n\n@pytest.mark.parametrize(\n    \"block_dim,control\", [(2, 0), (2, 1), (4, 0), (4, 1), (4, 2), (4, None)]\n)\n@pytest.mark.parametrize(\"hermitian_product\", [False, True])\ndef test_demultiplex_eigensolver_branches_and_layout(\n    block_dim, control, hermitian_product\n):\n    um1 = _random_unitary(block_dim, seed=43)\n    if hermitian_product:\n        eigenvectors = _random_unitary(block_dim)\n        reflection = (\n            eigenvectors @ np.diag([-1, 1] * (block_dim // 2))\n            @ eigenvectors.conj().T\n        )\n        um0 = reflection @ um1\n    else:\n        um0 = _random_unitary(block_dim)\n    product = um0 @ um1.conj().T\n    assert bool(np.allclose(product, product.conj().T)) == hermitian_product\n    original0, original1 = um0.copy(), um1.copy()\n\n    circuit, vmat, wmat = _demultiplex(\n        um0, um1, opt_a1=True, opt_a2=False,\n        _vw_type=\"all\", _ctrl_index=control,\n    )\n\n    _assert_unitary(vmat)\n    _assert_unitary(wmat)\n    dmat = vmat.conj().T @ um0 @ wmat.conj().T\n    np.testing.assert_allclose(dmat, np.diag(np.diag(dmat)), atol=ATOL, rtol=0)\n    np.testing.assert_allclose(\n        np.abs(np.diag(dmat)), np.ones(block_dim), atol=ATOL, rtol=0\n    )\n    np.testing.assert_allclose(vmat @ dmat @ wmat, um0, atol=ATOL, rtol=0)\n    np.testing.assert_allclose(\n        vmat @ dmat.conj() @ wmat, um1, atol=ATOL, rtol=0\n    )\n    actual_control = block_dim.bit_length() - 1 if control is None else control\n    _assert_implements(\n        circuit, _multiplexer_matrix(um0, um1, actual_control)\n    )\n    np.testing.assert_array_equal(um0, original0)\n    np.testing.assert_array_equal(um1, original1)\n\n@pytest.mark.parametrize(\"vw_type\", [\"only_w\", \"only_v\"])\n@pytest.mark.parametrize(\"opt_a1\", [False, True])\ndef test_demultiplex_partial_factors_and_omitted_cnot(vw_type, opt_a1):\n    um0, um1 = _random_unitary(4), _random_unitary(4, seed=43)\n    control = 1\n    circuit, vmat, wmat = _demultiplex(\n        um0, um1, opt_a1=opt_a1, opt_a2=False,\n        _vw_type=vw_type, _ctrl_index=control,\n    )\n\n    _assert_unitary(vmat)\n    _assert_unitary(wmat)\n    dmat = vmat.conj().T @ um0 @ wmat.conj().T\n    np.testing.assert_allclose(dmat, np.diag(np.diag(dmat)), atol=ATOL, rtol=0)\n    rotation = _multiplexer_matrix(dmat, dmat.conj(), control)\n    embedded_v = _multiplexer_matrix(vmat, vmat, control)\n    embedded_w = _multiplexer_matrix(wmat, wmat, control)\n    final_cx = QuantumCircuit(3)\n    final_cx.cx(2, control)\n    cx_matrix = Operator(final_cx).data\n\n    if vw_type == \"only_w\":\n        expected = rotation @ embedded_w\n        if opt_a1:\n            expected = cx_matrix @ expected\n    else:\n        expected = embedded_v @ rotation\n        if opt_a1:\n            expected = expected @ cx_matrix\n\n    _assert_implements(circuit, expected)\n    assert len(circuit.data) == 2\n\ndef test_demultiplex_rejects_incompatible_dimensions():\n    with pytest.raises(ValueError):\n        _demultiplex(np.eye(2), np.eye(4))\n\n@pytest.mark.parametrize(\"nqubits\", [2, 3])\n@pytest.mark.parametrize(\n    \"kind\", [\"generic\", \"zero\", \"constant\", \"below\", \"boundary\", \"above\"]\n)\ndef test_get_ucrz_analytic_operator_threshold_and_gray_code(nqubits, kind):\n    size = 2 ** (nqubits - 1)\n    constants = {\n        \"zero\": 0.0, \"constant\": 0.42, \"below\": _EPS / 4,\n        \"boundary\": _EPS, \"above\": 2 * _EPS,\n    }\n    original = (\n        np.array([0.31, -0.72, 1.27, -1.91])[:size]\n        if kind == \"generic\" else np.full(size, constants[kind])\n    )\n    # Independent Walsh transform, with rows ordered by Gray code.\n    transformed = np.array([\n        sum(\n            (-1) ** ((j & (i ^ (i >> 1))).bit_count()) * original[j]\n            for j in range(size)\n        ) / size\n        for i in range(size)\n    ])\n    ideal = np.diag(\n        np.column_stack(\n            (np.exp(-0.5j * original), np.exp(0.5j * original))\n        ).ravel()\n    )\n    final_cx = QuantumCircuit(nqubits)\n    final_cx.cx(nqubits - 1, 0)\n    final_cx_matrix = Operator(final_cx).data\n\n    for full in (False, True):\n        angles = original.copy()\n        circuit = _get_ucrz(\n            nqubits, angles, _vw_type=\"all\" if full else None\n        )\n        np.testing.assert_allclose(angles, transformed, atol=1e-15, rtol=0)\n        expected = ideal if full else final_cx_matrix @ ideal\n        # A skipped rotation at _EPS contributes at most _EPS / 2 here.\n        _assert_implements(circuit, expected, atol=1e-10)\n\n        expected_angles = transformed[np.abs(transformed) > _EPS]\n        actual_angles = [\n            float(item.operation.params[0])\n            for item in circuit.data if item.operation.name == \"rz\"\n        ]\n        np.testing.assert_allclose(\n            actual_angles, expected_angles, atol=1e-15, rtol=0\n        )\n        assert circuit.count_ops().get(\"rz\", 0) == len(expected_angles)\n        assert circuit.count_ops().get(\"cx\", 0) == size - 1 + int(full)\n        assert set(circuit.count_ops()) <= {\"rz\", \"cx\"}\n\n        expected_pairs = [\n            ((k & -k).bit_length(), 0) for k in range(1, size)\n        ]\n        if full:\n            expected_pairs.append((nqubits - 1, 0))\n        actual_pairs = [\n            tuple(circuit.find_bit(q).index for q in item.qubits)\n            for item in circuit.data if item.operation.name == \"cx\"\n        ]\n        assert actual_pairs == expected_pairs\n\ndef test_apply_a2_without_deferred_blocks():\n    circuit = QuantumCircuit(3)\n    circuit.global_phase = 0.173\n    circuit.h(0)\n    circuit.ry(0.31, 1)\n    circuit.cx(0, 2)\n    circuit.rz(-0.29, 2)\n    expected = Operator(circuit).data.copy()\n\n    optimized = _apply_a2(circuit)\n\n    _assert_implements(optimized, expected)\n    assert set(optimized.count_ops()) <= {\"u\", \"cx\"}\n    assert optimized.count_ops().get(\"cx\", 0) == 1\n\n@pytest.mark.parametrize(\"block_count\", [2, 3])\ndef test_apply_a2_absorbs_diagonals_between_deferred_blocks(block_count):\n    circuit = QuantumCircuit(3)\n    circuit.global_phase = -0.193\n    for index in range(block_count):\n        block = _matrix_circuit(\n            _random_unitary(4, seed=42 + index), name=\"qsd2q\"\n        )\n        circuit.append(block.to_gate(), [0, 1])\n        if index < block_count - 1:\n            # These operations commute with every diagonal on qubits 0 and 1.\n            circuit.rz(0.23 * (index + 1), 0)\n            circuit.h(2)\n            circuit.cx(1, 2)\n    expected = Operator(circuit).data.copy()\n\n    optimized = _apply_a2(circuit)\n\n    _assert_implements(optimized, expected)\n    assert optimized.count_ops().get(\"qsd2q\", 0) == 0\n    flat = _flat_circuit(optimized)\n    _assert_implements(flat, expected)\n    assert all(item.operation.num_qubits <= 2 for item in flat.data)\n\n    # At most two CXs per nonfinal block, three for the final block,\n    # plus the explicitly inserted CXs between blocks.\n    bound = 2 * (block_count - 1) + 3 + (block_count - 1)\n    assert 0 < flat.count_ops().get(\"cx\", 0) <= bound\n    assert flat.count_ops().get(\"cx\", 0) < 3 * block_count + block_count - 1\n\n@pytest.mark.parametrize(\"nqubits\", [1, 2, 3])\ndef test_extract_multiplex_blocks_matches_independent_indexing(nqubits):\n    dim = 2**nqubits\n    rng = np.random.default_rng(42)\n    matrix = rng.normal(size=(dim, dim)) + 1j * rng.normal(size=(dim, dim))\n    original = matrix.copy()\n\n    for k in range(nqubits):\n        blocks = _extract_multiplex_blocks(matrix, k)\n        bit = nqubits - 1 - k\n        zeros = [i for i in range(dim) if ((i >> bit) & 1) == 0]\n        ones = [i for i in range(dim) if ((i >> bit) & 1) == 1]\n        index_pairs = [\n            (zeros, zeros), (ones, ones), (zeros, ones), (ones, zeros)\n        ]\n        reconstructed = np.zeros_like(matrix)\n        assert len(blocks) == 4\n        for block, (rows, columns) in zip(blocks, index_pairs):\n            expected = matrix[np.ix_(rows, columns)]\n            np.testing.assert_array_equal(block, expected)\n            reconstructed[np.ix_(rows, columns)] = block\n        np.testing.assert_array_equal(reconstructed, matrix)\n\n    np.testing.assert_array_equal(matrix, original)\n\n@pytest.mark.parametrize(\"matrix\", [np.eye(6), np.ones((4, 3))])\ndef test_extract_multiplex_blocks_rejects_incompatible_shape(matrix):\n    with pytest.raises(ValueError):\n        _extract_multiplex_blocks(matrix, 0)\n\n@pytest.mark.parametrize(\n    \"left,right,atol,expected\",\n    [\n        (0.0, 0.0, 1e-12, True),\n        (0.5e-12, -0.5e-12j, 1e-12, True),\n        (1e-12, -1e-12j, 1e-12, True),\n        (1.01e-12, 0.0, 1e-12, False),\n        (0.0, 1.01e-12j, 1e-12, False),\n        (1e-8, -1e-8j, 1e-7, True),\n        (1e-8, 0.0, 1e-9, False),\n        (0.0, 0.0, 0.0, True),\n        (0.0, 1e-16, 0.0, False),\n        (np.nan, 0.0, 1e-12, False),\n        (0.0, np.inf, 1e-12, False),\n    ],\n)\ndef test_off_diagonals_zero_tolerance_and_both_operands(\n    left, right, atol, expected\n):\n    um01 = np.zeros((4, 4), dtype=complex)\n    um10 = np.zeros((4, 4), dtype=complex)\n    um01[1, 3] = left\n    um10[2, 0] = right\n\n    assert bool(_off_diagonals_are_zero(um01, um10, atol=atol)) == expected\n\ndef test_off_diagonals_zero_default_tolerance():\n    zero = np.zeros((2, 2), dtype=complex)\n    boundary = zero.copy()\n    boundary[0, 1] = 1e-12\n    outside = zero.copy()\n    outside[1, 0] = 2e-12j\n\n    assert _off_diagonals_are_zero(boundary, zero)\n    assert not _off_diagonals_are_zero(outside, zero)\n    assert not _off_diagonals_are_zero(zero, outside)"
+  ],
+  "covered_lines": [
+    17,
+    18,
+    19,
+    20,
+    21,
+    23,
+    24,
+    25,
+    26,
+    30,
+    31,
+    32,
+    33,
+    34,
+    36,
+    38,
+    53,
+    137,
+    141,
+    142,
+    150,
+    153,
+    154,
+    155,
+    156,
+    157,
+    158,
+    159,
+    160,
+    165,
+    166,
+    167,
+    168,
+    170,
+    171,
+    173,
+    174,
+    175,
+    176,
+    177,
+    179,
+    180,
+    181,
+    183,
+    184,
+    185,
+    186,
+    187,
+    189,
+    191,
+    192,
+    193,
+    194,
+    196,
+    197,
+    199,
+    200,
+    201,
+    202,
+    203,
+    204,
+    205,
+    207,
+    208,
+    217,
+    218,
+    221,
+    222,
+    224,
+    228,
+    234,
+    236,
+    237,
+    238,
+    240,
+    241,
+    246,
+    247,
+    248,
+    249,
+    250,
+    251,
+    253,
+    254,
+    255,
+    258,
+    260,
+    261,
+    263,
+    264,
+    265,
+    266,
+    268,
+    269,
+    270,
+    271,
+    272,
+    273,
+    274,
+    275,
+    276,
+    277,
+    278,
+    279,
+    280,
+    281,
+    282,
+    283,
+    284,
+    285,
+    288,
+    291,
+    292,
+    293,
+    296,
+    339,
+    340,
+    341,
+    342,
+    343,
+    345,
+    346,
+    347,
+    349,
+    350,
+    351,
+    352,
+    353,
+    355,
+    359,
+    360,
+    363,
+    367,
+    368,
+    369,
+    370,
+    371,
+    373,
+    374,
+    378,
+    379,
+    382,
+    384,
+    387,
+    390,
+    391,
+    392,
+    394,
+    395,
+    396,
+    397,
+    398,
+    399,
+    400,
+    401,
+    402,
+    403,
+    404,
+    406,
+    409,
+    414,
+    416,
+    417,
+    418,
+    419,
+    421,
+    422,
+    423,
+    424,
+    425,
+    426,
+    431,
+    432,
+    434,
+    435,
+    436,
+    437,
+    439,
+    440,
+    441,
+    442,
+    443,
+    444,
+    445,
+    446,
+    449,
+    466,
+    467,
+    468,
+    470,
+    473,
+    474,
+    475,
+    478,
+    480,
+    482,
+    484,
+    485,
+    486,
+    489,
+    501
+  ],
+  "fp_cache": {
+    "qs_decomposition": [
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "ndarray(shape=(2, 2), norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=2+0j)"
+          }
+        ],
+        "return": {
+          "type": "QuantumCircuit",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "is_diagonal": true,
+          "summary": "QuantumCircuit(n_q=1, n_c=0, depth=0, ops={})"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "ndarray(shape=(4, 4), norm=2, imag_ratio=0, herm=True, sym=True, unit=True, tr=4+0j)"
+          }
+        ],
+        "return": {
+          "type": "QuantumCircuit",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 2,
+          "imag_ratio": 0.0,
+          "is_diagonal": true,
+          "summary": "QuantumCircuit(n_q=2, n_c=0, depth=0, ops={})"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 8,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "ndarray(shape=(8, 8), norm=2.828, imag_ratio=0, herm=True, sym=True, unit=True, tr=8+0j)"
+          }
+        ],
+        "return": {
+          "type": "QuantumCircuit",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "is_diagonal": true,
+          "summary": "QuantumCircuit(n_q=3, n_c=0, depth=0, ops={})"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.713404,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(2, 2), norm=1.414, imag_ratio=0.713, herm=False, sym=False, unit=True, tr=1.265-0.3204j)"
+          }
+        ],
+        "return": {
+          "type": "QuantumCircuit",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 1,
+          "imag_ratio": 0.0,
+          "is_diagonal": true,
+          "summary": "QuantumCircuit(n_q=1, n_c=0, depth=1, ops={'u': 1})"
+        }
+      }
+    ],
+    "_closest_unitary": [
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.735803,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": false,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(4, 4), norm=2.168, imag_ratio=0.736, herm=False, sym=False, unit=False, tr=0.2212-0.02037j)"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": true,
+          "is_complex_space": true,
+          "dim": 4,
+          "imag_ratio": 0.694322,
+          "is_hermitian": false,
+          "is_symmetric": false,
+          "is_unitary": true,
+          "is_diagonal": false,
+          "purity": null,
+          "summary": "ndarray(shape=(4, 4), norm=2, imag_ratio=0.694, herm=False, sym=False, unit=True, tr=0.3074+0.1645j)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.735803,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": false,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(4, 4), norm=2.168, imag_ratio=0.736, herm=False, sym=False, unit=False, tr=0.2212-0.02037j)"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": true,
+          "is_complex_space": true,
+          "dim": 4,
+          "imag_ratio": 0.694322,
+          "is_hermitian": false,
+          "is_symmetric": false,
+          "is_unitary": true,
+          "is_diagonal": false,
+          "purity": null,
+          "summary": "ndarray(shape=(4, 4), norm=2, imag_ratio=0.694, herm=False, sym=False, unit=True, tr=0.3074+0.1645j)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.694322,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(4, 4), norm=2, imag_ratio=0.694, herm=False, sym=False, unit=True, tr=0.3074+0.1645j)"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": true,
+          "is_complex_space": true,
+          "dim": 4,
+          "imag_ratio": 0.694322,
+          "is_hermitian": false,
+          "is_symmetric": false,
+          "is_unitary": true,
+          "is_diagonal": false,
+          "purity": null,
+          "summary": "ndarray(shape=(4, 4), norm=2, imag_ratio=0.694, herm=False, sym=False, unit=True, tr=0.3074+0.1645j)"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.694322,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(4, 4), norm=2, imag_ratio=0.694, herm=False, sym=False, unit=True, tr=0.3074+0.1645j)"
+          }
+        ],
+        "return": {
+          "type": "ndarray",
+          "is_matrix_like": true,
+          "is_complex_space": true,
+          "dim": 4,
+          "imag_ratio": 0.694322,
+          "is_hermitian": false,
+          "is_symmetric": false,
+          "is_unitary": true,
+          "is_diagonal": false,
+          "purity": null,
+          "summary": "ndarray(shape=(4, 4), norm=2, imag_ratio=0.694, herm=False, sym=False, unit=True, tr=0.3074+0.1645j)"
+        }
+      }
+    ],
+    "_extract_multiplex_blocks": [
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 8,
+            "imag_ratio": 0.674786,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(8, 8), norm=2.828, imag_ratio=0.675, herm=False, sym=False, unit=True, tr=0.2522-0.7727j)"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 4,
+          "imag_ratio": 0.748018,
+          "summary": "tuple(len=4, [ndarray(shape=(4, 4), norm=1.43, imag_ratio=0.679, herm=False, sym=False, unit=False, tr=-0.001659-0.04305j), ndarray(shape=(4, 4), norm=1.43, ima"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 8,
+            "imag_ratio": 0.674786,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(8, 8), norm=2.828, imag_ratio=0.675, herm=False, sym=False, unit=True, tr=0.2522-0.7727j)"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "1"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 4,
+          "imag_ratio": 0.752842,
+          "summary": "tuple(len=4, [ndarray(shape=(4, 4), norm=1.363, imag_ratio=0.753, herm=False, sym=False, unit=False, tr=-0.1183-0.1629j), ndarray(shape=(4, 4), norm=1.363, imag"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 8,
+            "imag_ratio": 0.674786,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(8, 8), norm=2.828, imag_ratio=0.675, herm=False, sym=False, unit=True, tr=0.2522-0.7727j)"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "2"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 4,
+          "imag_ratio": 0.728065,
+          "summary": "tuple(len=4, [ndarray(shape=(4, 4), norm=1.307, imag_ratio=0.638, herm=False, sym=False, unit=False, tr=0.2849-0.2063j), ndarray(shape=(4, 4), norm=1.307, imag_"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 8,
+            "imag_ratio": 0.674786,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(8, 8), norm=2.828, imag_ratio=0.675, herm=False, sym=False, unit=True, tr=0.2522-0.7727j)"
+          },
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "0"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 4,
+          "imag_ratio": 0.748018,
+          "summary": "tuple(len=4, [ndarray(shape=(4, 4), norm=1.43, imag_ratio=0.679, herm=False, sym=False, unit=False, tr=-0.001659-0.04305j), ndarray(shape=(4, 4), norm=1.43, ima"
+        }
+      }
+    ],
+    "_off_diagonals_are_zero": [
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.585177,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": false,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(4, 4), norm=1.399, imag_ratio=0.585, herm=False, sym=False, unit=False, tr=0.5074-0.1505j)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.748018,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": false,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(4, 4), norm=1.399, imag_ratio=0.748, herm=False, sym=False, unit=False, tr=0.2163-0.3387j)"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "False"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.579801,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": false,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(4, 4), norm=1.464, imag_ratio=0.58, herm=False, sym=False, unit=False, tr=0.1321-0.1734j)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.706934,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": false,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(4, 4), norm=1.464, imag_ratio=0.707, herm=False, sym=False, unit=False, tr=-0.5317+0.6396j)"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "False"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.660588,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": false,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(4, 4), norm=1.514, imag_ratio=0.661, herm=False, sym=False, unit=False, tr=-0.6058+0.9602j)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.674447,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": false,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(4, 4), norm=1.514, imag_ratio=0.674, herm=False, sym=False, unit=False, tr=0.7483-0.244j)"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "False"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.585177,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": false,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(4, 4), norm=1.399, imag_ratio=0.585, herm=False, sym=False, unit=False, tr=0.5074-0.1505j)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.748018,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": false,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(4, 4), norm=1.399, imag_ratio=0.748, herm=False, sym=False, unit=False, tr=0.2163-0.3387j)"
+          }
+        ],
+        "return": {
+          "type": "bool",
+          "is_matrix_like": false,
+          "is_complex_space": false,
+          "dim": 0,
+          "imag_ratio": 0.0,
+          "summary": "False"
+        }
+      }
+    ],
+    "_block_zxz_decomp": [
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 8,
+            "imag_ratio": 0.674786,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(8, 8), norm=2.828, imag_ratio=0.675, herm=False, sym=False, unit=True, tr=0.2522-0.7727j)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 4,
+          "imag_ratio": 0.831117,
+          "summary": "tuple(len=4, [ndarray(shape=(4, 4), norm=2, imag_ratio=0.722, herm=False, sym=False, unit=True, tr=0.2752-0.1116j), ndarray(shape=(4, 4), norm=2, imag_ratio=0.6"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 8,
+            "imag_ratio": 0.674786,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(8, 8), norm=2.828, imag_ratio=0.675, herm=False, sym=False, unit=True, tr=0.2522-0.7727j)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 4,
+          "imag_ratio": 0.831117,
+          "summary": "tuple(len=4, [ndarray(shape=(4, 4), norm=2, imag_ratio=0.722, herm=False, sym=False, unit=True, tr=0.2752-0.1116j), ndarray(shape=(4, 4), norm=2, imag_ratio=0.6"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 8,
+            "imag_ratio": 0.674786,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(8, 8), norm=2.828, imag_ratio=0.675, herm=False, sym=False, unit=True, tr=0.2522-0.7727j)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 4,
+          "imag_ratio": 0.831117,
+          "summary": "tuple(len=4, [ndarray(shape=(4, 4), norm=2, imag_ratio=0.722, herm=False, sym=False, unit=True, tr=0.2752-0.1116j), ndarray(shape=(4, 4), norm=2, imag_ratio=0.6"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 8,
+            "imag_ratio": 0.674786,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(8, 8), norm=2.828, imag_ratio=0.675, herm=False, sym=False, unit=True, tr=0.2522-0.7727j)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 4,
+          "imag_ratio": 0.831117,
+          "summary": "tuple(len=4, [ndarray(shape=(4, 4), norm=2, imag_ratio=0.722, herm=False, sym=False, unit=True, tr=0.2752-0.1116j), ndarray(shape=(4, 4), norm=2, imag_ratio=0.6"
+        }
+      }
+    ],
+    "_get_ucrz": [
+      {
+        "args": [
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "3"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 4,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(4,), norm=1.787, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "QuantumCircuit",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "is_diagonal": false,
+          "summary": "QuantumCircuit(n_q=3, n_c=0, depth=8, ops={'rz': 4, 'cx': 4})"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "3"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 4,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(4,), norm=1.854, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "QuantumCircuit",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "is_diagonal": false,
+          "summary": "QuantumCircuit(n_q=3, n_c=0, depth=8, ops={'rz': 4, 'cx': 4})"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "3"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 4,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(4,), norm=1.785, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "QuantumCircuit",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "is_diagonal": false,
+          "summary": "QuantumCircuit(n_q=3, n_c=0, depth=8, ops={'rz': 4, 'cx': 4})"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "int",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "3"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 4,
+            "imag_ratio": 0.0,
+            "is_hermitian": null,
+            "is_symmetric": null,
+            "is_unitary": null,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(4,), norm=1.787, imag_ratio=0)"
+          }
+        ],
+        "return": {
+          "type": "QuantumCircuit",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "is_diagonal": false,
+          "summary": "QuantumCircuit(n_q=3, n_c=0, depth=7, ops={'rz': 4, 'cx': 3})"
+        }
+      }
+    ],
+    "_demultiplex": [
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": false,
+            "dim": 4,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "ndarray(shape=(4, 4), norm=2, imag_ratio=0, herm=True, sym=True, unit=True, tr=4+0j)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.683306,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(4, 4), norm=2, imag_ratio=0.683, herm=False, sym=False, unit=True, tr=0.0315+0.5631j)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.828405,
+          "summary": "tuple(len=3, [QuantumCircuit(n_q=3, n_c=0, depth=2, ops={'circuit-336': 1, 'circuit-339': 1}), ndarray(shape=(4, 4), norm=2, imag_ratio=0.702, herm=False, sym=F"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.722185,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(4, 4), norm=2, imag_ratio=0.722, herm=False, sym=False, unit=True, tr=0.2752-0.1116j)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.608814,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(4, 4), norm=2, imag_ratio=0.609, herm=False, sym=False, unit=True, tr=0.4774-0.4105j)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.69979,
+          "summary": "tuple(len=3, [QuantumCircuit(n_q=3, n_c=0, depth=2, ops={'circuit-343': 1, 'circuit-346': 1}), ndarray(shape=(4, 4), norm=2, imag_ratio=0.604, herm=False, sym=F"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.746815,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(4, 4), norm=2, imag_ratio=0.747, herm=False, sym=False, unit=True, tr=0.8763+0.7129j)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.662216,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(4, 4), norm=2, imag_ratio=0.662, herm=False, sym=False, unit=True, tr=0.9253-0.2964j)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.767146,
+          "summary": "tuple(len=3, [QuantumCircuit(n_q=3, n_c=0, depth=3, ops={'circuit-350': 1, 'circuit-353': 1, 'circuit-356': 1}), ndarray(shape=(4, 4), norm=2, imag_ratio=0.767,"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": false,
+            "dim": 4,
+            "imag_ratio": 0.0,
+            "is_hermitian": true,
+            "is_symmetric": true,
+            "is_unitary": true,
+            "is_diagonal": true,
+            "purity": null,
+            "summary": "ndarray(shape=(4, 4), norm=2, imag_ratio=0, herm=True, sym=True, unit=True, tr=4+0j)"
+          },
+          {
+            "type": "ndarray",
+            "is_matrix_like": true,
+            "is_complex_space": true,
+            "dim": 4,
+            "imag_ratio": 0.683306,
+            "is_hermitian": false,
+            "is_symmetric": false,
+            "is_unitary": true,
+            "is_diagonal": false,
+            "purity": null,
+            "summary": "ndarray(shape=(4, 4), norm=2, imag_ratio=0.683, herm=False, sym=False, unit=True, tr=0.0315+0.5631j)"
+          }
+        ],
+        "return": {
+          "type": "tuple",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.828405,
+          "summary": "tuple(len=3, [QuantumCircuit(n_q=3, n_c=0, depth=2, ops={'circuit-371': 1, 'circuit-374': 1}), ndarray(shape=(4, 4), norm=2, imag_ratio=0.702, herm=False, sym=F"
+        }
+      }
+    ],
+    "_apply_a2": [
+      {
+        "args": [
+          {
+            "type": "QuantumCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "is_diagonal": false,
+            "summary": "QuantumCircuit(n_q=3, n_c=0, depth=5, ops={'h': 2, 'circuit-335': 1, 'circuit-349': 1, 'circuit-342': 1})"
+          }
+        ],
+        "return": {
+          "type": "QuantumCircuit",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "is_diagonal": false,
+          "summary": "QuantumCircuit(n_q=3, n_c=0, depth=49, ops={'u': 46, 'cx': 24})"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "QuantumCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "is_diagonal": false,
+            "summary": "QuantumCircuit(n_q=3, n_c=0, depth=5, ops={'h': 2, 'circuit-370': 1, 'circuit-384': 1, 'circuit-377': 1})"
+          }
+        ],
+        "return": {
+          "type": "QuantumCircuit",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "is_diagonal": false,
+          "summary": "QuantumCircuit(n_q=3, n_c=0, depth=45, ops={'u': 46, 'cx': 22})"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "QuantumCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "is_diagonal": false,
+            "summary": "QuantumCircuit(n_q=3, n_c=0, depth=5, ops={'h': 2, 'circuit-521': 1, 'circuit-535': 1, 'circuit-528': 1})"
+          }
+        ],
+        "return": {
+          "type": "QuantumCircuit",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "is_diagonal": false,
+          "summary": "QuantumCircuit(n_q=3, n_c=0, depth=49, ops={'u': 46, 'cx': 24})"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "QuantumCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "is_diagonal": false,
+            "summary": "QuantumCircuit(n_q=3, n_c=0, depth=5, ops={'h': 2, 'circuit-556': 1, 'circuit-570': 1, 'circuit-563': 1})"
+          }
+        ],
+        "return": {
+          "type": "QuantumCircuit",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "is_diagonal": false,
+          "summary": "QuantumCircuit(n_q=3, n_c=0, depth=45, ops={'u': 46, 'cx': 22})"
+        }
+      },
+      {
+        "args": [
+          {
+            "type": "QuantumCircuit",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "is_diagonal": false,
+            "summary": "QuantumCircuit(n_q=3, n_c=0, depth=2, ops={'h': 1, 'qsd2q': 1, 'rz': 1})"
+          }
+        ],
+        "return": {
+          "type": "QuantumCircuit",
+          "is_matrix_like": false,
+          "is_complex_space": true,
+          "dim": 3,
+          "imag_ratio": 0.0,
+          "is_diagonal": false,
+          "summary": "QuantumCircuit(n_q=3, n_c=0, depth=2, ops={'u': 2, 'qsd2q': 1})"
+        }
+      }
+    ]
+  },
+  "exc_cache": {
+    "qs_decomposition": [
+      {
+        "exc_type": "ValueError",
+        "msg": "deliberate decomposer failure",
+        "args": [
+          "ndarray(shape=(2, 2), norm=1.414, imag_ratio=0.709, herm=False, sym=False, unit=True, tr=1.062-0.7571j)"
+        ]
+      },
+      {
+        "exc_type": "ValueError",
+        "msg": "complex() arg is a malformed string",
+        "args": [
+          "list(len=2, [list(len=2, ['not-a-number', 0]), list(len=2, [0, 1])])"
+        ]
+      }
+    ],
+    "_closest_unitary": [
+      {
+        "exc_type": "ValueError",
+        "msg": "Expected at least ndim=2, got a1.ndim=1",
+        "args": [
+          "ndarray(shape=(3,), norm=1.732, imag_ratio=0)"
+        ]
+      },
+      {
+        "exc_type": "ValueError",
+        "msg": "array must not contain infs or NaNs",
+        "args": [
+          "ndarray(shape=(2, 2), norm=nan, imag_ratio=0, herm=False, sym=False, unit=False, tr=nan+0j)"
+        ]
+      }
+    ],
+    "_demultiplex": [
+      {
+        "exc_type": "ValueError",
+        "msg": "matmul: Input operand 1 has a mismatch in its core dimension 0, with gufunc signature (n?,k),(k,m?)->(n?,m?) (size 4 is different from 2)",
+        "args": [
+          "ndarray(shape=(2, 2), norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=2+0j)",
+          "ndarray(shape=(4, 4), norm=2, imag_ratio=0, herm=True, sym=True, unit=True, tr=4+0j)"
+        ]
+      }
+    ],
+    "_extract_multiplex_blocks": [
+      {
+        "exc_type": "ValueError",
+        "msg": "cannot reshape array of size 36 into shape (2,2,2,2)",
+        "args": [
+          "ndarray(shape=(6, 6), norm=2.449, imag_ratio=0, herm=True, sym=True, unit=True, tr=6+0j)",
+          "0"
+        ]
+      },
+      {
+        "exc_type": "ValueError",
+        "msg": "cannot reshape array of size 12 into shape (2,2,2,2)",
+        "args": [
+          "ndarray(shape=(4, 3), norm=3.464, imag_ratio=0)",
+          "0"
+        ]
+      }
+    ]
+  },
+  "base_meta": {
+    "profile": "gpt_astra",
+    "family": "GPT",
+    "protocol": "responses",
+    "endpoint_url": "https://drc.totokens.cc/responses",
+    "requested_model": "gpt-6-astra",
+    "api_calls": 3,
+    "max_calls": 8,
+    "input_tokens": 17390,
+    "output_tokens": 28592,
+    "reasoning_tokens": 14834,
+    "cached_tokens": 0,
+    "cache_write_tokens": 0,
+    "total_tokens": 45982,
+    "base_tokens": 45982,
+    "p3_tokens": 0,
+    "p3_input_tokens": 0,
+    "p3_output_tokens": 0,
+    "p3_reasoning_tokens": 0,
+    "p3_cached_tokens": 0,
+    "llm_error_count": 0,
+    "llm_errors": [],
+    "length_truncations": 1,
+    "finish_reasons": [
+      "incomplete:max_output_tokens",
+      "completed",
+      "completed"
+    ],
+    "temperature_echoes": [
+      "1.0"
+    ],
+    "reasoning_echo_sample": {
+      "effort": "xhigh",
+      "context": "all_turns",
+      "summary": null,
+      "mode": "standard"
+    },
+    "call_records": [
+      {
+        "call_idx": 1,
+        "timestamp": "2026-12-24T23:19:15",
+        "returned_model": "gpt-6-astra",
+        "finish_reason": "incomplete:max_output_tokens",
+        "truncated": true,
+        "input_tokens": 4580,
+        "output_tokens": 16384,
+        "reasoning_tokens": 10226,
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "temperature_echo": 1.0,
+        "reasoning_echo": {
+          "effort": "xhigh",
+          "context": "all_turns",
+          "summary": null,
+          "mode": "standard"
+        },
+        "wall_sec": 335.81,
+        "retries": 0
+      },
+      {
+        "call_idx": 2,
+        "timestamp": "2026-12-24T23:23:01",
+        "returned_model": "gpt-6-astra",
+        "finish_reason": "completed",
+        "truncated": false,
+        "input_tokens": 10792,
+        "output_tokens": 10727,
+        "reasoning_tokens": 3624,
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "temperature_echo": 1.0,
+        "reasoning_echo": {
+          "effort": "xhigh",
+          "context": "all_turns",
+          "summary": null,
+          "mode": "standard"
+        },
+        "wall_sec": 222.51,
+        "retries": 0
+      },
+      {
+        "call_idx": 3,
+        "timestamp": "2026-12-24T23:23:51",
+        "returned_model": "gpt-6-astra",
+        "finish_reason": "completed",
+        "truncated": false,
+        "input_tokens": 2018,
+        "output_tokens": 1481,
+        "reasoning_tokens": 984,
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "temperature_echo": 1.0,
+        "reasoning_echo": {
+          "effort": "xhigh",
+          "context": "all_turns",
+          "summary": null,
+          "mode": "standard"
+        },
+        "wall_sec": 33.57,
+        "retries": 0
+      }
+    ],
+    "gen_wall_sec": 627.83,
+    "base_wall_sec": 627.83,
+    "p3_wall_sec": 0.0,
+    "diag_probe_wall_sec": 0.0,
+    "returned_models": [
+      "gpt-6-astra"
+    ],
+    "token_usage_complete": true,
+    "infra_retry_count": 0,
+    "shared_base": "gpt_astra/qiskit.synthesis.unitary.qsd/seed42"
+  },
+  "base_cov_pct": 99.01,
+  "generation_sha256": "884515584bfadec9149207c45658f89c2f6379992d182a74fa0b0a92b1d3df86"
+}

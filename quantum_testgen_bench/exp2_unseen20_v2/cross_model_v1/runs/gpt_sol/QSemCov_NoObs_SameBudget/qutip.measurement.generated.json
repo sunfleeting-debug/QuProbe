@@ -1,0 +1,202 @@
+{
+  "schema": 1,
+  "generation_id": "257983ad4652418c932e62387a3493b6",
+  "method": "QSemCov_NoObs_SameBudget",
+  "module_import": "qutip.measurement",
+  "freeze_id": "9747b26b95c89d78d164314da4938119e861fda039366bfb4526072a4baec1c0",
+  "base_id": "dd49c14732a4953b2fd2dd000be425db9725bb32268d9dd1abe36930ab6705ed",
+  "codes": {
+    "QSemCov_NoObs_SameBudget": "# === Segment 0 ===\nimport re\nimport numpy as np\nimport pytest\nfrom qutip import Qobj, basis, ket2dm, qeye, tensor\nfrom qutip.measurement import _verify_input, measure, measure_observable, measure_povm, measurement_statistics, measurement_statistics_observable, measurement_statistics_povm\nATOL = 2e-12\n\ndef _assert_qobj_close(actual, expected, atol=ATOL):\n    assert actual.dims == expected.dims\n    np.testing.assert_allclose(actual.full(), expected.full(), atol=atol, rtol=0)\n\ndef _assert_normalized_state(state):\n    if state.isket:\n        assert state.norm() == pytest.approx(1.0, abs=ATOL)\n    else:\n        matrix = state.full()\n        np.testing.assert_allclose(matrix, matrix.conj().T, atol=ATOL, rtol=0)\n        assert state.tr() == pytest.approx(1.0, abs=ATOL)\n        assert np.linalg.eigvalsh(matrix).min() >= -ATOL\n\ndef _qubit_state(density):\n    if density:\n        return Qobj([[0.35, 0.12 + 0.17j], [0.12 - 0.17j, 0.65]])\n    return Qobj([[np.sqrt(0.3)], [np.exp(0.43j) * np.sqrt(0.7)]])\n\ndef _amplitude_damping_ops():\n    gamma = 0.37\n    return [Qobj([[1, 0], [0, np.sqrt(1 - gamma)]]), Qobj([[0, np.sqrt(gamma)], [0, 0]]), 0 * qeye(2)]\n\ndef _composite_fixture(density):\n    rng = np.random.default_rng(42)\n    raw = rng.normal(size=(4, 4)) + 1j * rng.normal(size=(4, 4))\n    unitary, _ = np.linalg.qr(raw)\n    dims = [[2, 2], [2, 2]]\n    eigenvalues = np.array([-2.0, -2.0, 1.0, 4.0])\n    observable = Qobj(unitary @ np.diag(eigenvalues) @ unitary.conj().T, dims=dims)\n    projectors = [Qobj(unitary[:, indices] @ unitary[:, indices].conj().T, dims=dims) for indices in ([0, 1], [2], [3])]\n    if density:\n        raw_state = rng.normal(size=(4, 4)) + 1j * rng.normal(size=(4, 4))\n        matrix = raw_state @ raw_state.conj().T\n        state = Qobj(matrix / np.trace(matrix), dims=dims)\n    else:\n        vector = rng.normal(size=4) + 1j * rng.normal(size=4)\n        state = Qobj((vector / np.linalg.norm(vector)).reshape(4, 1), dims=[[2, 2], [1]])\n    rho = ket2dm(state) if state.isket else state\n    probabilities = np.array([np.trace(p.full() @ rho.full()).real for p in projectors])\n    return (state, observable, projectors, probabilities)\n\n@pytest.mark.parametrize('density', [False, True])\n@pytest.mark.parametrize('dispatch', [False, True])\n@pytest.mark.parametrize('tol', [None, 1e-12])\ndef test_general_kraus_statistics_and_nonselective_channel_s0_1(density, dispatch, tol):\n    state = _qubit_state(density)\n    original = state.full().copy()\n    ops = _amplitude_damping_ops()\n    function = measurement_statistics if dispatch else measurement_statistics_povm\n    collapsed, probabilities = function(state, ops, tol=tol)\n    rho = ket2dm(state) if state.isket else state\n    expected_probabilities = []\n    expected_outputs = []\n    for op in ops:\n        matrix = op.full() @ rho.full() @ op.full().conj().T\n        expected_outputs.append(matrix)\n        expected_probabilities.append(np.trace(matrix).real)\n    np.testing.assert_allclose(probabilities, expected_probabilities, atol=ATOL, rtol=0)\n    assert sum(probabilities) == pytest.approx(1.0, abs=ATOL)\n    assert len(collapsed) == len(ops)\n    assert probabilities[2] == 0.0\n    assert collapsed[2] is None\n    reconstructed = np.zeros((2, 2), dtype=complex)\n    for index in (0, 1):\n        _assert_normalized_state(collapsed[index])\n        if density:\n            expected = Qobj(expected_outputs[index] / probabilities[index], dims=state.dims)\n            actual_density = collapsed[index]\n        else:\n            expected = ops[index] * state / np.sqrt(probabilities[index])\n            actual_density = ket2dm(collapsed[index])\n        _assert_qobj_close(collapsed[index], expected)\n        reconstructed += probabilities[index] * actual_density.full()\n    gamma = 0.37\n    matrix = rho.full()\n    expected_channel = np.array([[matrix[0, 0] + gamma * matrix[1, 1], np.sqrt(1 - gamma) * matrix[0, 1]], [np.sqrt(1 - gamma) * matrix[1, 0], (1 - gamma) * matrix[1, 1]]])\n    np.testing.assert_allclose(reconstructed, expected_channel, atol=ATOL, rtol=0)\n    np.testing.assert_array_equal(state.full(), original)\n\n@pytest.mark.parametrize('density', [False, True])\ndef test_complete_complex_ket_basis_is_converted_to_projectors_s0_2(density):\n    plus_y = (basis(2, 0) + 1j * basis(2, 1)).unit()\n    minus_y = (basis(2, 0) - 1j * basis(2, 1)).unit()\n    kets = [tensor(left, right) for left in (plus_y, minus_y) for right in (basis(2, 0), basis(2, 1))]\n    state, _, _, _ = _composite_fixture(density)\n    rho = ket2dm(state) if state.isket else state\n    collapsed, probabilities = measurement_statistics_povm(state, kets)\n    expected_probabilities = [np.trace(ket.proj().full() @ rho.full()).real for ket in kets]\n    np.testing.assert_allclose(probabilities, expected_probabilities, atol=ATOL, rtol=0)\n    assert sum(probabilities) == pytest.approx(1.0, abs=ATOL)\n    for ket, result, probability in zip(kets, collapsed, probabilities):\n        _assert_normalized_state(result)\n        if density:\n            _assert_qobj_close(result, ket.proj())\n        else:\n            _assert_qobj_close(result, ket.proj() * state / np.sqrt(probability))\n        result_density = result if density else ket2dm(result)\n        _assert_qobj_close(result_density, ket.proj())\n\n@pytest.mark.parametrize('density', [False, True])\n@pytest.mark.parametrize('dispatch', [False, True])\ndef test_observable_degeneracy_projectors_probabilities_and_moments_s0_3(density, dispatch):\n    state, observable, expected_projectors, expected_probabilities = _composite_fixture(density)\n    function = measurement_statistics if dispatch else measurement_statistics_observable\n    values, projectors, probabilities = function(state, observable)\n    np.testing.assert_allclose(values, [-2, 1, 4], atol=ATOL, rtol=0)\n    np.testing.assert_allclose(probabilities, expected_probabilities, atol=ATOL, rtol=0)\n    assert sum(probabilities) == pytest.approx(1.0, abs=ATOL)\n    assert len(projectors) == 3\n    for index, (projector, expected) in enumerate(zip(projectors, expected_projectors)):\n        _assert_qobj_close(projector, expected)\n        _assert_qobj_close(projector * projector, projector)\n        _assert_qobj_close(projector.dag(), projector)\n        assert projector.tr() == pytest.approx([2, 1, 1][index])\n        for other_index, other in enumerate(projectors):\n            if index != other_index:\n                assert (projector * other).norm() < ATOL\n    _assert_qobj_close(sum(projectors), tensor(qeye(2), qeye(2)))\n    reconstructed = sum((value * projector for value, projector in zip(values, projectors)))\n    _assert_qobj_close(reconstructed, observable)\n    rho = ket2dm(state) if state.isket else state\n    for power in (1, 2):\n        spectral_moment = np.dot(np.asarray(values) ** power, probabilities)\n        matrix_moment = np.trace(np.linalg.matrix_power(observable.full(), power) @ rho.full())\n        assert spectral_moment == pytest.approx(matrix_moment, abs=ATOL)\n\n@pytest.mark.parametrize('density', [False, True])\n@pytest.mark.parametrize('dispatch', [False, True])\n@pytest.mark.parametrize('selected', [0, 1, 2])\ndef test_observable_measurement_luders_update_s0_4(monkeypatch, density, dispatch, selected):\n    state, observable, projectors, probabilities = _composite_fixture(density)\n    original = state.full().copy()\n    calls = []\n\n    def choose(size, p):\n        assert size == 3\n        np.testing.assert_allclose(p, probabilities, atol=ATOL, rtol=0)\n        calls.append(size)\n        return selected\n    monkeypatch.setattr(np.random, 'choice', choose)\n    function = measure if dispatch else measure_observable\n    value, result = function(state, observable)\n    assert calls == [3]\n    assert value == pytest.approx([-2, 1, 4][selected], abs=ATOL)\n    projector = projectors[selected]\n    if density:\n        expected = projector * state * projector / probabilities[selected]\n    else:\n        expected = projector * state / np.sqrt(probabilities[selected])\n    _assert_qobj_close(result, expected)\n    _assert_normalized_state(result)\n    _assert_qobj_close(projector * result, result)\n    np.testing.assert_array_equal(state.full(), original)\n    repeat_values, _, repeat_probabilities = measurement_statistics_observable(result, observable)\n    np.testing.assert_allclose(repeat_values, [value], atol=ATOL, rtol=0)\n    np.testing.assert_allclose(repeat_probabilities, [1.0], atol=ATOL, rtol=0)\n\n@pytest.mark.parametrize('density', [False, True])\n@pytest.mark.parametrize('dispatch', [False, True])\n@pytest.mark.parametrize('selected', [0, 1])\ndef test_povm_measurement_returns_selected_kraus_update_s0_5(monkeypatch, density, dispatch, selected):\n    state = _qubit_state(density)\n    ops = _amplitude_damping_ops()\n    rho = ket2dm(state) if state.isket else state\n    probabilities = [np.trace(op.full() @ rho.full() @ op.full().conj().T).real for op in ops]\n    calls = []\n\n    def choose(size, p):\n        assert size == 3\n        np.testing.assert_allclose(p, probabilities, atol=ATOL, rtol=0)\n        calls.append(size)\n        return selected\n    monkeypatch.setattr(np.random, 'choice', choose)\n    function = measure if dispatch else measure_povm\n    index, result = function(state, ops)\n    assert calls == [3]\n    assert index == selected\n    if density:\n        expected = ops[index] * state * ops[index].dag() / probabilities[index]\n    else:\n        expected = ops[index] * state / np.sqrt(probabilities[index])\n    _assert_qobj_close(result, expected)\n    _assert_normalized_state(result)\n\n@pytest.mark.parametrize('density', [False, True])\n@pytest.mark.parametrize('kind', ['observable', 'povm'])\ndef test_real_random_sampling_is_seeded_and_matches_reference_s0_6(density, kind):\n    state = _qubit_state(density)\n    p0 = (ket2dm(state) if state.isket else state).full()[0, 0].real\n    probabilities = [p0, 1 - p0]\n    projectors = [basis(2, index).proj() for index in (0, 1)]\n    observable = Qobj(np.diag([-1.0, 1.0]))\n    reference_rng = np.random.RandomState(42)\n    expected_indices = reference_rng.choice(2, size=12, p=probabilities)\n    saved_state = np.random.get_state()\n    try:\n        np.random.seed(42)\n        for expected_index in expected_indices:\n            if kind == 'observable':\n                value, result = measure_observable(state, observable)\n                assert value == [-1, 1][expected_index]\n            else:\n                index, result = measure_povm(state, projectors)\n                assert index == expected_index\n            actual_density = result if density else ket2dm(result)\n            _assert_qobj_close(actual_density, projectors[expected_index])\n            _assert_normalized_state(result)\n    finally:\n        np.random.set_state(saved_state)\n\n@pytest.mark.parametrize('density', [False, True])\n@pytest.mark.parametrize('dispatch', [False, True])\ndef test_tolerance_discards_small_probabilities_without_renormalizing_s0_7(density, dispatch):\n    epsilon = 1e-08\n    ket = Qobj([[np.sqrt(epsilon)], [1j * np.sqrt(1 - epsilon)]])\n    state = ket2dm(ket) if density else ket\n    observable = Qobj(np.diag([-1.0, 1.0]))\n    ops = [basis(2, index).proj() for index in (0, 1)]\n    observable_function = measurement_statistics if dispatch else measurement_statistics_observable\n    povm_function = measurement_statistics if dispatch else measurement_statistics_povm\n    values, projectors, probabilities = observable_function(state, observable, tol=1e-06)\n    assert values == [1.0]\n    assert len(projectors) == 1\n    _assert_qobj_close(projectors[0], ops[1])\n    np.testing.assert_allclose(probabilities, [1 - epsilon], atol=ATOL, rtol=0)\n    collapsed, probabilities = povm_function(state, ops, tol=1e-06)\n    assert collapsed[0] is None\n    assert probabilities[0] == 0.0\n    assert probabilities[1] == pytest.approx(1 - epsilon, abs=ATOL)\n    _assert_normalized_state(collapsed[1])\n    result_density = collapsed[1] if density else ket2dm(collapsed[1])\n    _assert_qobj_close(result_density, ops[1])\n\ndef test_probability_equal_to_tolerance_is_retained_s0_8():\n    state = Qobj(np.diag([0.25, 0.75]))\n    ops = [basis(2, index).proj() for index in (0, 1)]\n    collapsed, probabilities = measurement_statistics_povm(state, ops, tol=0.25)\n    np.testing.assert_allclose(probabilities, [0.25, 0.75], atol=ATOL, rtol=0)\n    for result, expected in zip(collapsed, ops):\n        _assert_qobj_close(result, expected)\n    values, projectors, probabilities = measurement_statistics_observable(state, Qobj(np.diag([-1.0, 1.0])), tol=0.25)\n    assert values == [-1.0, 1.0]\n    np.testing.assert_allclose(probabilities, [0.25, 0.75], atol=ATOL, rtol=0)\n    for result, expected in zip(projectors, ops):\n        _assert_qobj_close(result, expected)\n\ndef test_observable_tolerance_groups_nearby_eigenvalues_using_group_mean_s0_9():\n    tolerance = 1e-06\n    observable = Qobj(np.diag([0.0, 5e-07, 2e-06, 1.0]))\n    state = Qobj(np.diag([0.1, 0.2, 0.3, 0.4]))\n    values, projectors, probabilities = measurement_statistics_observable(state, observable, tol=tolerance)\n    np.testing.assert_allclose(values, [2.5e-07, 2e-06, 1.0], atol=1e-15, rtol=0)\n    np.testing.assert_allclose(probabilities, [0.3, 0.3, 0.4], atol=ATOL, rtol=0)\n    expected = [Qobj(np.diag(diagonal)) for diagonal in ([1, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1])]\n    for actual, reference in zip(projectors, expected):\n        _assert_qobj_close(actual, reference)\n    _assert_qobj_close(sum(projectors), qeye(4))\n\n@pytest.mark.parametrize('kind', ['observable', 'povm'])\n@pytest.mark.parametrize('imaginary_part', [1e-07, 0.05])\ndef test_complex_density_probabilities_are_tolerated_only_below_threshold_s0_10(kind, imaginary_part):\n    state = Qobj([[0.4 + 1j * imaginary_part, 0.1j], [-0.1j, 0.6 - 1j * imaginary_part]])\n    assert not state.isherm\n    tolerance = 1e-05\n    if kind == 'observable':\n        function = measurement_statistics_observable\n        operators = Qobj(np.diag([-1.0, 1.0]))\n    else:\n        function = measurement_statistics_povm\n        operators = [basis(2, index).proj() for index in (0, 1)]\n    if imaginary_part > tolerance:\n        with pytest.raises(TypeError, match='Not defined for non-hermitian density matrix'):\n            function(state, operators, tol=tolerance)\n    else:\n        result = function(state, operators, tol=tolerance)\n        probabilities = result[-1]\n        np.testing.assert_allclose(probabilities, [0.4, 0.6], atol=ATOL, rtol=0)\n        assert all((np.isreal(probability) for probability in probabilities))\n        if kind == 'observable':\n            np.testing.assert_allclose(result[0], [-1, 1], atol=ATOL, rtol=0)\n        else:\n            for index, collapsed in enumerate(result[0]):\n                expected = operators[index] * state * operators[index] / probabilities[index]\n                _assert_qobj_close(collapsed, expected)\n\n@pytest.mark.parametrize('function', [measurement_statistics_observable, measure_observable])\ndef test_observable_rejects_non_qobj_operator_s0_11(function):\n    with pytest.raises(TypeError, match='op must be a Qobj'):\n        function(basis(2, 0), np.eye(2))\n\n@pytest.mark.parametrize('function', [measurement_statistics_observable, measurement_statistics_povm, measurement_statistics, measure_observable, measure_povm, measure])\ndef test_public_functions_reject_non_qobj_state_s0_12(function):\n    operators = qeye(2)\n    if function in (measurement_statistics_povm, measure_povm):\n        operators = [operators]\n    with pytest.raises(TypeError, match='state must be a Qobj'):\n        function(np.array([1.0, 0.0]), operators)\n\n@pytest.mark.parametrize('state, message', [(basis(3, 0), 'op and state dims should be compatible when state is a ket'), (basis(3, 0).proj(), 'op and state dims should match when state is a density matrix'), (basis(2, 0).dag(), 'state must be a ket or a density matrix'), (tensor(basis(2, 0), basis(2, 1)), 'op and state dims should be compatible when state is a ket'), (tensor(basis(2, 0), basis(2, 1)).proj(), 'op and state dims should match when state is a density matrix')])\n@pytest.mark.parametrize('kind', ['observable', 'povm'])\ndef test_invalid_state_types_and_tensor_dimensions_s0_13(state, message, kind):\n    operator = qeye(4) if state.shape[0] == 4 else qeye(2)\n    function = measurement_statistics_observable if kind == 'observable' else measurement_statistics_povm\n    operators = operator if kind == 'observable' else [operator]\n    with pytest.raises(ValueError, match=re.escape(message)):\n        function(state, operators)\n\n@pytest.mark.parametrize('operator', [basis(2, 0), basis(2, 0).dag()])\ndef test_verify_input_rejects_nonoperator_qobjs_s0_14(operator):\n    with pytest.raises(ValueError, match='op must be all operators or all kets'):\n        _verify_input(operator, basis(2, 0))\n\n@pytest.mark.parametrize('operators', [[0.5 * qeye(2)], [basis(2, 0).proj()], [basis(2, 0), basis(2, 0)], [qeye(2), qeye(2)]])\n@pytest.mark.parametrize('function', [measurement_statistics_povm, measurement_statistics, measure_povm, measure])\ndef test_povm_rejects_incomplete_or_overcomplete_kraus_sets_s0_15(operators, function):\n    with pytest.raises(ValueError, match='measurement operators must sum to identity'):\n        function(_qubit_state(False), operators)\n\n@pytest.mark.parametrize('operators', [[basis(2, 0), basis(2, 1).proj()], [basis(2, 0).proj(), basis(2, 1)], [basis(2, 0).dag(), basis(2, 1).dag()]])\ndef test_povm_rejects_mixed_kets_operators_and_bras_s0_16(operators):\n    with pytest.raises(ValueError, match='op must be all operators or all kets'):\n        measurement_statistics_povm(_qubit_state(False), operators)\n\n# === Segment 1 ===\nimport numpy as np\nimport pytest\nfrom qutip import basis, qeye\nfrom qutip.measurement import measure_observable, measure_povm, measurement_statistics_observable, measurement_statistics_povm\n\n@pytest.mark.parametrize('density', [False, True])\ndef test_one_dimensional_measurement_is_identity_s1_1(density):\n    state = basis(1, 0)\n    if density:\n        state = state.proj()\n    identity = qeye(1)\n    observable = 3.25 * identity\n    values, projectors, probabilities = measurement_statistics_observable(state, observable)\n    assert values == [3.25]\n    assert probabilities == [1.0]\n    assert len(projectors) == 1\n    assert projectors[0].dims == identity.dims\n    np.testing.assert_allclose(projectors[0].full(), identity.full(), atol=2e-12, rtol=0)\n    value, result = measure_observable(state, observable)\n    assert value == pytest.approx(3.25, abs=2e-12, rel=0)\n    assert np.isscalar(result)\n    assert result == pytest.approx(1.0 + 0j, abs=2e-12, rel=0)\n    for measurement_function in (measurement_statistics_povm, measure_povm):\n        with pytest.raises(TypeError, match='^op must be a Qobj$'):\n            measurement_function(state, [identity])\n    np.testing.assert_array_equal(state.full(), np.ones((1, 1)))\n\n# === Segment 2 ===\nimport numpy as np\nimport pytest\nfrom qutip import Qobj, basis, ket2dm, qeye\nfrom qutip.measurement import _verify_input, measure, measure_observable, measure_povm, measurement_statistics, measurement_statistics_observable, measurement_statistics_povm\nRTOL = 1e-06\nATOL = 1e-07\n\ndef _qsc_unitary(d, seed):\n    rng = np.random.default_rng(seed)\n    z = rng.normal(size=(d, d)) + 1j * rng.normal(size=(d, d))\n    q, r = np.linalg.qr(z)\n    return q * (np.diag(r) / np.abs(np.diag(r)))\n\ndef _qsc_state(d, mixed, seed, dims=None):\n    rng = np.random.default_rng(seed)\n    if mixed:\n        a = rng.normal(size=(d, d)) + 1j * rng.normal(size=(d, d))\n        rho = a @ a.conj().T\n        rho /= np.trace(rho)\n        return (Qobj(rho, dims=dims), rho)\n    psi = rng.normal(size=d) + 1j * rng.normal(size=d)\n    psi /= np.linalg.norm(psi)\n    ket_dims = None if dims is None else [dims[0], [1]]\n    return (Qobj(psi, dims=ket_dims), np.outer(psi, psi.conj()))\n\ndef _qsc_density(state):\n    return state.proj().full() if state.isket else state.full()\n\ndef _qsc_kraus():\n    rng = np.random.default_rng(731)\n    z = rng.normal(size=(6, 2)) + 1j * rng.normal(size=(6, 2))\n    v, _ = np.linalg.qr(z)\n    return [v[2 * i:2 * i + 2] for i in range(3)]\n\n@pytest.mark.parametrize('mixed', [False, True])\n@pytest.mark.parametrize('dispatch', [False, True])\ndef test_qsc_noobs_r1_general_complex_kraus_statistics_s2_1(mixed, dispatch):\n    state, rho = _qsc_state(2, mixed, 318)\n    matrices = _qsc_kraus()\n    np.testing.assert_allclose(sum((k.conj().T @ k for k in matrices)), np.eye(2), atol=ATOL)\n    for k in matrices:\n        assert np.linalg.norm(k - k.conj().T) > 0.1\n        assert np.linalg.norm(k - k.T) > 0.1\n    fn = measurement_statistics if dispatch else measurement_statistics_povm\n    collapsed, probabilities = fn(state, [Qobj(k) for k in matrices])\n    assert len(collapsed) == len(probabilities) == 3\n    expected_unconditional = np.zeros((2, 2), dtype=complex)\n    actual_unconditional = np.zeros((2, 2), dtype=complex)\n    for k, out, probability in zip(matrices, collapsed, probabilities):\n        unnormalized = k @ rho @ k.conj().T\n        expected_probability = np.trace(unnormalized).real\n        np.testing.assert_allclose(probability, expected_probability, rtol=RTOL, atol=ATOL)\n        assert out.isoper if mixed else out.isket\n        actual = _qsc_density(out)\n        np.testing.assert_allclose(actual, unnormalized / expected_probability, rtol=RTOL, atol=ATOL)\n        np.testing.assert_allclose(np.trace(actual), 1, atol=ATOL)\n        expected_unconditional += unnormalized\n        actual_unconditional += probability * actual\n    np.testing.assert_allclose(sum(probabilities), 1, atol=ATOL)\n    np.testing.assert_allclose(actual_unconditional, expected_unconditional, atol=ATOL)\n\n@pytest.mark.parametrize('mixed', [False, True])\ndef test_qsc_noobs_r1_ket_projector_povm_complex_basis_s2_2(mixed):\n    u = _qsc_unitary(3, 52)\n    state, rho = _qsc_state(3, mixed, 95)\n    kets = [Qobj(u[:, i]) for i in range(3)]\n    projectors = [np.outer(u[:, i], u[:, i].conj()) for i in range(3)]\n    outputs, probabilities = measurement_statistics_povm(state, kets)\n    operator_outputs, operator_probabilities = measurement_statistics_povm(state, [Qobj(p) for p in projectors])\n    expected = [np.trace(p @ rho).real for p in projectors]\n    np.testing.assert_allclose(probabilities, expected, atol=ATOL)\n    np.testing.assert_allclose(operator_probabilities, expected, atol=ATOL)\n    for out, other, p in zip(outputs, operator_outputs, projectors):\n        np.testing.assert_allclose(_qsc_density(out), p, atol=ATOL)\n        np.testing.assert_allclose(_qsc_density(other), p, atol=ATOL)\n\n@pytest.mark.parametrize('mixed', [False, True])\n@pytest.mark.parametrize('dispatch', [False, True])\ndef test_qsc_noobs_r1_degenerate_observable_projectors_and_probabilities_s2_3(mixed, dispatch):\n    u = _qsc_unitary(4, 203)\n    eigenvalues = np.array([-2.0, 0.7, 0.7, 3.4])\n    a = u * eigenvalues @ u.conj().T\n    dims = [[2, 2], [2, 2]]\n    state, rho = _qsc_state(4, mixed, 609, dims=dims)\n    observable = Qobj(a, dims=dims)\n    fn = measurement_statistics if dispatch else measurement_statistics_observable\n    values, projectors, probabilities = fn(state, observable)\n    expected_projectors = [np.outer(u[:, 0], u[:, 0].conj()), u[:, 1:3] @ u[:, 1:3].conj().T, np.outer(u[:, 3], u[:, 3].conj())]\n    np.testing.assert_allclose(values, [-2.0, 0.7, 3.4], atol=ATOL)\n    assert len(projectors) == len(probabilities) == 3\n    for value, projector, probability, expected in zip(values, projectors, probabilities, expected_projectors):\n        p = projector.full()\n        assert projector.dims == dims\n        np.testing.assert_allclose(p, expected, atol=ATOL)\n        np.testing.assert_allclose(a @ p, value * p, atol=ATOL)\n        np.testing.assert_allclose(p @ p, p, atol=ATOL)\n        np.testing.assert_allclose(probability, np.trace(expected @ rho).real, atol=ATOL)\n    np.testing.assert_allclose(sum(probabilities), 1, atol=ATOL)\n    np.testing.assert_allclose(sum((p.full() for p in projectors)), np.eye(4), atol=ATOL)\n    np.testing.assert_allclose(np.dot(values, probabilities), np.trace(a @ rho).real, atol=ATOL)\n\n@pytest.mark.parametrize('mixed', [False, True])\ndef test_qsc_noobs_r1_complex_basis_covariance_s2_4(mixed):\n    state, rho = _qsc_state(2, mixed, 42)\n    v = _qsc_unitary(2, 44)\n    transformed_state = Qobj(v @ rho @ v.conj().T) if mixed else Qobj(v @ state.full())\n    matrices = _qsc_kraus()\n    outputs, probabilities = measurement_statistics_povm(state, [Qobj(k) for k in matrices])\n    transformed_outputs, transformed_probabilities = measurement_statistics_povm(transformed_state, [Qobj(v @ k @ v.conj().T) for k in matrices])\n    np.testing.assert_allclose(transformed_probabilities, probabilities, atol=ATOL)\n    for out, transformed in zip(outputs, transformed_outputs):\n        np.testing.assert_allclose(_qsc_density(transformed), v @ _qsc_density(out) @ v.conj().T, atol=ATOL)\n    a = np.array([[0.4, 0.3 + 0.8j], [0.3 - 0.8j, -1.2]])\n    values, projectors, probabilities = measurement_statistics_observable(state, Qobj(a))\n    new_values, new_projectors, new_probabilities = measurement_statistics_observable(transformed_state, Qobj(v @ a @ v.conj().T))\n    np.testing.assert_allclose(new_values, values, atol=ATOL)\n    np.testing.assert_allclose(new_probabilities, probabilities, atol=ATOL)\n    for p, transformed in zip(projectors, new_projectors):\n        np.testing.assert_allclose(transformed.full(), v @ p.full() @ v.conj().T, atol=ATOL)\n\n@pytest.mark.parametrize('mixed', [False, True])\n@pytest.mark.parametrize('dispatch', [False, True])\n@pytest.mark.parametrize('selected', [0, 1, 2])\ndef test_qsc_noobs_r1_measure_povm_selected_branch_s2_5(monkeypatch, mixed, dispatch, selected):\n    state, rho = _qsc_state(2, mixed, 84)\n    matrices = _qsc_kraus()\n    expected_probabilities = [np.trace(k @ rho @ k.conj().T).real for k in matrices]\n    calls = []\n\n    def choose(n, p):\n        assert n == 3\n        np.testing.assert_allclose(p, expected_probabilities, atol=ATOL)\n        calls.append(n)\n        return selected\n    monkeypatch.setattr(np.random, 'choice', choose)\n    fn = measure if dispatch else measure_povm\n    index, collapsed = fn(state, [Qobj(k) for k in matrices])\n    assert calls == [3]\n    assert index == selected\n    k = matrices[selected]\n    expected = k @ rho @ k.conj().T / expected_probabilities[selected]\n    np.testing.assert_allclose(_qsc_density(collapsed), expected, atol=ATOL)\n\n@pytest.mark.parametrize('mixed', [False, True])\n@pytest.mark.parametrize('dispatch', [False, True])\n@pytest.mark.parametrize('selected', [0, 1, 2])\ndef test_qsc_noobs_r1_measure_observable_luders_collapse_s2_6(monkeypatch, mixed, dispatch, selected):\n    u = _qsc_unitary(4, 97)\n    spectrum = np.array([-1.3, 0.6, 0.6, 2.8])\n    a = u * spectrum @ u.conj().T\n    state, rho = _qsc_state(4, mixed, 103)\n    projectors = [np.outer(u[:, 0], u[:, 0].conj()), u[:, 1:3] @ u[:, 1:3].conj().T, np.outer(u[:, 3], u[:, 3].conj())]\n    probabilities = [np.trace(p @ rho).real for p in projectors]\n    calls = []\n\n    def choose(n, p):\n        assert n == 3\n        np.testing.assert_allclose(p, probabilities, atol=ATOL)\n        calls.append(n)\n        return selected\n    monkeypatch.setattr(np.random, 'choice', choose)\n    fn = measure if dispatch else measure_observable\n    value, collapsed = fn(state, Qobj(a))\n    assert calls == [3]\n    np.testing.assert_allclose(value, [-1.3, 0.6, 2.8][selected], atol=ATOL)\n    p = projectors[selected]\n    expected = p @ rho @ p / probabilities[selected]\n    np.testing.assert_allclose(_qsc_density(collapsed), expected, atol=ATOL)\n    np.testing.assert_allclose(a @ _qsc_density(collapsed), value * _qsc_density(collapsed), atol=ATOL)\n\n@pytest.mark.parametrize('mixed', [False, True])\ndef test_qsc_noobs_r1_zero_and_small_probability_filtering_s2_7(mixed):\n    psi = np.array([np.sqrt(1 - 0.002), np.sqrt(0.002) * np.exp(0.73j), 0])\n    state = Qobj(np.outer(psi, psi.conj())) if mixed else Qobj(psi)\n    ops = [basis(3, i).proj() for i in range(3)]\n    outputs, probabilities = measurement_statistics_povm(state, ops, tol=0.01)\n    np.testing.assert_allclose(probabilities, [0.998, 0, 0], atol=ATOL)\n    np.testing.assert_allclose(_qsc_density(outputs[0]), np.diag([1, 0, 0]), atol=ATOL)\n    assert outputs[1:] == [None, None]\n    observable = Qobj(np.diag([-2.0, 0.4, 3.0]))\n    values, projectors, probabilities = measurement_statistics_observable(state, observable, tol=0.01)\n    np.testing.assert_allclose(values, [-2], atol=ATOL)\n    np.testing.assert_allclose(probabilities, [0.998], atol=ATOL)\n    assert len(projectors) == 1\n    np.testing.assert_allclose(projectors[0].full(), np.diag([1, 0, 0]), atol=ATOL)\n\ndef test_qsc_noobs_r1_observable_tolerance_merges_entire_subspace_s2_8():\n    u = _qsc_unitary(3, 811)\n    eigenvalues = np.array([-0.8, -0.7998, 2.1])\n    a = u * eigenvalues @ u.conj().T\n    state, rho = _qsc_state(3, True, 812)\n    values, projectors, probabilities = measurement_statistics_observable(state, Qobj(a), tol=0.001)\n    expected = [u[:, :2] @ u[:, :2].conj().T, np.outer(u[:, 2], u[:, 2].conj())]\n    np.testing.assert_allclose(values, [-0.7999, 2.1], atol=ATOL)\n    assert len(projectors) == len(probabilities) == 2\n    for out, probability, p in zip(projectors, probabilities, expected):\n        np.testing.assert_allclose(out.full(), p, atol=ATOL)\n        np.testing.assert_allclose(probability, np.trace(p @ rho).real, atol=ATOL)\n\n@pytest.mark.parametrize('op,state,exception,message', [(np.eye(2), basis(2), TypeError, 'op must be a Qobj'), (basis(2), basis(2), ValueError, 'op must be all operators or all kets'), (qeye(2), np.array([1, 0]), TypeError, 'state must be a Qobj'), (qeye(3), basis(2), ValueError, 'dims should be compatible'), (qeye(3), ket2dm(basis(2)), ValueError, 'dims should match'), (qeye(2), basis(2).dag(), ValueError, 'state must be a ket or a density matrix'), (Qobj(np.eye(4), dims=[[2, 2], [2, 2]]), Qobj(np.eye(4) / 4), ValueError, 'dims should match'), (Qobj(np.eye(4), dims=[[2, 2], [2, 2]]), basis(4), ValueError, 'dims should be compatible')])\ndef test_qsc_noobs_r1_input_validation_contract_s2_9(op, state, exception, message):\n    with pytest.raises(exception, match=message):\n        _verify_input(op, state)\n    with pytest.raises(exception, match=message):\n        measurement_statistics_observable(state, op)\n\n@pytest.mark.parametrize('mixed', [False, True])\n@pytest.mark.parametrize('dispatch', [False, True])\ndef test_qsc_noobs_r1_incomplete_povm_rejected_s2_10(mixed, dispatch):\n    state, _ = _qsc_state(2, mixed, 37)\n    u = _qsc_unitary(2, 38)\n    fn = measurement_statistics if dispatch else measurement_statistics_povm\n    with pytest.raises(ValueError, match='measurement operators must sum to identity'):\n        fn(state, [Qobj(0.8 * u)])\n\n@pytest.mark.parametrize('mixed', [False, True])\ndef test_qsc_noobs_r1_zero_kraus_outcome_retains_index_s2_11(mixed, monkeypatch):\n    state, rho = _qsc_state(2, mixed, 21)\n    u = _qsc_unitary(2, 22)\n    ops = [Qobj(np.zeros((2, 2))), Qobj(u)]\n    outputs, probabilities = measurement_statistics_povm(state, ops)\n    np.testing.assert_allclose(probabilities, [0, 1], atol=ATOL)\n    assert outputs[0] is None\n    expected = u @ rho @ u.conj().T\n    np.testing.assert_allclose(_qsc_density(outputs[1]), expected, atol=ATOL)\n\n    def choose(n, p):\n        assert n == 2\n        np.testing.assert_allclose(p, [0, 1], atol=ATOL)\n        return 1\n    monkeypatch.setattr(np.random, 'choice', choose)\n    index, collapsed = measure_povm(state, ops)\n    assert index == 1\n    np.testing.assert_allclose(_qsc_density(collapsed), expected, atol=ATOL)\n"
+  },
+  "gen_meta": {
+    "profile": "gpt_sol",
+    "family": "GPT",
+    "protocol": "responses",
+    "endpoint_url": "https://ai.xxcy.shop/v1/responses",
+    "requested_model": "gpt-6.1-sol",
+    "api_calls": 5,
+    "p3_calls_used": 3,
+    "p3_max_calls": 4,
+    "enable_qsemcov": false,
+    "enable_equiv_gate": true,
+    "input_tokens": 17541,
+    "output_tokens": 47879,
+    "reasoning_tokens": 38328,
+    "cached_tokens": 0,
+    "cache_write_tokens": 0,
+    "total_tokens": 65420,
+    "base_tokens": 15496,
+    "p3_tokens": 49924,
+    "p3_input_tokens": 13220,
+    "p3_output_tokens": 36704,
+    "p3_reasoning_tokens": 32855,
+    "p3_cached_tokens": 0,
+    "p3_cache_write_tokens": 0,
+    "llm_error_count": 0,
+    "p3_llm_error_count": 0,
+    "llm_errors": [],
+    "length_truncations": 2,
+    "p3_length_truncations": 2,
+    "finish_reasons": [
+      "completed",
+      "incomplete:max_output_tokens",
+      "incomplete:max_output_tokens"
+    ],
+    "temperature_echoes": [
+      "1.0"
+    ],
+    "reasoning_echo_sample": {
+      "effort": "max",
+      "context": "all_turns",
+      "summary": null,
+      "mode": "standard"
+    },
+    "call_records": [
+      {
+        "call_idx": 1,
+        "timestamp": "2026-12-24T20:02:30",
+        "returned_model": "gpt-6.1-sol",
+        "finish_reason": "completed",
+        "truncated": false,
+        "input_tokens": 4889,
+        "output_tokens": 3936,
+        "reasoning_tokens": 87,
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "temperature_echo": 1.0,
+        "reasoning_echo": {
+          "effort": "medium",
+          "context": "all_turns",
+          "summary": null,
+          "mode": "standard"
+        },
+        "wall_sec": 63.43,
+        "retries": 0
+      },
+      {
+        "call_idx": 2,
+        "timestamp": "2026-12-24T20:08:15",
+        "returned_model": "gpt-6.1-sol",
+        "finish_reason": "incomplete:max_output_tokens",
+        "truncated": true,
+        "input_tokens": 3583,
+        "output_tokens": 16384,
+        "reasoning_tokens": 16384,
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "temperature_echo": 1.0,
+        "reasoning_echo": {
+          "effort": "max",
+          "context": "all_turns",
+          "summary": null,
+          "mode": "standard"
+        },
+        "wall_sec": 333.76,
+        "retries": 0
+      },
+      {
+        "call_idx": 3,
+        "timestamp": "2026-12-24T20:14:41",
+        "returned_model": "gpt-6.1-sol",
+        "finish_reason": "incomplete:max_output_tokens",
+        "truncated": true,
+        "input_tokens": 4748,
+        "output_tokens": 16384,
+        "reasoning_tokens": 16384,
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "temperature_echo": 1.0,
+        "reasoning_echo": {
+          "effort": "max",
+          "context": "all_turns",
+          "summary": null,
+          "mode": "standard"
+        },
+        "wall_sec": 386.09,
+        "retries": 0
+      }
+    ],
+    "gen_wall_sec": 1018.67,
+    "base_wall_sec": 219.02,
+    "p3_wall_sec": 799.65,
+    "diag_probe_wall_sec": 3.71,
+    "returned_models": [
+      "gpt-6.1-sol"
+    ],
+    "toolbox_sha256": "e28a9c40cbe8c839e85ce1c4b2b4103b435cc13cf96579895c2dade2db55b52c",
+    "qsemcov_sha256": "f50f247e8b7093909b8082f7bd25b1d80cefd76f361b65fbf041ac34a81a93a2",
+    "candidate_fn_stats": {
+      "cand_passed_fns": 11,
+      "cand_failed_fns": 0,
+      "cand_total_fns": 11,
+      "accepted_fns": 11,
+      "rejected_runtime_d": 0,
+      "candidate_fp_rate_pct": 0.0
+    },
+    "qsemcov_initial_pct": null,
+    "qsemcov_final_pct": null,
+    "qsemcov_logs": [],
+    "round_logs": [
+      {
+        "tag": "NOOBS_R1",
+        "attempt": 1,
+        "verdict": "VALID_PASS",
+        "wall_sec": 3.672,
+        "equiv_gate_status": "NOT_TRIGGERED",
+        "equiv_gate_rejected": [],
+        "qsemcov_after_pct": null,
+        "continued_after_pass": true,
+        "cand_passed_fns": 11,
+        "cand_failed_fns": 0,
+        "cand_total_fns": 11,
+        "rejected_runtime_d": 0,
+        "accepted_fns": 11
+      }
+    ],
+    "eqgate_audit": [
+      {
+        "tag": "NOOBS_R1",
+        "attempt": 1,
+        "gate_status": "NOT_TRIGGERED",
+        "triggered_count": 0,
+        "pre_gate_test_count": 11,
+        "kept_test_count": 11,
+        "rejected_count": 0,
+        "pre_gate_tests": [
+          "test_qsc_noobs_r1_complex_basis_covariance",
+          "test_qsc_noobs_r1_degenerate_observable_projectors_and_probabilities",
+          "test_qsc_noobs_r1_general_complex_kraus_statistics",
+          "test_qsc_noobs_r1_incomplete_povm_rejected",
+          "test_qsc_noobs_r1_input_validation_contract",
+          "test_qsc_noobs_r1_ket_projector_povm_complex_basis",
+          "test_qsc_noobs_r1_measure_observable_luders_collapse",
+          "test_qsc_noobs_r1_measure_povm_selected_branch",
+          "test_qsc_noobs_r1_observable_tolerance_merges_entire_subspace",
+          "test_qsc_noobs_r1_zero_and_small_probability_filtering",
+          "test_qsc_noobs_r1_zero_kraus_outcome_retains_index"
+        ],
+        "kept_tests": [
+          "test_qsc_noobs_r1_complex_basis_covariance",
+          "test_qsc_noobs_r1_degenerate_observable_projectors_and_probabilities",
+          "test_qsc_noobs_r1_general_complex_kraus_statistics",
+          "test_qsc_noobs_r1_incomplete_povm_rejected",
+          "test_qsc_noobs_r1_input_validation_contract",
+          "test_qsc_noobs_r1_ket_projector_povm_complex_basis",
+          "test_qsc_noobs_r1_measure_observable_luders_collapse",
+          "test_qsc_noobs_r1_measure_povm_selected_branch",
+          "test_qsc_noobs_r1_observable_tolerance_merges_entire_subspace",
+          "test_qsc_noobs_r1_zero_and_small_probability_filtering",
+          "test_qsc_noobs_r1_zero_kraus_outcome_retains_index"
+        ],
+        "rejected": []
+      }
+    ],
+    "eqgate_rejected_total": 0,
+    "token_usage_complete": true,
+    "infra_retry_count": 0,
+    "shared_base": "gpt_sol/qutip.measurement/seed42",
+    "task_order": 2
+  },
+  "base_state": null,
+  "sha256": "a384d547c784a1911ee48b63d0827d5395411c2206b4d59ab6767374c4ca103f"
+}

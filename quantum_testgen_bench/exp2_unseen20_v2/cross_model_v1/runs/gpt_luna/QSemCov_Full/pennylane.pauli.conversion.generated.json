@@ -1,0 +1,277 @@
+{
+  "schema": 1,
+  "generation_id": "e3a76f8106414e44be1f81044b5795ea",
+  "method": "QSemCov_Full",
+  "module_import": "pennylane.pauli.conversion",
+  "freeze_id": "04a8e8621f89c776aca7dbd903c18108a3356492cc152dd472a6f860f333d09c",
+  "base_id": "c9a6b86de178009cff515340009963ead6c37cfe38b1ab0ac33859f62862003b",
+  "codes": {
+    "QSemCov_Full": "# === Segment 0 ===\nimport itertools\nimport numpy as np\nimport pytest\nimport scipy.sparse as sp\nimport pennylane as qml\nfrom pennylane.pauli.conversion import _check_hermitian_sparse, _generalized_pauli_decompose, _generalized_pauli_decompose_sparse, _pauli_sentence, _validate_and_normalize_decomposition_inputs, _validate_sparse_matrix_shape, is_pauli_sentence, pauli_decompose, pauli_sentence\n_PAULIS = {'I': np.eye(2, dtype=complex), 'X': np.array([[0, 1], [1, 0]], dtype=complex), 'Y': np.array([[0, -1j], [1j, 0]], dtype=complex), 'Z': np.diag([1, -1]).astype(complex)}\n\ndef _pauli_basis_coefficients(matrix):\n    \"\"\"Compute coefficients independently using Hilbert–Schmidt inner products.\"\"\"\n    num_qubits = int(np.log2(matrix.shape[0]))\n    coefficients = {}\n    for letters in itertools.product('IXYZ', repeat=num_qubits):\n        basis = _PAULIS[letters[0]]\n        for letter in letters[1:]:\n            basis = np.kron(basis, _PAULIS[letter])\n        coefficients[''.join(letters)] = np.trace(basis @ matrix) / matrix.shape[0]\n    return coefficients\n\ndef _term_coefficients(coefficients, terms, wire_order):\n    \"\"\"Normalize the list-of-(Pauli, wire) representation to Pauli strings.\"\"\"\n    result = {}\n    for coefficient, term in zip(coefficients, terms):\n        by_wire = {wire: letter for letter, wire in term}\n        word = ''.join((by_wire.get(wire, 'I') for wire in wire_order))\n        result[word] = complex(coefficient)\n    return result\n\ndef _sentence_coefficients(sentence, wire_order):\n    return {''.join((word.get(wire, 'I') for wire in wire_order)): complex(coefficient) for word, coefficient in sentence.items()}\n\n@pytest.mark.parametrize('decompose', [_generalized_pauli_decompose, _generalized_pauli_decompose_sparse])\n@pytest.mark.parametrize('hide_identity', [False, True])\ndef test_generalized_decomposition_matches_complex_trace_oracle_s0_1(decompose, hide_identity):\n    rng = np.random.default_rng(42)\n    matrix = rng.normal(size=(4, 4)) + 1j * rng.normal(size=(4, 4))\n    wire_order = ('right', 'left')\n    argument = sp.csr_matrix(matrix) if decompose is _generalized_pauli_decompose_sparse else matrix\n    coefficients, terms = decompose(argument, wire_order=wire_order, hide_identity=hide_identity, pauli=True)\n    actual = _term_coefficients(coefficients, terms, wire_order)\n    expected = _pauli_basis_coefficients(matrix)\n    assert set(actual) == set(expected)\n    for word, value in expected.items():\n        np.testing.assert_allclose(actual[word], value, rtol=0, atol=1e-12)\n    for term in terms:\n        letters = [letter for letter, _ in term]\n        if hide_identity and any((letter != 'I' for letter in letters)):\n            assert 'I' not in letters\n        elif not hide_identity:\n            assert len(term) == 2\n    reconstructed = sum((coefficient * np.kron(_PAULIS[word[0]], _PAULIS[word[1]]) for word, coefficient in actual.items()))\n    np.testing.assert_allclose(reconstructed, matrix, rtol=0, atol=1e-12)\n\n@pytest.mark.parametrize('decompose', [_generalized_pauli_decompose, _generalized_pauli_decompose_sparse])\ndef test_generalized_decomposition_operator_output_and_rectangular_padding_s0_2(decompose):\n    matrix = np.array([[1 + 2j, 0, -3j], [2, 4 - 1j, 5]], dtype=complex)\n    argument = sp.coo_matrix(matrix) if decompose is _generalized_pauli_decompose_sparse else matrix\n    wire_order = ('a', 'b')\n    with pytest.raises(ValueError, match='square'):\n        decompose(argument, wire_order=wire_order)\n    coefficients, operators = decompose(argument, padding=True, wire_order=wire_order, hide_identity=True)\n    padded = np.pad(matrix, ((0, 2), (0, 1)))\n    reconstructed = sum((complex(coefficient) * qml.matrix(operator, wire_order=wire_order) for coefficient, operator in zip(coefficients, operators)))\n    np.testing.assert_allclose(reconstructed, padded, rtol=0, atol=1e-12)\n    expected = _pauli_basis_coefficients(padded)\n    for coefficient, operator in zip(coefficients, operators):\n        operator_matrix = qml.matrix(operator, wire_order=wire_order)\n        matching_words = [word for word in expected if np.allclose(operator_matrix, np.kron(_PAULIS[word[0]], _PAULIS[word[1]]), rtol=0, atol=1e-12)]\n        assert len(matching_words) == 1\n        np.testing.assert_allclose(coefficient, expected[matching_words[0]], rtol=0, atol=1e-12)\n\ndef test_sparse_generalized_decomposition_combines_duplicates_and_drops_zeros_s0_3():\n    matrix = sp.coo_matrix((np.array([2j, -2j, 3, 0], dtype=complex), (np.array([0, 0, 1, 0]), np.array([1, 1, 0, 0]))), shape=(2, 2))\n    coefficients, terms = _generalized_pauli_decompose_sparse(matrix, pauli=True)\n    actual = _term_coefficients(coefficients, terms, (0,))\n    assert set(actual) == {'X', 'Y'}\n    np.testing.assert_allclose(actual['X'], 1.5, atol=1e-12)\n    np.testing.assert_allclose(actual['Y'], -1.5j, atol=1e-12)\n    coefficients, terms = _generalized_pauli_decompose_sparse(sp.csr_matrix((2, 2)), pauli=True)\n    assert len(coefficients) == 0\n    assert terms == []\n\n@pytest.mark.parametrize('sparse_format', [sp.coo_matrix, sp.csr_matrix, sp.csc_matrix])\ndef test_pauli_decompose_hermitian_dense_and_sparse_s0_4(sparse_format):\n    matrix = np.array([[2, 1 + 2j, 0, -0.5j], [1 - 2j, -1, 3, 0], [0, 3, 0.25, 2 - 1j], [0.5j, 0, 2 + 1j, 4]], dtype=complex)\n    expected = _pauli_basis_coefficients(matrix)\n    wire_order = ('u', 'v')\n    for argument in (matrix, sparse_format(matrix)):\n        sentence = pauli_decompose(argument, pauli=True, wire_order=wire_order, hide_identity=True)\n        actual = _sentence_coefficients(sentence, wire_order)\n        assert set(actual) == {word for word, coefficient in expected.items() if abs(coefficient) > 1e-12}\n        for word, coefficient in actual.items():\n            np.testing.assert_allclose(coefficient, expected[word], rtol=0, atol=1e-12)\n            assert abs(coefficient.imag) < 1e-12\n        np.testing.assert_allclose(qml.matrix(sentence, wire_order=wire_order), matrix, rtol=0, atol=1e-12)\n        hamiltonian = pauli_decompose(argument, wire_order=wire_order)\n        np.testing.assert_allclose(qml.matrix(hamiltonian, wire_order=wire_order), matrix, rtol=0, atol=1e-12)\n\n@pytest.mark.parametrize('as_sparse', [False, True])\ndef test_pauli_decompose_nonhermitian_requires_opt_out_s0_5(as_sparse):\n    matrix = np.array([[1 + 2j, 3 - 1j], [-2j, -4]], dtype=complex)\n    argument = sp.csr_matrix(matrix) if as_sparse else matrix\n    with pytest.raises(ValueError, match='not Hermitian'):\n        pauli_decompose(argument, pauli=True)\n    sentence = pauli_decompose(argument, pauli=True, check_hermitian=False)\n    expected = _pauli_basis_coefficients(matrix)\n    actual = _sentence_coefficients(sentence, (0,))\n    assert set(actual) == set(expected)\n    for word in expected:\n        np.testing.assert_allclose(actual[word], expected[word], rtol=0, atol=1e-12)\n    np.testing.assert_allclose(qml.matrix(sentence, wire_order=(0,)), matrix, atol=1e-12)\n\ndef test_decomposition_shape_and_wire_validation_s0_6():\n    assert _validate_and_normalize_decomposition_inputs((4, 4)) == (2, range(2))\n    assert _validate_and_normalize_decomposition_inputs((2, 2), wire_order=('named',)) == (1, ('named',))\n    with pytest.raises(ValueError, match='square'):\n        _validate_and_normalize_decomposition_inputs((2, 3))\n    with pytest.raises(ValueError, match='power of 2'):\n        _validate_and_normalize_decomposition_inputs((3, 3))\n    with pytest.raises(ValueError, match='number of wires'):\n        _validate_and_normalize_decomposition_inputs((4, 4), wire_order=('only_one',))\n    with pytest.raises(ValueError, match='empty'):\n        _validate_and_normalize_decomposition_inputs((0, 0), is_sparse=True)\n    for shape, message in [((0, 0), 'empty'), ((2, 3), 'square'), ((3, 3), 'power of 2')]:\n        with pytest.raises(ValueError, match=message):\n            _validate_sparse_matrix_shape(shape)\n        with pytest.raises(ValueError):\n            pauli_decompose(sp.csr_matrix(shape), pauli=True)\n    _validate_sparse_matrix_shape((8, 8))\n\ndef test_sparse_hermiticity_check_distinguishes_tolerance_and_real_violations_s0_7():\n    hermitian = sp.csr_matrix(np.array([[1, 2 + 3j], [2 - 3j, -1]], dtype=complex))\n    _check_hermitian_sparse(hermitian)\n    nearly_hermitian = hermitian.copy().tolil()\n    nearly_hermitian[0, 1] += 1e-09\n    _check_hermitian_sparse(nearly_hermitian.tocsr())\n    nonhermitian = hermitian.copy().tolil()\n    nonhermitian[0, 1] += 0.0001\n    with pytest.raises(ValueError, match='not Hermitian'):\n        _check_hermitian_sparse(nonhermitian.tocsr())\n\ndef test_pauli_sentence_dispatch_primitives_products_sums_and_scalars_s0_8():\n    from pennylane.pauli import PauliSentence, PauliWord\n    primitives = [(qml.X('a'), PauliWord({'a': 'X'})), (qml.Y('a'), PauliWord({'a': 'Y'})), (qml.Z('a'), PauliWord({'a': 'Z'})), (qml.Identity('a'), PauliWord({}))]\n    for operator, word in primitives:\n        assert dict(_pauli_sentence(operator)) == {word: 1.0}\n        assert dict(pauli_sentence(operator)) == {word: 1.0}\n        assert is_pauli_sentence(operator)\n    product = qml.prod(qml.X('a'), qml.Y('a'), qml.Z('b'))\n    product_sentence = _pauli_sentence(product)\n    np.testing.assert_allclose(product_sentence[PauliWord({'a': 'Z', 'b': 'Z'})], 1j, atol=1e-12)\n    assert len(product_sentence) == 1\n    expression = qml.s_prod(-2.5, qml.sum(qml.X('a'), qml.s_prod(2j, qml.Y('b'))))\n    sentence = _pauli_sentence(expression)\n    assert set(sentence) == {PauliWord({'a': 'X'}), PauliWord({'b': 'Y'})}\n    np.testing.assert_allclose(sentence[PauliWord({'a': 'X'})], -2.5)\n    np.testing.assert_allclose(sentence[PauliWord({'b': 'Y'})], -5j)\n    combination = qml.Hamiltonian([2.0, -3.0], [qml.prod(qml.X('a'), qml.Z('b')), qml.Y('a')])\n    combined = _pauli_sentence(combination)\n    assert dict(combined) == {PauliWord({'a': 'X', 'b': 'Z'}): 2.0, PauliWord({'a': 'Y'}): -3.0}\n    np.testing.assert_allclose(qml.matrix(combined, wire_order=('a', 'b')), qml.matrix(combination, wire_order=('a', 'b')), atol=1e-12)\n    existing = PauliSentence({PauliWord({'a': 'Z'}): 0.75})\n    assert pauli_sentence(existing) is existing\n    assert dict(pauli_sentence(PauliWord({'a': 'X'}))) == {PauliWord({'a': 'X'}): 1.0}\n\ndef test_pauli_sentence_rejects_non_pauli_operators_s0_9():\n    hadamard = qml.Hadamard(0)\n    assert not is_pauli_sentence(hadamard)\n    with pytest.raises(ValueError, match='linear combination of Pauli'):\n        pauli_sentence(hadamard)\n    with pytest.raises(ValueError, match='linear combination of Pauli'):\n        _pauli_sentence(qml.Hamiltonian([1.0, 2.0], [qml.X(0), hadamard]))\n\n# === Segment 1 ===\nimport itertools\nimport numpy as np\nimport pytest\nimport scipy.sparse as sp\nimport pennylane as qml\nfrom pennylane.pauli.conversion import _generalized_pauli_decompose_sparse, _validate_and_normalize_decomposition_inputs, pauli_decompose\n_PAULIS = {'I': np.eye(2, dtype=complex), 'X': np.array([[0, 1], [1, 0]], dtype=complex), 'Y': np.array([[0, -1j], [1j, 0]], dtype=complex), 'Z': np.diag([1, -1]).astype(complex)}\n\ndef _basis_coefficients(matrix):\n    \"\"\"Independent Hilbert–Schmidt coefficients for a two-qubit matrix.\"\"\"\n    coefficients = {}\n    for first, second in itertools.product('IXYZ', repeat=2):\n        basis = np.kron(_PAULIS[first], _PAULIS[second])\n        coefficients[first + second] = np.trace(basis @ matrix) / 4\n    return coefficients\n\ndef test_sparse_decomposition_matches_complex_hilbert_schmidt_coefficients_s1_1():\n    rng = np.random.default_rng(42)\n    matrix = rng.normal(size=(4, 4)) + 1j * rng.normal(size=(4, 4))\n    original = sp.coo_matrix(matrix)\n    wires = ('right', 'left')\n    coefficients, terms = _generalized_pauli_decompose_sparse(original, wire_order=wires, pauli=True, hide_identity=False)\n    actual = {''.join((letter for letter, _ in term)): complex(coefficient) for coefficient, term in zip(coefficients, terms)}\n    expected = _basis_coefficients(matrix)\n    assert set(actual) == set(expected)\n    for term, coefficient in zip(terms, coefficients):\n        assert [wire for _, wire in term] == list(wires)\n        np.testing.assert_allclose(coefficient, expected[''.join((p for p, _ in term))])\n    np.testing.assert_allclose(sum((actual[word] * np.kron(_PAULIS[word[0]], _PAULIS[word[1]]) for word in actual)), matrix, atol=1e-12)\n    np.testing.assert_allclose(original.toarray(), matrix)\n\ndef test_sparse_padding_and_hidden_identity_preserve_matrix_and_term_wires_s1_2():\n    matrix = np.array([[1 + 2j, 3 - 1j, 0], [0, -2j, 4], [5j, 0, 2]], dtype=complex)\n    padded = np.zeros((4, 4), dtype=complex)\n    padded[:3, :3] = matrix\n    wires = ('upper', 'lower')\n    coefficients, terms = _generalized_pauli_decompose_sparse(sp.csr_matrix(matrix), padding=True, pauli=True, hide_identity=True, wire_order=wires)\n    expected = _basis_coefficients(padded)\n    actual = {}\n    for coefficient, term in zip(coefficients, terms):\n        word = ''.join((dict(((wire, letter) for letter, wire in term)).get(w, 'I') for w in wires))\n        assert word not in actual\n        if word == 'II':\n            assert term == [('I', 'upper'), ('I', 'lower')]\n        else:\n            assert all((letter != 'I' for letter, _ in term))\n        actual[word] = complex(coefficient)\n    assert set(actual) == {word for word, value in expected.items() if not np.isclose(value, 0)}\n    for word, value in actual.items():\n        np.testing.assert_allclose(value, expected[word], atol=1e-12)\n    np.testing.assert_allclose(sum((actual[word] * np.kron(_PAULIS[word[0]], _PAULIS[word[1]]) for word in actual)), padded, atol=1e-12)\n\ndef test_sparse_zero_dimensional_padding_returns_empty_decomposition_s1_3():\n    coefficients, terms = _generalized_pauli_decompose_sparse(sp.coo_matrix((0, 0), dtype=complex), padding=True, pauli=True)\n    assert np.asarray(coefficients).shape == (0,)\n    assert terms == []\n\n@pytest.mark.parametrize('is_sparse', [False, True])\ndef test_normalization_rejects_non_power_of_two_square_matrix_s1_4(is_sparse):\n    with pytest.raises(ValueError, match='power of 2'):\n        _validate_and_normalize_decomposition_inputs((3, 3), wire_order=('a', 'b'), is_sparse=is_sparse)\n\ndef test_sparse_decomposition_rejects_non_power_of_two_without_padding_s1_5():\n    with pytest.raises(ValueError, match='power of 2'):\n        _generalized_pauli_decompose_sparse(sp.eye(3, dtype=complex, format='csr'), pauli=True)\n\n@pytest.mark.parametrize('sparse', [False, True])\ndef test_pauli_decompose_without_hermiticity_check_retains_complex_coefficients_s1_6(sparse):\n    matrix = np.array([[1 + 2j, 0, 0, 3 - 1j], [0, -2j, 0, 0], [0, 0, 2, 0], [4j, 0, 0, -1]], dtype=complex)\n    source = sp.csr_matrix(matrix) if sparse else matrix\n    wires = ('a', 'b')\n    result = pauli_decompose(source, wire_order=wires, check_hermitian=False, pauli=False)\n    coefficients, operators = result.terms()\n    expected = _basis_coefficients(matrix)\n    actual = {}\n    for coefficient, operator in zip(coefficients, operators):\n        operator_matrix = qml.matrix(operator, wire_order=wires)\n        matches = [word for word in expected if np.allclose(operator_matrix, np.kron(_PAULIS[word[0]], _PAULIS[word[1]]))]\n        assert len(matches) == 1\n        word = matches[0]\n        assert word not in actual\n        actual[word] = complex(coefficient)\n    assert set(actual) == {word for word, value in expected.items() if not np.isclose(value, 0)}\n    for word, coefficient in actual.items():\n        np.testing.assert_allclose(coefficient, expected[word], atol=1e-12)\n    assert any((abs(value.imag) > 1e-06 for value in actual.values()))\n    np.testing.assert_allclose(qml.matrix(result, wire_order=wires), matrix, atol=1e-12)\n\n# === Segment 2 ===\nimport numpy as np\nimport pytest\nimport scipy.sparse as sp\nimport pennylane as qml\nfrom pennylane.pauli.conversion import _check_hermitian_sparse, _generalized_pauli_decompose, _generalized_pauli_decompose_sparse, _pauli_sentence, _validate_and_normalize_decomposition_inputs, pauli_decompose, pauli_sentence\n\ndef test_qsc_r1_sparse_hermitian_geth_checks_complex_adjoint_s2_1():\n    hermitian = sp.coo_matrix(np.array([[1.25, 0.4 + 0.7j], [0.4 - 0.7j, -0.5]], dtype=complex))\n    assert hasattr(hermitian, 'getH')\n    np.testing.assert_allclose(hermitian.getH().toarray(), hermitian.toarray(), rtol=1e-06, atol=1e-07)\n    assert not np.allclose(hermitian.toarray(), hermitian.toarray().T)\n    assert not np.allclose(hermitian.toarray(), hermitian.toarray().conj())\n    _check_hermitian_sparse(hermitian)\n    nonhermitian = hermitian.tolil()\n    nonhermitian[0, 1] += 0.3j\n    nonhermitian = nonhermitian.tocoo()\n    expected_max_diff = np.max(np.abs((nonhermitian - nonhermitian.getH()).toarray()))\n    assert expected_max_diff == pytest.approx(0.3)\n    with pytest.raises(ValueError, match='not Hermitian'):\n        _check_hermitian_sparse(nonhermitian)\n\ndef test_qsc_r1_sparse_hermitian_fallback_transposes_and_conjugates_s2_2():\n    calls = []\n\n    class Transposed:\n\n        def __init__(self, matrix):\n            self.matrix = matrix\n\n        def conjugate(self):\n            calls.append('conjugate')\n            result = self.matrix.conjugate()\n            assert not np.allclose(result.toarray(), self.matrix.toarray())\n            return result\n\n    class WithoutGetH:\n\n        def __init__(self, matrix):\n            self.matrix = sp.coo_matrix(matrix)\n\n        def transpose(self):\n            calls.append('transpose')\n            result = self.matrix.transpose()\n            assert not np.allclose(result.toarray(), self.matrix.toarray())\n            return Transposed(result)\n\n        def __sub__(self, other):\n            calls.append('subtract')\n            return self.matrix - other\n    hermitian = np.array([[0.8, -0.2 + 0.9j], [-0.2 - 0.9j, -1.1]], dtype=complex)\n    _check_hermitian_sparse(WithoutGetH(hermitian))\n    assert calls == ['transpose', 'conjugate', 'subtract']\n    calls.clear()\n    nonhermitian = hermitian.copy()\n    nonhermitian[1, 0] += 0.25 + 0.4j\n    expected_max_diff = np.max(np.abs(nonhermitian - nonhermitian.conj().T))\n    with pytest.raises(ValueError, match='not Hermitian') as exc:\n        _check_hermitian_sparse(WithoutGetH(nonhermitian))\n    assert calls == ['transpose', 'conjugate', 'subtract']\n    assert f'{expected_max_diff}' in str(exc.value)\n\ndef test_qsc_r1_dense_sparse_complex_pauli_coefficients_match_trace_oracle_s2_3():\n    rng = np.random.default_rng(42)\n    matrix = rng.normal(size=(4, 4)) + 1j * rng.normal(size=(4, 4))\n    wires = ('right', 'left')\n    paulis = {'I': np.eye(2), 'X': np.array([[0, 1], [1, 0]]), 'Y': np.array([[0, -1j], [1j, 0]]), 'Z': np.diag([1, -1])}\n\n    def coefficients(coeffs, terms):\n        return {''.join((char for char, _ in term)): complex(coeff) for coeff, term in zip(coeffs, terms)}\n    dense = coefficients(*_generalized_pauli_decompose(matrix, wire_order=wires, pauli=True))\n    sparse = coefficients(*_generalized_pauli_decompose_sparse(sp.coo_matrix(matrix), wire_order=wires, pauli=True))\n    assert len(dense) == len(sparse) == 16\n    reconstructed = np.zeros((4, 4), dtype=complex)\n    for first in 'IXYZ':\n        for second in 'IXYZ':\n            word = first + second\n            operator = np.kron(paulis[first], paulis[second])\n            expected = np.trace(operator @ matrix) / 4\n            np.testing.assert_allclose(dense[word], expected, rtol=1e-06, atol=1e-07)\n            np.testing.assert_allclose(sparse[word], expected, rtol=1e-06, atol=1e-07)\n            reconstructed += dense[word] * operator\n    np.testing.assert_allclose(reconstructed, matrix, rtol=1e-06, atol=1e-07)\n    assert abs(dense['IY'].imag) > 0.001\n\ndef test_qsc_r1_public_decomposition_complex_hermitian_and_nonhermitian_s2_4():\n    rng = np.random.default_rng(42)\n    raw = rng.normal(size=(4, 4)) + 1j * rng.normal(size=(4, 4))\n    hermitian = raw + raw.conj().T + 0.7 * np.eye(4)\n    wires = ('right', 'left')\n    for input_matrix in (hermitian, sp.coo_matrix(hermitian)):\n        sentence = pauli_decompose(input_matrix, wire_order=wires, hide_identity=True, pauli=True)\n        np.testing.assert_allclose(sentence.to_mat(wire_order=wires), hermitian, rtol=1e-06, atol=1e-07)\n        for coefficient in sentence.values():\n            assert abs(complex(coefficient).imag) < 1e-07\n    nonhermitian = hermitian.copy()\n    nonhermitian[0, 3] += 0.2 + 0.6j\n    for input_matrix in (nonhermitian, sp.coo_matrix(nonhermitian)):\n        with pytest.raises(ValueError, match='not Hermitian'):\n            pauli_decompose(input_matrix, wire_order=wires)\n        sentence = pauli_decompose(input_matrix, wire_order=wires, pauli=True, check_hermitian=False)\n        np.testing.assert_allclose(sentence.to_mat(wire_order=wires), nonhermitian, rtol=1e-06, atol=1e-07)\n\ndef test_qsc_r1_pauli_arithmetic_dispatch_preserves_complex_product_phase_s2_5():\n    x = qml.PauliX('a')\n    y = qml.PauliY('a')\n    z = qml.PauliZ('a')\n    expression = qml.sum(qml.prod(x, y), qml.s_prod(0.3 - 0.7j, z))\n    expected = (0.3 + 0.3j) * np.diag([1, -1])\n    dispatched = _pauli_sentence(expression)\n    np.testing.assert_allclose(dispatched.to_mat(wire_order=['a']), expected, rtol=1e-06, atol=1e-07)\n    np.testing.assert_allclose(pauli_sentence(expression).to_mat(wire_order=['a']), expected, rtol=1e-06, atol=1e-07)\n\ndef test_qsc_r1_decomposition_shape_and_wire_contracts_s2_6():\n    assert _validate_and_normalize_decomposition_inputs((4, 4), ('right', 'left')) == (2, ('right', 'left'))\n    with pytest.raises(ValueError, match='square'):\n        _validate_and_normalize_decomposition_inputs((2, 3), ('a',))\n    with pytest.raises(ValueError, match='power of 2'):\n        _validate_and_normalize_decomposition_inputs((3, 3))\n    with pytest.raises(ValueError, match='number of wires'):\n        _validate_and_normalize_decomposition_inputs((4, 4), ('only_one',))\n    with pytest.raises(ValueError, match='empty'):\n        _validate_and_normalize_decomposition_inputs((0, 0), is_sparse=True)\n\n# === Segment 3 ===\nimport numpy as np\nimport pytest\nimport scipy.sparse as sp\nfrom pennylane.pauli.conversion import _validate_and_normalize_decomposition_inputs, _validate_sparse_matrix_shape, pauli_decompose\n\ndef test_qsc_r2_dense_validation_rejects_non_power_of_two_dimension_s3_1():\n    matrix = np.eye(3, dtype=complex)\n    with pytest.raises(ValueError, match='Dimension of the matrix should be a power of 2, got \\\\(3, 3\\\\)'):\n        _validate_and_normalize_decomposition_inputs(matrix.shape)\n    with pytest.raises(ValueError, match='Dimension of the matrix should be a power of 2, got \\\\(3, 3\\\\)'):\n        _validate_and_normalize_decomposition_inputs(matrix.shape, is_sparse=True)\n\ndef test_qsc_r2_sparse_shape_validation_rejects_non_power_of_two_dimension_s3_2():\n    with pytest.raises(ValueError, match='Dimension of the matrix should be a power of 2, got \\\\(3, 3\\\\)'):\n        _validate_sparse_matrix_shape((3, 3))\n    matrix = sp.csr_matrix(np.diag([1.0, 2.0, 3.0]).astype(complex))\n    with pytest.raises(ValueError, match='Dimension of the matrix should be a power of 2, got \\\\(3, 3\\\\)'):\n        pauli_decompose(matrix)\n\ndef test_qsc_r2_pauli_decompose_rejects_non_qubit_sized_dense_matrix_s3_3():\n    matrix = np.diag([1.0, 2.0, 3.0]).astype(complex)\n    with pytest.raises(ValueError, match='The matrix should have shape \\\\(2\\\\*\\\\*n, 2\\\\*\\\\*n\\\\), for any qubit number n>=1'):\n        pauli_decompose(matrix, check_hermitian=True)\n    decomposition = pauli_decompose(matrix, check_hermitian=False, pauli=True)\n    reconstructed = decomposition.to_mat(wire_order=[0, 1])\n    expected = np.zeros((4, 4), dtype=complex)\n    expected[:3, :3] = matrix\n    np.testing.assert_allclose(reconstructed, expected, rtol=1e-06, atol=1e-07)\n"
+  },
+  "gen_meta": {
+    "profile": "gpt_luna",
+    "family": "GPT",
+    "protocol": "responses",
+    "endpoint_url": "https://drc.totokens.cc/v1/responses",
+    "requested_model": "gpt-6-luna",
+    "api_calls": 4,
+    "p3_calls_used": 2,
+    "p3_max_calls": 4,
+    "enable_qsemcov": true,
+    "enable_equiv_gate": true,
+    "input_tokens": 22540,
+    "output_tokens": 10642,
+    "reasoning_tokens": 3341,
+    "cached_tokens": 13973,
+    "cache_write_tokens": 0,
+    "total_tokens": 33182,
+    "base_tokens": 15660,
+    "p3_tokens": 17522,
+    "p3_input_tokens": 14204,
+    "p3_output_tokens": 3318,
+    "p3_reasoning_tokens": 895,
+    "p3_cached_tokens": 13973,
+    "p3_cache_write_tokens": 0,
+    "llm_error_count": 0,
+    "p3_llm_error_count": 0,
+    "llm_errors": [],
+    "length_truncations": 0,
+    "p3_length_truncations": 0,
+    "finish_reasons": [
+      "completed",
+      "completed"
+    ],
+    "temperature_echoes": [
+      "1.0"
+    ],
+    "reasoning_echo_sample": {
+      "context": "all_turns",
+      "effort": "medium",
+      "summary": null,
+      "mode": "standard"
+    },
+    "call_records": [
+      {
+        "call_idx": 1,
+        "timestamp": "2026-12-24T01:47:02",
+        "returned_model": "gpt-6-sol",
+        "finish_reason": "completed",
+        "truncated": false,
+        "input_tokens": 7268,
+        "output_tokens": 2446,
+        "reasoning_tokens": 566,
+        "cached_tokens": 7040,
+        "cache_write_tokens": 0,
+        "temperature_echo": 1.0,
+        "reasoning_echo": {
+          "effort": "medium",
+          "context": "all_turns",
+          "summary": null,
+          "mode": "standard"
+        },
+        "wall_sec": 31.92,
+        "retries": 0
+      },
+      {
+        "call_idx": 2,
+        "timestamp": "2026-12-24T01:51:32",
+        "returned_model": "gpt-6-sol",
+        "finish_reason": "completed",
+        "truncated": false,
+        "input_tokens": 6936,
+        "output_tokens": 872,
+        "reasoning_tokens": 329,
+        "cached_tokens": 6933,
+        "cache_write_tokens": 0,
+        "temperature_echo": 1.0,
+        "reasoning_echo": {
+          "context": "all_turns",
+          "effort": "medium",
+          "summary": null,
+          "mode": "standard"
+        },
+        "wall_sec": 14.59,
+        "retries": 0
+      }
+    ],
+    "gen_wall_sec": 913.12,
+    "base_wall_sec": 189.93,
+    "p3_wall_sec": 723.19,
+    "diag_probe_wall_sec": 179.0,
+    "returned_models": [
+      "gpt-6-sol"
+    ],
+    "toolbox_sha256": "e28a9c40cbe8c839e85ce1c4b2b4103b435cc13cf96579895c2dade2db55b52c",
+    "qsemcov_sha256": "f50f247e8b7093909b8082f7bd25b1d80cefd76f361b65fbf041ac34a81a93a2",
+    "candidate_fn_stats": {
+      "cand_passed_fns": 9,
+      "cand_failed_fns": 0,
+      "cand_total_fns": 9,
+      "accepted_fns": 9,
+      "rejected_runtime_d": 0,
+      "candidate_fp_rate_pct": 0.0
+    },
+    "qsemcov_initial_pct": 71.43,
+    "qsemcov_final_pct": 71.43,
+    "qsemcov_logs": [
+      {
+        "tag": "R1_pre",
+        "wall_sec": 23.53,
+        "error": "",
+        "qsemcov_pct": 71.43,
+        "aic_satisfied": 5,
+        "aic_total": 7,
+        "aic_collapsed": 0,
+        "tds_keys_hit": 0,
+        "tds_keys_total": 0,
+        "pcv_satisfied": 0,
+        "pcv_total": 0,
+        "pcv_collapsed": 0
+      },
+      {
+        "tag": "QSEMCOV_R1_att1_post",
+        "wall_sec": 20.24,
+        "error": "",
+        "qsemcov_pct": 71.43,
+        "aic_satisfied": 5,
+        "aic_total": 7,
+        "aic_collapsed": 0,
+        "tds_keys_hit": 0,
+        "tds_keys_total": 0,
+        "pcv_satisfied": 0,
+        "pcv_total": 0,
+        "pcv_collapsed": 0
+      },
+      {
+        "tag": "R2_pre",
+        "wall_sec": 25.068,
+        "error": "",
+        "qsemcov_pct": 71.43,
+        "aic_satisfied": 5,
+        "aic_total": 7,
+        "aic_collapsed": 0,
+        "tds_keys_hit": 0,
+        "tds_keys_total": 0,
+        "pcv_satisfied": 0,
+        "pcv_total": 0,
+        "pcv_collapsed": 0
+      },
+      {
+        "tag": "QSEMCOV_R2_att1_post",
+        "wall_sec": 20.498,
+        "error": "",
+        "qsemcov_pct": 71.43,
+        "aic_satisfied": 5,
+        "aic_total": 7,
+        "aic_collapsed": 0,
+        "tds_keys_hit": 0,
+        "tds_keys_total": 0,
+        "pcv_satisfied": 0,
+        "pcv_total": 0,
+        "pcv_collapsed": 0
+      },
+      {
+        "tag": "FINAL",
+        "wall_sec": 22.242,
+        "error": "",
+        "qsemcov_pct": 71.43,
+        "aic_satisfied": 5,
+        "aic_total": 7,
+        "aic_collapsed": 0,
+        "tds_keys_hit": 0,
+        "tds_keys_total": 0,
+        "pcv_satisfied": 0,
+        "pcv_total": 0,
+        "pcv_collapsed": 0
+      }
+    ],
+    "round_logs": [
+      {
+        "tag": "QSEMCOV_R1",
+        "attempt": 1,
+        "verdict": "VALID_PASS",
+        "wall_sec": 34.286,
+        "equiv_gate_status": "NOT_TRIGGERED",
+        "equiv_gate_rejected": [],
+        "qsemcov_after_pct": 71.43,
+        "continued_after_pass": false,
+        "cand_passed_fns": 6,
+        "cand_failed_fns": 0,
+        "cand_total_fns": 6,
+        "rejected_runtime_d": 0,
+        "accepted_fns": 6
+      },
+      {
+        "tag": "QSEMCOV_R2",
+        "attempt": 1,
+        "verdict": "VALID_PASS",
+        "wall_sec": 35.789,
+        "equiv_gate_status": "NOT_TRIGGERED",
+        "equiv_gate_rejected": [],
+        "qsemcov_after_pct": 71.43,
+        "continued_after_pass": false,
+        "cand_passed_fns": 3,
+        "cand_failed_fns": 0,
+        "cand_total_fns": 3,
+        "rejected_runtime_d": 0,
+        "accepted_fns": 3
+      }
+    ],
+    "eqgate_audit": [
+      {
+        "tag": "QSEMCOV_R1",
+        "attempt": 1,
+        "gate_status": "NOT_TRIGGERED",
+        "triggered_count": 0,
+        "pre_gate_test_count": 6,
+        "kept_test_count": 6,
+        "rejected_count": 0,
+        "pre_gate_tests": [
+          "test_qsc_r1_decomposition_shape_and_wire_contracts",
+          "test_qsc_r1_dense_sparse_complex_pauli_coefficients_match_trace_oracle",
+          "test_qsc_r1_pauli_arithmetic_dispatch_preserves_complex_product_phase",
+          "test_qsc_r1_public_decomposition_complex_hermitian_and_nonhermitian",
+          "test_qsc_r1_sparse_hermitian_fallback_transposes_and_conjugates",
+          "test_qsc_r1_sparse_hermitian_geth_checks_complex_adjoint"
+        ],
+        "kept_tests": [
+          "test_qsc_r1_decomposition_shape_and_wire_contracts",
+          "test_qsc_r1_dense_sparse_complex_pauli_coefficients_match_trace_oracle",
+          "test_qsc_r1_pauli_arithmetic_dispatch_preserves_complex_product_phase",
+          "test_qsc_r1_public_decomposition_complex_hermitian_and_nonhermitian",
+          "test_qsc_r1_sparse_hermitian_fallback_transposes_and_conjugates",
+          "test_qsc_r1_sparse_hermitian_geth_checks_complex_adjoint"
+        ],
+        "rejected": []
+      },
+      {
+        "tag": "QSEMCOV_R2",
+        "attempt": 1,
+        "gate_status": "NOT_TRIGGERED",
+        "triggered_count": 0,
+        "pre_gate_test_count": 3,
+        "kept_test_count": 3,
+        "rejected_count": 0,
+        "pre_gate_tests": [
+          "test_qsc_r2_dense_validation_rejects_non_power_of_two_dimension",
+          "test_qsc_r2_pauli_decompose_rejects_non_qubit_sized_dense_matrix",
+          "test_qsc_r2_sparse_shape_validation_rejects_non_power_of_two_dimension"
+        ],
+        "kept_tests": [
+          "test_qsc_r2_dense_validation_rejects_non_power_of_two_dimension",
+          "test_qsc_r2_pauli_decompose_rejects_non_qubit_sized_dense_matrix",
+          "test_qsc_r2_sparse_shape_validation_rejects_non_power_of_two_dimension"
+        ],
+        "rejected": []
+      }
+    ],
+    "eqgate_rejected_total": 0,
+    "token_usage_complete": true,
+    "infra_retry_count": 0,
+    "shared_base": "gpt_luna/pennylane.pauli.conversion/seed42",
+    "task_order": 3,
+    "pre_gate_py_sha256": "357ec14f8f788613932a3e67e78a7f9b6471577411b44359b7793bb83472b068"
+  },
+  "base_state": null,
+  "sha256": "410589c56756e31657d44492fcb39d5350f4ccdee8d7c83249534a01c7a7f1f8"
+}

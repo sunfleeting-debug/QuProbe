@@ -1,0 +1,211 @@
+{
+  "schema": 1,
+  "generation_id": "966b3e560f9c48e4a1f4ae9cb653aece",
+  "method": "QSemCov_NoObs_SameBudget",
+  "module_import": "qutip.solver.sode.rouchon",
+  "freeze_id": "9747b26b95c89d78d164314da4938119e861fda039366bfb4526072a4baec1c0",
+  "base_id": "48aee3e0c9a4d17e912cb3a170e6899d78bb3ae86d4041947ef18b0786906387",
+  "codes": {
+    "QSemCov_NoObs_SameBudget": "# === Segment 0 ===\nfrom types import SimpleNamespace\nimport numpy as np\nimport pytest\nfrom numpy.testing import assert_allclose\nfrom qutip import Qobj, QobjEvo, basis, destroy, ket2dm, liouvillian, qeye, sigmax, sigmay, sigmaz, stack_columns, tensor, unstack_columns\nfrom qutip.solver.sode.rouchon import RouchonSODE, StochasticSolver, Wiener\n\ndef _make_rhs(H, sc_ops=(), c_ops=(), issuper=False):\n    registrations = []\n    rhs = SimpleNamespace(H=H if isinstance(H, QobjEvo) else QobjEvo(H), sc_ops=[op if isinstance(op, QobjEvo) else QobjEvo(op) for op in sc_ops], c_ops=[op if isinstance(op, QobjEvo) else QobjEvo(op) for op in c_ops], issuper=issuper, _register_feedback=registrations.append)\n    return (rhs, registrations)\n\ndef _initial_state(density=False, composite=False):\n    if composite:\n        ket = Qobj(np.array([1 + 2j, -2 + 0.5j, 0.7 - 1j, 1.3 + 0.2j]), dims=[[2, 2], [1, 1]]).unit()\n        if density:\n            other = Qobj(np.array([0.4j, 1 - 0.3j, -0.6 + 0.8j, 0.9]), dims=[[2, 2], [1, 1]]).unit()\n    else:\n        ket = Qobj(np.array([1 + 2j, -0.7 + 0.4j])).unit()\n        if density:\n            other = Qobj(np.array([0.2 - 0.6j, 1 + 0.3j])).unit()\n    return 0.73 * ket2dm(ket) + 0.27 * ket2dm(other) if density else ket\n\ndef _data_state(state, density):\n    return stack_columns(state.data) if density else state.data.copy()\n\ndef _matrix_state(data, density):\n    return (unstack_columns(data) if density else data).to_array()\n\ndef _reference_step(rhs, state, t, dt, dw):\n    \"\"\"Independent dense implementation of the normalized Rouchon map.\"\"\"\n    H = rhs.H(t).full()\n    monitored = [op(t).full() for op in rhs.sc_ops]\n    unmonitored = [op(t).full() for op in rhs.c_ops]\n    drift = -1j * H\n    for op in monitored + unmonitored:\n        drift = drift - 0.5 * op.conj().T @ op\n    measurements = []\n    for op, increment in zip(monitored, dw):\n        observable = op + op.conj().T\n        if rhs.issuper:\n            mean = np.trace(observable @ state)\n        else:\n            mean = (state.conj().T @ observable @ state).item()\n        measurements.append(mean * dt + increment)\n    K = np.eye(H.shape[0], dtype=complex) + dt * drift\n    for i, op in enumerate(monitored):\n        dy = measurements[i]\n        K += dy * op + 0.5 * (dy ** 2 - dt) * (op @ op)\n        for j in range(i):\n            K += dy * measurements[j] * (monitored[j] @ op)\n    if rhs.issuper:\n        result = K @ state @ K.conj().T\n        for op in unmonitored:\n            result += dt * op @ state @ op.conj().T\n        return result / np.trace(result)\n    result = K @ state\n    return result / np.linalg.norm(result)\n\ndef _assert_physical(state, density, atol=2e-12):\n    if density:\n        assert_allclose(state, state.conj().T, atol=atol, rtol=0)\n        assert_allclose(np.trace(state), 1, atol=atol, rtol=0)\n        assert np.linalg.eigvalsh(state).min() >= -atol\n    else:\n        assert_allclose(np.vdot(state, state), 1, atol=atol, rtol=0)\n\ndef test_defaults_options_are_independent_and_integrator_is_registered_s0_1():\n    rhs, _ = _make_rhs(0.3 * sigmaz())\n    first = RouchonSODE(rhs, {})\n    second = RouchonSODE(rhs, {'dt': 0.03125, 'tol': 2e-08})\n    assert first.options['dt'] == 0.0001\n    assert first.options['tol'] == 1e-07\n    assert second.options['dt'] == 0.03125\n    assert second.options['tol'] == 2e-08\n    assert first.options is not second.options\n    assert first.options is not RouchonSODE.integrator_options\n    second.options = {'dt': 0.015625}\n    assert second.options['dt'] == 0.015625\n    assert second.options['tol'] == 2e-08\n    assert first.options['dt'] == 0.0001\n    assert RouchonSODE.integrator_options == {'dt': 0.0001, 'tol': 1e-07}\n    assert StochasticSolver.avail_integrators()['rouchon'] is RouchonSODE\n\ndef test_premade_liouvillian_is_rejected_s0_2():\n    rhs, registrations = _make_rhs(liouvillian(0.2 * sigmax(), [0.1 * destroy(2)]), issuper=True)\n    with pytest.raises(TypeError, match='premade Liouvillian'):\n        RouchonSODE(rhs, {})\n    assert registrations == []\n\n@pytest.mark.parametrize('storage', ['dense', 'csr'])\ndef test_constructed_operators_match_exact_noncommuting_products_s0_3(storage):\n    H = (0.3 * sigmax() + 0.17 * sigmay()).to(storage)\n    monitored = [(0.2 * destroy(2) + 0.07j * sigmaz()).to(storage), (0.11 * sigmax() + 0.08j * sigmay()).to(storage)]\n    unmonitored = [(0.13 * sigmaz()).to(storage)]\n    rhs, _ = _make_rhs(H, monitored, unmonitored, issuper=True)\n    solver = RouchonSODE(rhs, {})\n    expected_drift = -1j * H.full()\n    for op in monitored + unmonitored:\n        expected_drift -= 0.5 * op.full().conj().T @ op.full()\n    assert solver.num_collapses == 2\n    assert solver._issuper is True\n    assert [len(row) for row in solver.scc] == [1, 2]\n    assert_allclose(solver.M(0).full(), expected_drift, atol=1e-14)\n    for i, op in enumerate(monitored):\n        assert_allclose(solver.cpcds[i](0).full(), op.full() + op.full().conj().T, atol=1e-14)\n        for j in range(i + 1):\n            assert_allclose(solver.scc[i][j](0).full(), monitored[j].full() @ op.full(), atol=1e-14)\n\n@pytest.mark.parametrize('density', [False, True])\n@pytest.mark.parametrize('composite', [False, True])\n@pytest.mark.parametrize('storage', ['dense', 'csr'])\ndef test_multistep_matches_dense_reference_and_preserves_quantum_invariants_s0_4(density, composite, storage):\n    dt = 0.015625\n    if composite:\n        H0 = 0.23 * tensor(sigmax(), sigmay()) + 0.19 * tensor(qeye(2), sigmaz())\n        monitored = [0.21 * tensor(destroy(2), qeye(2)), 0.17 * tensor(sigmaz(), sigmax()) + 0.04j * tensor(sigmay(), qeye(2))]\n        unmonitored = [0.12 * tensor(qeye(2), destroy(2))] if density else []\n    else:\n        H0 = 0.23 * sigmax() + 0.19 * sigmay()\n        monitored = [0.21 * destroy(2), 0.17 * sigmaz() + 0.04j * sigmay()]\n        unmonitored = [0.12 * destroy(2)] if density else []\n    H = QobjEvo([H0.to(storage), [0.09 * H0.to(storage), lambda t: np.cos(1.7 * t)]])\n    rhs, registrations = _make_rhs(H, [op.to(storage) for op in monitored], [op.to(storage) for op in unmonitored], density)\n    solver = RouchonSODE(rhs, {'dt': dt})\n    initial = _initial_state(density, composite)\n    solver.set_state(0.125, _data_state(initial, density), np.random.default_rng(42))\n    assert registrations == [solver.wiener]\n    assert solver._is_set\n    expected = initial.full()\n    start = solver.t\n    for step_count in (1, 3, 2):\n        increments = solver.wiener.dW(start, step_count)[:, 0, :].copy()\n        for index, increment in enumerate(increments):\n            expected = _reference_step(rhs, expected, start + index * dt, dt, increment)\n        t, actual, noise = solver.integrate(start + step_count * dt)\n        assert t == start + step_count * dt\n        assert_allclose(noise, increments.sum(axis=0), atol=1e-15, rtol=0)\n        matrix = _matrix_state(actual, density)\n        assert_allclose(matrix, expected, atol=3e-13, rtol=3e-13)\n        _assert_physical(matrix, density)\n        start = t\n\n@pytest.mark.parametrize('density', [False, True])\ndef test_no_collapse_map_matches_normalized_euler_and_short_time_unitary_s0_5(density):\n    dt = 1 / 4096\n    H = 0.31 * sigmax() + 0.27 * sigmay() - 0.13 * sigmaz()\n    rhs, _ = _make_rhs(H, issuper=density)\n    solver = RouchonSODE(rhs, {'dt': dt})\n    initial = _initial_state(density)\n    solver.set_state(0, _data_state(initial, density), np.random.default_rng(42))\n    expected = initial.full()\n    for index in range(8):\n        expected = _reference_step(rhs, expected, index * dt, dt, [])\n    t, result, noise = solver.integrate(8 * dt)\n    actual = _matrix_state(result, density)\n    U = (-1j * H * t).expm().full()\n    exact = U @ initial.full()\n    if density:\n        exact = exact @ U.conj().T\n    assert t == 8 * dt\n    assert noise.shape == (0,)\n    assert_allclose(actual, expected, atol=2e-13, rtol=2e-13)\n    assert_allclose(actual, exact, atol=3e-07, rtol=0)\n    _assert_physical(actual, density)\n\ndef test_unmonitored_decay_has_exact_one_step_population_update_s0_6():\n    dt = 0.03125\n    rate = 0.7\n    rho = ket2dm(basis(2, 1))\n    rhs, _ = _make_rhs(0 * sigmaz(), c_ops=[np.sqrt(rate) * destroy(2)], issuper=True)\n    solver = RouchonSODE(rhs, {'dt': dt})\n    solver.set_state(0, stack_columns(rho.data), np.random.default_rng(42))\n    _, result, noise = solver.integrate(dt)\n    excited_weight = (1 - rate * dt / 2) ** 2\n    ground_weight = rate * dt\n    expected = np.diag([ground_weight, excited_weight])\n    expected /= ground_weight + excited_weight\n    assert noise.shape == (0,)\n    assert_allclose(unstack_columns(result).to_array(), expected, atol=1e-14)\n    _assert_physical(unstack_columns(result).to_array(), True)\n\n@pytest.mark.parametrize('fraction', [0, 0.49])\ndef test_under_minimum_step_warns_and_leaves_state_and_time_unchanged_s0_7(fraction):\n    dt = 0.03125\n    rhs, _ = _make_rhs(0.2 * sigmay(), [0.1 * sigmax()])\n    solver = RouchonSODE(rhs, {'dt': dt})\n    initial = _initial_state()\n    solver.set_state(0.25, initial.data.copy(), np.random.default_rng(42))\n    original = solver.state\n    with pytest.warns(RuntimeWarning, match='Step under minimum step'):\n        t, state, noise = solver.integrate(0.25 + fraction * dt)\n    assert t == solver.t == 0.25\n    assert state is original\n    assert solver.state is original\n    assert_allclose(state.to_array(), initial.full(), atol=0, rtol=0)\n    assert_allclose(noise, [0], atol=0, rtol=0)\n\ndef test_decreasing_time_is_rejected_without_mutating_state_s0_8():\n    rhs, _ = _make_rhs(sigmaz(), [0.1 * sigmax()])\n    solver = RouchonSODE(rhs, {'dt': 0.03125})\n    initial = _initial_state()\n    solver.set_state(0.25, initial.data.copy(), np.random.default_rng(42))\n    with pytest.raises(ValueError, match='increasing times'):\n        solver.integrate(0.125)\n    assert solver.t == 0.25\n    assert_allclose(solver.state.to_array(), initial.full(), atol=0, rtol=0)\n\n@pytest.mark.parametrize(('requested_steps', 'actual_steps'), [(1.49, 1), (1.51, 2), (2.5, 2), (2.75, 3)])\ndef test_requested_time_rounds_to_nearest_internal_step_s0_9(requested_steps, actual_steps):\n    dt = 0.03125\n    rhs, _ = _make_rhs(0.2 * sigmay(), [0.13 * destroy(2)])\n    solver = RouchonSODE(rhs, {'dt': dt})\n    initial = _initial_state()\n    solver.set_state(0, initial.data.copy(), np.random.default_rng(42))\n    increments = solver.wiener.dW(0, actual_steps)[:, 0, :].copy()\n    expected = initial.full()\n    for index, increment in enumerate(increments):\n        expected = _reference_step(rhs, expected, index * dt, dt, increment)\n    t, state, noise = solver.integrate(requested_steps * dt)\n    assert t == actual_steps * dt\n    assert_allclose(noise, increments.sum(axis=0), atol=1e-15, rtol=0)\n    assert_allclose(state.to_array(), expected, atol=2e-13, rtol=2e-13)\n\n@pytest.mark.parametrize('density', [False, True])\ndef test_copy_argument_controls_aliasing_without_changing_results_s0_10(density):\n    dt = 0.015625\n    rhs, _ = _make_rhs(0.3 * sigmay(), [0.12 * sigmax()], issuper=density)\n    solver = RouchonSODE(rhs, {'dt': dt})\n    initial = _initial_state(density)\n    solver.set_state(0, _data_state(initial, density), np.random.default_rng(42))\n    _, copied, _ = solver.integrate(dt, copy=True)\n    assert copied is not solver.state\n    assert_allclose(copied.to_array(), solver.state.to_array(), atol=0, rtol=0)\n    saved = copied.to_array().copy()\n    _, aliased, _ = solver.integrate(2 * dt, copy=False)\n    assert aliased is solver.state\n    assert_allclose(aliased.to_array(), solver.state.to_array(), atol=0, rtol=0)\n    assert_allclose(copied.to_array(), saved, atol=0, rtol=0)\n    _assert_physical(_matrix_state(aliased, density), density)\n\n@pytest.mark.parametrize('density', [False, True])\ndef test_existing_wiener_and_soft_reset_preserve_noise_and_trajectory_s0_11(density):\n    dt = 0.015625\n    rhs, registrations = _make_rhs(0.2 * sigmax() + 0.1 * sigmaz(), [0.13 * destroy(2)], issuper=density)\n    initial = _initial_state(density)\n    noise = Wiener(0, dt, np.random.default_rng(42), (1, 1))\n    solver = RouchonSODE(rhs, {'dt': dt})\n    solver.set_state(0, _data_state(initial, density), noise)\n    assert solver.wiener is noise\n    solver.integrate(2 * dt)\n    before = solver.state.to_array().copy()\n    old_t = solver.t\n    solver.reset()\n    assert solver.t == old_t\n    assert solver.wiener is noise\n    assert registrations == [noise, noise]\n    assert_allclose(solver.state.to_array(), before, atol=0, rtol=0)\n    reference = RouchonSODE(rhs, {'dt': dt})\n    reference.set_state(0, _data_state(initial, density), np.random.default_rng(42))\n    reference.integrate(2 * dt)\n    expected_t, expected_state, expected_noise = reference.integrate(5 * dt)\n    actual_t, actual_state, actual_noise = solver.integrate(5 * dt)\n    assert actual_t == expected_t == 5 * dt\n    assert_allclose(actual_noise, expected_noise, atol=0, rtol=0)\n    assert_allclose(actual_state.to_array(), expected_state.to_array(), atol=2e-13, rtol=0)\n    _assert_physical(_matrix_state(actual_state, density), density)\n\n@pytest.mark.parametrize('initialized', [False, True])\ndef test_hard_reset_is_explicitly_unsupported_s0_12(initialized):\n    rhs, _ = _make_rhs(0.2 * sigmaz())\n    solver = RouchonSODE(rhs, {'dt': 0.03125})\n    if initialized:\n        initial = _initial_state()\n        solver.set_state(0.125, initial.data.copy(), np.random.default_rng(42))\n        before = solver.state.to_array().copy()\n    with pytest.raises(NotImplementedError, match='not supported'):\n        solver.reset(hard=True)\n    if initialized:\n        assert solver.t == 0.125\n        assert_allclose(solver.state.to_array(), before, atol=0, rtol=0)\n\ndef test_soft_reset_before_initialization_does_not_register_feedback_s0_13():\n    rhs, registrations = _make_rhs(0.2 * sigmaz())\n    solver = RouchonSODE(rhs, {'dt': 0.03125})\n    solver.reset()\n    assert registrations == []\n    assert solver.options['dt'] == 0.03125\n    initial = _initial_state()\n    solver.set_state(0, initial.data.copy(), np.random.default_rng(42))\n    _, result, noise = solver.integrate(0.03125)\n    expected = _reference_step(rhs, initial.full(), 0, 0.03125, [])\n    assert noise.shape == (0,)\n    assert_allclose(result.to_array(), expected, atol=2e-13, rtol=0)\n\n# === Segment 1 ===\nfrom types import SimpleNamespace\nimport numpy as np\nimport pytest\nfrom numpy.testing import assert_allclose\nfrom qutip import Qobj, QobjEvo, liouvillian, stack_columns, unstack_columns\nfrom qutip.solver.sode.rouchon import RouchonSODE, Wiener\n\ndef _qsc_inputs(d, seed=42):\n    rng = np.random.default_rng(seed)\n    a = rng.normal(size=(d, d)) + 1j * rng.normal(size=(d, d))\n    h = 0.17 * (a + a.conj().T)\n    b = rng.normal(size=(d, d)) + 1j * rng.normal(size=(d, d))\n    rho = b @ b.conj().T\n    rho /= np.trace(rho)\n    psi = rng.normal(size=d) + 1j * rng.normal(size=d)\n    psi /= np.linalg.norm(psi)\n    ops = [0.13 * (rng.normal(size=(d, d)) + 1j * rng.normal(size=(d, d))) for _ in range(4)]\n    return (h, rho, psi[:, None], ops)\n\ndef _qsc_integrator(h, c_ops, sc_ops, mixed, dt=0.0125):\n    feedback = []\n    rhs = SimpleNamespace(H=h if isinstance(h, QobjEvo) else QobjEvo(Qobj(h)), c_ops=[op if isinstance(op, QobjEvo) else QobjEvo(Qobj(op)) for op in c_ops], sc_ops=[op if isinstance(op, QobjEvo) else QobjEvo(Qobj(op)) for op in sc_ops], issuper=mixed, _register_feedback=feedback.append)\n    return (RouchonSODE(rhs, {'dt': dt}), feedback)\n\ndef _qsc_reference_step(h, c_ops, sc_ops, state, dt, dw, mixed):\n    d = h.shape[0]\n    density = state if mixed else state @ state.conj().T\n    dy = [np.trace((c + c.conj().T) @ density).real * dt + increment for c, increment in zip(sc_ops, dw)]\n    drift = -1j * h\n    for c in list(c_ops) + list(sc_ops):\n        drift = drift - 0.5 * c.conj().T @ c\n    k = np.eye(d, dtype=complex) + dt * drift\n    for i, c in enumerate(sc_ops):\n        k += dy[i] * c\n        k += 0.5 * (dy[i] ** 2 - dt) * (c @ c)\n        for j in range(i):\n            k += dy[i] * dy[j] * (sc_ops[j] @ c)\n    if mixed:\n        result = k @ state @ k.conj().T\n        for c in c_ops:\n            result += dt * c @ state @ c.conj().T\n        return result / np.trace(result)\n    result = k @ state\n    return result / np.linalg.norm(result)\n\ndef _qsc_assert_state(actual, expected, mixed):\n    if mixed:\n        assert_allclose(actual, expected, rtol=1e-11, atol=1e-12)\n        assert_allclose(actual, actual.conj().T, atol=1e-12)\n        assert_allclose(np.trace(actual), 1.0, atol=1e-12)\n        assert np.linalg.eigvalsh(actual).min() >= -1e-12\n    else:\n        actual_dm = actual @ actual.conj().T\n        expected_dm = expected @ expected.conj().T\n        assert_allclose(actual_dm, expected_dm, rtol=1e-11, atol=1e-12)\n        assert_allclose(np.vdot(actual, actual), 1.0, atol=1e-12)\n        y = np.zeros_like(actual_dm)\n        y[0, 1], y[1, 0] = (-1j, 1j)\n        assert_allclose(np.trace(y @ actual_dm), np.trace(y @ expected_dm), rtol=1e-11, atol=1e-12)\n\n@pytest.mark.parametrize('mixed', [False, True])\n@pytest.mark.parametrize('d', [2, 3])\n@pytest.mark.parametrize('n_sc', [0, 1, 3])\ndef test_qsc_noobs_r1_step_matches_complex_matrix_oracle_s1_1(mixed, d, n_sc):\n    h, rho, psi, ops = _qsc_inputs(d)\n    c_ops = [ops[3]] if mixed else []\n    sc_ops = ops[:n_sc]\n    solver, feedback = _qsc_integrator(h, c_ops, sc_ops, mixed)\n    initial = rho if mixed else psi\n    data = stack_columns(Qobj(initial).data) if mixed else Qobj(initial).data\n    solver.set_state(0.137, data, np.random.default_rng(123))\n    assert feedback == [solver.wiener]\n    assert solver.num_collapses == n_sc\n    expected_drift = -1j * h\n    for c in c_ops + sc_ops:\n        expected_drift -= 0.5 * c.conj().T @ c\n    assert_allclose(solver.M(0.137).full(), expected_drift, atol=1e-14)\n    for i, c in enumerate(sc_ops):\n        assert np.linalg.norm(c - c.conj().T) > 0.01\n        assert_allclose(solver.cpcds[i](0.137).full(), c + c.conj().T)\n        for j in range(i + 1):\n            assert_allclose(solver.scc[i][j](0.137).full(), sc_ops[j] @ c, rtol=1e-13, atol=1e-14)\n    dw = np.array([0.071, -0.113, 0.047])[:n_sc]\n    expected = _qsc_reference_step(h, c_ops, sc_ops, initial, solver.options['dt'], dw, mixed)\n    step_input = Qobj(initial).data\n    actual = solver._step(0.137, step_input, solver.options['dt'], dw).to_array()\n    _qsc_assert_state(actual, expected, mixed)\n    assert_allclose(step_input.to_array(), initial, atol=0, rtol=0)\n\n@pytest.mark.parametrize('mixed', [False, True])\ndef test_qsc_noobs_r1_time_dependent_multistep_and_noise_sum_s1_2(mixed):\n    h, rho, psi, ops = _qsc_inputs(3, seed=81)\n    dt = 0.015625\n    t0 = 0.125\n    h_td = QobjEvo([Qobj(h), [Qobj(0.11 * (ops[3] + ops[3].conj().T)), lambda t: np.sin(1.7 * t)]])\n    sc_td = [QobjEvo([Qobj(ops[0]), lambda t: np.exp(0.43j * t)]), QobjEvo([Qobj(ops[1]), lambda t: 0.8 + 0.31 * t])]\n    c_td = [QobjEvo([Qobj(ops[2]), lambda t: 0.7 + 0.2 * np.cos(t)])] if mixed else []\n    solver, _ = _qsc_integrator(h_td, c_td, sc_td, mixed, dt)\n    initial = rho if mixed else psi\n    data = stack_columns(Qobj(initial).data) if mixed else Qobj(initial).data\n    solver.set_state(t0, data, np.random.default_rng(738))\n    increments = solver.wiener.dW(t0, 4)[:, 0, :].copy()\n    expected = initial.copy()\n    for i, dw in enumerate(increments):\n        t = t0 + i * dt\n        expected = _qsc_reference_step(h_td(t).full(), [c(t).full() for c in c_td], [c(t).full() for c in sc_td], expected, dt, dw, mixed)\n    time, result, noise = solver.integrate(t0 + 4 * dt)\n    actual = unstack_columns(result).to_array() if mixed else result.to_array()\n    assert_allclose(time, t0 + 4 * dt, atol=1e-15)\n    assert_allclose(noise, increments.sum(axis=0), atol=1e-15)\n    _qsc_assert_state(actual, expected, mixed)\n    assert result is not solver.state\n\n@pytest.mark.parametrize('mixed', [False, True])\ndef test_qsc_noobs_r1_complex_basis_covariance_s1_3(mixed):\n    h, rho, psi, ops = _qsc_inputs(3, seed=126)\n    rng = np.random.default_rng(96)\n    z = rng.normal(size=(3, 3)) + 1j * rng.normal(size=(3, 3))\n    u, r = np.linalg.qr(z)\n    u = u * (np.diag(r) / np.abs(np.diag(r)))\n    c_ops = [ops[3]] if mixed else []\n    initial = rho if mixed else psi\n    transformed = u @ initial @ u.conj().T if mixed else u @ initial\n    dw = np.array([0.09, -0.06, 0.13])\n    outputs = []\n    for rotated in [False, True]:\n        transform = lambda a: u @ a @ u.conj().T if rotated else a\n        solver, _ = _qsc_integrator(transform(h), [transform(c) for c in c_ops], [transform(c) for c in ops[:3]], mixed)\n        state = transformed if rotated else initial\n        data = stack_columns(Qobj(state).data) if mixed else Qobj(state).data\n        solver.set_state(0.0, data, np.random.default_rng(42))\n        outputs.append(solver._step(0.0, Qobj(state).data, 0.0125, dw).to_array())\n    expected = u @ outputs[0] @ u.conj().T if mixed else u @ outputs[0]\n    _qsc_assert_state(outputs[1], expected, mixed)\n\n@pytest.mark.parametrize('fraction,steps', [(0.49, 0), (1.25, 1), (1.75, 2)])\ndef test_qsc_noobs_r1_integrate_rounding_skip_and_copy_contract_s1_4(fraction, steps):\n    h, _, psi, ops = _qsc_inputs(2)\n    dt = 0.03125\n    t0 = 0.25\n    solver, _ = _qsc_integrator(h, [], ops[:2], False, dt)\n    solver.set_state(t0, Qobj(psi).data, np.random.default_rng(42))\n    original = solver.state\n    increments = solver.wiener.dW(t0, max(steps, 1))[:, 0, :].copy()\n    if not steps:\n        with pytest.warns(RuntimeWarning, match='Step under minimum step'):\n            time, result, noise = solver.integrate(t0 + fraction * dt)\n        assert time == t0\n        assert result is original\n        assert_allclose(result.to_array(), psi, atol=0, rtol=0)\n        assert_allclose(noise, np.zeros(2), atol=0, rtol=0)\n    else:\n        expected = psi.copy()\n        for dw in increments[:steps]:\n            expected = _qsc_reference_step(h, [], ops[:2], expected, dt, dw, False)\n        time, result, noise = solver.integrate(t0 + fraction * dt, copy=False)\n        assert result is solver.state\n        assert_allclose(time, t0 + steps * dt, atol=1e-15)\n        assert_allclose(noise, increments[:steps].sum(axis=0), atol=1e-15)\n        _qsc_assert_state(result.to_array(), expected, False)\n\ndef test_qsc_noobs_r1_reset_preserves_state_and_wiener_continuation_s1_5():\n    h, rho, _, ops = _qsc_inputs(3)\n    solvers = []\n    for _ in range(2):\n        solver, _ = _qsc_integrator(h, [ops[3]], ops[:2], True)\n        solver.set_state(0.0, stack_columns(Qobj(rho).data), np.random.default_rng(717))\n        solver.integrate(0.025)\n        solvers.append(solver)\n    control, reset_solver = solvers\n    before = reset_solver.state.to_array().copy()\n    old_wiener = reset_solver.wiener\n    reset_solver.reset()\n    assert reset_solver.wiener is old_wiener\n    assert isinstance(reset_solver.wiener, Wiener)\n    assert_allclose(reset_solver.state.to_array(), before, atol=0, rtol=0)\n    assert_allclose(reset_solver.t, 0.025, atol=1e-15)\n    t1, state1, noise1 = control.integrate(0.0625)\n    t2, state2, noise2 = reset_solver.integrate(0.0625)\n    assert_allclose(t1, t2, atol=0, rtol=0)\n    assert_allclose(state1.to_array(), state2.to_array(), atol=1e-13)\n    assert_allclose(noise1, noise2, atol=0, rtol=0)\n\ndef test_qsc_noobs_r1_invalid_time_and_hard_reset_preserve_state_s1_6():\n    h, _, psi, ops = _qsc_inputs(2)\n    solver, _ = _qsc_integrator(h, [], ops[:1], False)\n    solver.set_state(0.125, Qobj(psi).data, np.random.default_rng(42))\n    before = solver.state.to_array().copy()\n    with pytest.raises(ValueError, match='need increasing times'):\n        solver.integrate(0.1)\n    assert solver.t == 0.125\n    assert_allclose(solver.state.to_array(), before, atol=0, rtol=0)\n    with pytest.raises(NotImplementedError, match='Changing stochastic integrator options is not supported'):\n        solver.reset(hard=True)\n    assert solver.t == 0.125\n    assert_allclose(solver.state.to_array(), before, atol=0, rtol=0)\n\ndef test_qsc_noobs_r1_premade_liouvillian_is_rejected_s1_7():\n    h, _, _, ops = _qsc_inputs(3)\n    rhs = SimpleNamespace(H=QobjEvo(liouvillian(Qobj(h), [Qobj(ops[0])])), c_ops=[], sc_ops=[], issuper=True, _register_feedback=lambda noise: None)\n    with pytest.raises(TypeError, match=\"can't use a premade Liouvillian\"):\n        RouchonSODE(rhs, {'dt': 0.01})\n\ndef test_qsc_noobs_r1_options_are_instance_local_s1_8():\n    h, _, _, _ = _qsc_inputs(2)\n    first, _ = _qsc_integrator(h, [], [], False, dt=0.015625)\n    second, _ = _qsc_integrator(h, [], [], False, dt=0.03125)\n    assert first.options['dt'] == 0.015625\n    assert second.options['dt'] == 0.03125\n    assert first.options['tol'] == 1e-07\n    assert second.options['tol'] == 1e-07\n    assert RouchonSODE.integrator_options == {'dt': 0.0001, 'tol': 1e-07}\n"
+  },
+  "gen_meta": {
+    "profile": "gpt_sol",
+    "family": "GPT",
+    "protocol": "responses",
+    "endpoint_url": "https://ai.xxcy.shop/v1/responses",
+    "requested_model": "gpt-6.1-sol",
+    "api_calls": 4,
+    "p3_calls_used": 3,
+    "p3_max_calls": 4,
+    "enable_qsemcov": false,
+    "enable_equiv_gate": true,
+    "input_tokens": 15040,
+    "output_tokens": 41290,
+    "reasoning_tokens": 30494,
+    "cached_tokens": 0,
+    "cache_write_tokens": 0,
+    "total_tokens": 56330,
+    "base_tokens": 7151,
+    "p3_tokens": 49179,
+    "p3_input_tokens": 12733,
+    "p3_output_tokens": 36446,
+    "p3_reasoning_tokens": 29978,
+    "p3_cached_tokens": 0,
+    "p3_cache_write_tokens": 0,
+    "llm_error_count": 0,
+    "p3_llm_error_count": 0,
+    "llm_errors": [],
+    "length_truncations": 2,
+    "p3_length_truncations": 2,
+    "finish_reasons": [
+      "completed",
+      "incomplete:max_output_tokens",
+      "incomplete:max_output_tokens"
+    ],
+    "temperature_echoes": [
+      "1.0"
+    ],
+    "reasoning_echo_sample": {
+      "effort": "max",
+      "context": "all_turns",
+      "summary": null,
+      "mode": "standard"
+    },
+    "call_records": [
+      {
+        "call_idx": 1,
+        "timestamp": "2026-12-24T20:59:24",
+        "returned_model": "gpt-6.1-sol",
+        "finish_reason": "completed",
+        "truncated": false,
+        "input_tokens": 4725,
+        "output_tokens": 3678,
+        "reasoning_tokens": 226,
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "temperature_echo": 1.0,
+        "reasoning_echo": {
+          "effort": "medium",
+          "context": "all_turns",
+          "summary": null,
+          "mode": "standard"
+        },
+        "wall_sec": 69.83,
+        "retries": 0
+      },
+      {
+        "call_idx": 2,
+        "timestamp": "2026-12-24T21:05:47",
+        "returned_model": "gpt-6.1-sol",
+        "finish_reason": "incomplete:max_output_tokens",
+        "truncated": true,
+        "input_tokens": 3424,
+        "output_tokens": 16384,
+        "reasoning_tokens": 13368,
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "temperature_echo": 1.0,
+        "reasoning_echo": {
+          "effort": "max",
+          "context": "all_turns",
+          "summary": null,
+          "mode": "standard"
+        },
+        "wall_sec": 374.65,
+        "retries": 0
+      },
+      {
+        "call_idx": 3,
+        "timestamp": "2026-12-24T21:10:01",
+        "returned_model": "gpt-6.1-sol",
+        "finish_reason": "incomplete:max_output_tokens",
+        "truncated": true,
+        "input_tokens": 4584,
+        "output_tokens": 16384,
+        "reasoning_tokens": 16384,
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "temperature_echo": 1.0,
+        "reasoning_echo": {
+          "effort": "max",
+          "context": "all_turns",
+          "summary": null,
+          "mode": "standard"
+        },
+        "wall_sec": 251.51,
+        "retries": 0
+      }
+    ],
+    "gen_wall_sec": 798.86,
+    "base_wall_sec": 88.91,
+    "p3_wall_sec": 709.95,
+    "diag_probe_wall_sec": 2.4,
+    "returned_models": [
+      "gpt-6.1-sol"
+    ],
+    "toolbox_sha256": "e28a9c40cbe8c839e85ce1c4b2b4103b435cc13cf96579895c2dade2db55b52c",
+    "qsemcov_sha256": "f50f247e8b7093909b8082f7bd25b1d80cefd76f361b65fbf041ac34a81a93a2",
+    "candidate_fn_stats": {
+      "cand_passed_fns": 8,
+      "cand_failed_fns": 0,
+      "cand_total_fns": 8,
+      "accepted_fns": 8,
+      "rejected_runtime_d": 0,
+      "candidate_fp_rate_pct": 0.0
+    },
+    "qsemcov_initial_pct": null,
+    "qsemcov_final_pct": null,
+    "qsemcov_logs": [],
+    "round_logs": [
+      {
+        "tag": "NOOBS_R1",
+        "attempt": 1,
+        "verdict": "VALID_PASS",
+        "wall_sec": 2.581,
+        "equiv_gate_status": "NOT_TRIGGERED",
+        "equiv_gate_rejected": [],
+        "qsemcov_after_pct": null,
+        "continued_after_pass": true,
+        "cand_passed_fns": 8,
+        "cand_failed_fns": 0,
+        "cand_total_fns": 8,
+        "rejected_runtime_d": 0,
+        "accepted_fns": 8
+      },
+      {
+        "tag": "NOOBS_R1",
+        "attempt": 2,
+        "verdict": "SYNTAX_OR_IMPORT_ERROR",
+        "wall_sec": 0.002,
+        "equiv_gate_status": "NOT_RUN",
+        "equiv_gate_rejected": [],
+        "qsemcov_after_pct": null,
+        "continued_after_pass": false,
+        "cand_passed_fns": 0,
+        "cand_failed_fns": 0,
+        "cand_total_fns": 0,
+        "rejected_runtime_d": 0,
+        "accepted_fns": 0
+      }
+    ],
+    "eqgate_audit": [
+      {
+        "tag": "NOOBS_R1",
+        "attempt": 1,
+        "gate_status": "NOT_TRIGGERED",
+        "triggered_count": 0,
+        "pre_gate_test_count": 8,
+        "kept_test_count": 8,
+        "rejected_count": 0,
+        "pre_gate_tests": [
+          "test_qsc_noobs_r1_complex_basis_covariance",
+          "test_qsc_noobs_r1_integrate_rounding_skip_and_copy_contract",
+          "test_qsc_noobs_r1_invalid_time_and_hard_reset_preserve_state",
+          "test_qsc_noobs_r1_options_are_instance_local",
+          "test_qsc_noobs_r1_premade_liouvillian_is_rejected",
+          "test_qsc_noobs_r1_reset_preserves_state_and_wiener_continuation",
+          "test_qsc_noobs_r1_step_matches_complex_matrix_oracle",
+          "test_qsc_noobs_r1_time_dependent_multistep_and_noise_sum"
+        ],
+        "kept_tests": [
+          "test_qsc_noobs_r1_complex_basis_covariance",
+          "test_qsc_noobs_r1_integrate_rounding_skip_and_copy_contract",
+          "test_qsc_noobs_r1_invalid_time_and_hard_reset_preserve_state",
+          "test_qsc_noobs_r1_options_are_instance_local",
+          "test_qsc_noobs_r1_premade_liouvillian_is_rejected",
+          "test_qsc_noobs_r1_reset_preserves_state_and_wiener_continuation",
+          "test_qsc_noobs_r1_step_matches_complex_matrix_oracle",
+          "test_qsc_noobs_r1_time_dependent_multistep_and_noise_sum"
+        ],
+        "rejected": []
+      }
+    ],
+    "eqgate_rejected_total": 0,
+    "token_usage_complete": true,
+    "infra_retry_count": 0,
+    "shared_base": "gpt_sol/qutip.solver.sode.rouchon/seed42",
+    "task_order": 4
+  },
+  "base_state": null,
+  "sha256": "d1127652b64876958eb3f44b7233a06005e0e8b7b293b24e2629ec590580dc98"
+}

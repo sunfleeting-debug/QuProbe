@@ -1,0 +1,2172 @@
+{
+  "schema": 1,
+  "generation_id": "cb70c06b36704666a6f7402cd128a32a",
+  "method": "BASE",
+  "module_import": "qutip.measurement",
+  "freeze_id": "9747b26b95c89d78d164314da4938119e861fda039366bfb4526072a4baec1c0",
+  "base_id": null,
+  "codes": {
+    "BASE": "# === Segment 0 ===\nimport re\nimport numpy as np\nimport pytest\nfrom qutip import Qobj, basis, ket2dm, qeye, tensor\nfrom qutip.measurement import _verify_input, measure, measure_observable, measure_povm, measurement_statistics, measurement_statistics_observable, measurement_statistics_povm\nATOL = 2e-12\n\ndef _assert_qobj_close(actual, expected, atol=ATOL):\n    assert actual.dims == expected.dims\n    np.testing.assert_allclose(actual.full(), expected.full(), atol=atol, rtol=0)\n\ndef _assert_normalized_state(state):\n    if state.isket:\n        assert state.norm() == pytest.approx(1.0, abs=ATOL)\n    else:\n        matrix = state.full()\n        np.testing.assert_allclose(matrix, matrix.conj().T, atol=ATOL, rtol=0)\n        assert state.tr() == pytest.approx(1.0, abs=ATOL)\n        assert np.linalg.eigvalsh(matrix).min() >= -ATOL\n\ndef _qubit_state(density):\n    if density:\n        return Qobj([[0.35, 0.12 + 0.17j], [0.12 - 0.17j, 0.65]])\n    return Qobj([[np.sqrt(0.3)], [np.exp(0.43j) * np.sqrt(0.7)]])\n\ndef _amplitude_damping_ops():\n    gamma = 0.37\n    return [Qobj([[1, 0], [0, np.sqrt(1 - gamma)]]), Qobj([[0, np.sqrt(gamma)], [0, 0]]), 0 * qeye(2)]\n\ndef _composite_fixture(density):\n    rng = np.random.default_rng(42)\n    raw = rng.normal(size=(4, 4)) + 1j * rng.normal(size=(4, 4))\n    unitary, _ = np.linalg.qr(raw)\n    dims = [[2, 2], [2, 2]]\n    eigenvalues = np.array([-2.0, -2.0, 1.0, 4.0])\n    observable = Qobj(unitary @ np.diag(eigenvalues) @ unitary.conj().T, dims=dims)\n    projectors = [Qobj(unitary[:, indices] @ unitary[:, indices].conj().T, dims=dims) for indices in ([0, 1], [2], [3])]\n    if density:\n        raw_state = rng.normal(size=(4, 4)) + 1j * rng.normal(size=(4, 4))\n        matrix = raw_state @ raw_state.conj().T\n        state = Qobj(matrix / np.trace(matrix), dims=dims)\n    else:\n        vector = rng.normal(size=4) + 1j * rng.normal(size=4)\n        state = Qobj((vector / np.linalg.norm(vector)).reshape(4, 1), dims=[[2, 2], [1]])\n    rho = ket2dm(state) if state.isket else state\n    probabilities = np.array([np.trace(p.full() @ rho.full()).real for p in projectors])\n    return (state, observable, projectors, probabilities)\n\n@pytest.mark.parametrize('density', [False, True])\n@pytest.mark.parametrize('dispatch', [False, True])\n@pytest.mark.parametrize('tol', [None, 1e-12])\ndef test_general_kraus_statistics_and_nonselective_channel_s0_1(density, dispatch, tol):\n    state = _qubit_state(density)\n    original = state.full().copy()\n    ops = _amplitude_damping_ops()\n    function = measurement_statistics if dispatch else measurement_statistics_povm\n    collapsed, probabilities = function(state, ops, tol=tol)\n    rho = ket2dm(state) if state.isket else state\n    expected_probabilities = []\n    expected_outputs = []\n    for op in ops:\n        matrix = op.full() @ rho.full() @ op.full().conj().T\n        expected_outputs.append(matrix)\n        expected_probabilities.append(np.trace(matrix).real)\n    np.testing.assert_allclose(probabilities, expected_probabilities, atol=ATOL, rtol=0)\n    assert sum(probabilities) == pytest.approx(1.0, abs=ATOL)\n    assert len(collapsed) == len(ops)\n    assert probabilities[2] == 0.0\n    assert collapsed[2] is None\n    reconstructed = np.zeros((2, 2), dtype=complex)\n    for index in (0, 1):\n        _assert_normalized_state(collapsed[index])\n        if density:\n            expected = Qobj(expected_outputs[index] / probabilities[index], dims=state.dims)\n            actual_density = collapsed[index]\n        else:\n            expected = ops[index] * state / np.sqrt(probabilities[index])\n            actual_density = ket2dm(collapsed[index])\n        _assert_qobj_close(collapsed[index], expected)\n        reconstructed += probabilities[index] * actual_density.full()\n    gamma = 0.37\n    matrix = rho.full()\n    expected_channel = np.array([[matrix[0, 0] + gamma * matrix[1, 1], np.sqrt(1 - gamma) * matrix[0, 1]], [np.sqrt(1 - gamma) * matrix[1, 0], (1 - gamma) * matrix[1, 1]]])\n    np.testing.assert_allclose(reconstructed, expected_channel, atol=ATOL, rtol=0)\n    np.testing.assert_array_equal(state.full(), original)\n\n@pytest.mark.parametrize('density', [False, True])\ndef test_complete_complex_ket_basis_is_converted_to_projectors_s0_2(density):\n    plus_y = (basis(2, 0) + 1j * basis(2, 1)).unit()\n    minus_y = (basis(2, 0) - 1j * basis(2, 1)).unit()\n    kets = [tensor(left, right) for left in (plus_y, minus_y) for right in (basis(2, 0), basis(2, 1))]\n    state, _, _, _ = _composite_fixture(density)\n    rho = ket2dm(state) if state.isket else state\n    collapsed, probabilities = measurement_statistics_povm(state, kets)\n    expected_probabilities = [np.trace(ket.proj().full() @ rho.full()).real for ket in kets]\n    np.testing.assert_allclose(probabilities, expected_probabilities, atol=ATOL, rtol=0)\n    assert sum(probabilities) == pytest.approx(1.0, abs=ATOL)\n    for ket, result, probability in zip(kets, collapsed, probabilities):\n        _assert_normalized_state(result)\n        if density:\n            _assert_qobj_close(result, ket.proj())\n        else:\n            _assert_qobj_close(result, ket.proj() * state / np.sqrt(probability))\n        result_density = result if density else ket2dm(result)\n        _assert_qobj_close(result_density, ket.proj())\n\n@pytest.mark.parametrize('density', [False, True])\n@pytest.mark.parametrize('dispatch', [False, True])\ndef test_observable_degeneracy_projectors_probabilities_and_moments_s0_3(density, dispatch):\n    state, observable, expected_projectors, expected_probabilities = _composite_fixture(density)\n    function = measurement_statistics if dispatch else measurement_statistics_observable\n    values, projectors, probabilities = function(state, observable)\n    np.testing.assert_allclose(values, [-2, 1, 4], atol=ATOL, rtol=0)\n    np.testing.assert_allclose(probabilities, expected_probabilities, atol=ATOL, rtol=0)\n    assert sum(probabilities) == pytest.approx(1.0, abs=ATOL)\n    assert len(projectors) == 3\n    for index, (projector, expected) in enumerate(zip(projectors, expected_projectors)):\n        _assert_qobj_close(projector, expected)\n        _assert_qobj_close(projector * projector, projector)\n        _assert_qobj_close(projector.dag(), projector)\n        assert projector.tr() == pytest.approx([2, 1, 1][index])\n        for other_index, other in enumerate(projectors):\n            if index != other_index:\n                assert (projector * other).norm() < ATOL\n    _assert_qobj_close(sum(projectors), tensor(qeye(2), qeye(2)))\n    reconstructed = sum((value * projector for value, projector in zip(values, projectors)))\n    _assert_qobj_close(reconstructed, observable)\n    rho = ket2dm(state) if state.isket else state\n    for power in (1, 2):\n        spectral_moment = np.dot(np.asarray(values) ** power, probabilities)\n        matrix_moment = np.trace(np.linalg.matrix_power(observable.full(), power) @ rho.full())\n        assert spectral_moment == pytest.approx(matrix_moment, abs=ATOL)\n\n@pytest.mark.parametrize('density', [False, True])\n@pytest.mark.parametrize('dispatch', [False, True])\n@pytest.mark.parametrize('selected', [0, 1, 2])\ndef test_observable_measurement_luders_update_s0_4(monkeypatch, density, dispatch, selected):\n    state, observable, projectors, probabilities = _composite_fixture(density)\n    original = state.full().copy()\n    calls = []\n\n    def choose(size, p):\n        assert size == 3\n        np.testing.assert_allclose(p, probabilities, atol=ATOL, rtol=0)\n        calls.append(size)\n        return selected\n    monkeypatch.setattr(np.random, 'choice', choose)\n    function = measure if dispatch else measure_observable\n    value, result = function(state, observable)\n    assert calls == [3]\n    assert value == pytest.approx([-2, 1, 4][selected], abs=ATOL)\n    projector = projectors[selected]\n    if density:\n        expected = projector * state * projector / probabilities[selected]\n    else:\n        expected = projector * state / np.sqrt(probabilities[selected])\n    _assert_qobj_close(result, expected)\n    _assert_normalized_state(result)\n    _assert_qobj_close(projector * result, result)\n    np.testing.assert_array_equal(state.full(), original)\n    repeat_values, _, repeat_probabilities = measurement_statistics_observable(result, observable)\n    np.testing.assert_allclose(repeat_values, [value], atol=ATOL, rtol=0)\n    np.testing.assert_allclose(repeat_probabilities, [1.0], atol=ATOL, rtol=0)\n\n@pytest.mark.parametrize('density', [False, True])\n@pytest.mark.parametrize('dispatch', [False, True])\n@pytest.mark.parametrize('selected', [0, 1])\ndef test_povm_measurement_returns_selected_kraus_update_s0_5(monkeypatch, density, dispatch, selected):\n    state = _qubit_state(density)\n    ops = _amplitude_damping_ops()\n    rho = ket2dm(state) if state.isket else state\n    probabilities = [np.trace(op.full() @ rho.full() @ op.full().conj().T).real for op in ops]\n    calls = []\n\n    def choose(size, p):\n        assert size == 3\n        np.testing.assert_allclose(p, probabilities, atol=ATOL, rtol=0)\n        calls.append(size)\n        return selected\n    monkeypatch.setattr(np.random, 'choice', choose)\n    function = measure if dispatch else measure_povm\n    index, result = function(state, ops)\n    assert calls == [3]\n    assert index == selected\n    if density:\n        expected = ops[index] * state * ops[index].dag() / probabilities[index]\n    else:\n        expected = ops[index] * state / np.sqrt(probabilities[index])\n    _assert_qobj_close(result, expected)\n    _assert_normalized_state(result)\n\n@pytest.mark.parametrize('density', [False, True])\n@pytest.mark.parametrize('kind', ['observable', 'povm'])\ndef test_real_random_sampling_is_seeded_and_matches_reference_s0_6(density, kind):\n    state = _qubit_state(density)\n    p0 = (ket2dm(state) if state.isket else state).full()[0, 0].real\n    probabilities = [p0, 1 - p0]\n    projectors = [basis(2, index).proj() for index in (0, 1)]\n    observable = Qobj(np.diag([-1.0, 1.0]))\n    reference_rng = np.random.RandomState(42)\n    expected_indices = reference_rng.choice(2, size=12, p=probabilities)\n    saved_state = np.random.get_state()\n    try:\n        np.random.seed(42)\n        for expected_index in expected_indices:\n            if kind == 'observable':\n                value, result = measure_observable(state, observable)\n                assert value == [-1, 1][expected_index]\n            else:\n                index, result = measure_povm(state, projectors)\n                assert index == expected_index\n            actual_density = result if density else ket2dm(result)\n            _assert_qobj_close(actual_density, projectors[expected_index])\n            _assert_normalized_state(result)\n    finally:\n        np.random.set_state(saved_state)\n\n@pytest.mark.parametrize('density', [False, True])\n@pytest.mark.parametrize('dispatch', [False, True])\ndef test_tolerance_discards_small_probabilities_without_renormalizing_s0_7(density, dispatch):\n    epsilon = 1e-08\n    ket = Qobj([[np.sqrt(epsilon)], [1j * np.sqrt(1 - epsilon)]])\n    state = ket2dm(ket) if density else ket\n    observable = Qobj(np.diag([-1.0, 1.0]))\n    ops = [basis(2, index).proj() for index in (0, 1)]\n    observable_function = measurement_statistics if dispatch else measurement_statistics_observable\n    povm_function = measurement_statistics if dispatch else measurement_statistics_povm\n    values, projectors, probabilities = observable_function(state, observable, tol=1e-06)\n    assert values == [1.0]\n    assert len(projectors) == 1\n    _assert_qobj_close(projectors[0], ops[1])\n    np.testing.assert_allclose(probabilities, [1 - epsilon], atol=ATOL, rtol=0)\n    collapsed, probabilities = povm_function(state, ops, tol=1e-06)\n    assert collapsed[0] is None\n    assert probabilities[0] == 0.0\n    assert probabilities[1] == pytest.approx(1 - epsilon, abs=ATOL)\n    _assert_normalized_state(collapsed[1])\n    result_density = collapsed[1] if density else ket2dm(collapsed[1])\n    _assert_qobj_close(result_density, ops[1])\n\ndef test_probability_equal_to_tolerance_is_retained_s0_8():\n    state = Qobj(np.diag([0.25, 0.75]))\n    ops = [basis(2, index).proj() for index in (0, 1)]\n    collapsed, probabilities = measurement_statistics_povm(state, ops, tol=0.25)\n    np.testing.assert_allclose(probabilities, [0.25, 0.75], atol=ATOL, rtol=0)\n    for result, expected in zip(collapsed, ops):\n        _assert_qobj_close(result, expected)\n    values, projectors, probabilities = measurement_statistics_observable(state, Qobj(np.diag([-1.0, 1.0])), tol=0.25)\n    assert values == [-1.0, 1.0]\n    np.testing.assert_allclose(probabilities, [0.25, 0.75], atol=ATOL, rtol=0)\n    for result, expected in zip(projectors, ops):\n        _assert_qobj_close(result, expected)\n\ndef test_observable_tolerance_groups_nearby_eigenvalues_using_group_mean_s0_9():\n    tolerance = 1e-06\n    observable = Qobj(np.diag([0.0, 5e-07, 2e-06, 1.0]))\n    state = Qobj(np.diag([0.1, 0.2, 0.3, 0.4]))\n    values, projectors, probabilities = measurement_statistics_observable(state, observable, tol=tolerance)\n    np.testing.assert_allclose(values, [2.5e-07, 2e-06, 1.0], atol=1e-15, rtol=0)\n    np.testing.assert_allclose(probabilities, [0.3, 0.3, 0.4], atol=ATOL, rtol=0)\n    expected = [Qobj(np.diag(diagonal)) for diagonal in ([1, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1])]\n    for actual, reference in zip(projectors, expected):\n        _assert_qobj_close(actual, reference)\n    _assert_qobj_close(sum(projectors), qeye(4))\n\n@pytest.mark.parametrize('kind', ['observable', 'povm'])\n@pytest.mark.parametrize('imaginary_part', [1e-07, 0.05])\ndef test_complex_density_probabilities_are_tolerated_only_below_threshold_s0_10(kind, imaginary_part):\n    state = Qobj([[0.4 + 1j * imaginary_part, 0.1j], [-0.1j, 0.6 - 1j * imaginary_part]])\n    assert not state.isherm\n    tolerance = 1e-05\n    if kind == 'observable':\n        function = measurement_statistics_observable\n        operators = Qobj(np.diag([-1.0, 1.0]))\n    else:\n        function = measurement_statistics_povm\n        operators = [basis(2, index).proj() for index in (0, 1)]\n    if imaginary_part > tolerance:\n        with pytest.raises(TypeError, match='Not defined for non-hermitian density matrix'):\n            function(state, operators, tol=tolerance)\n    else:\n        result = function(state, operators, tol=tolerance)\n        probabilities = result[-1]\n        np.testing.assert_allclose(probabilities, [0.4, 0.6], atol=ATOL, rtol=0)\n        assert all((np.isreal(probability) for probability in probabilities))\n        if kind == 'observable':\n            np.testing.assert_allclose(result[0], [-1, 1], atol=ATOL, rtol=0)\n        else:\n            for index, collapsed in enumerate(result[0]):\n                expected = operators[index] * state * operators[index] / probabilities[index]\n                _assert_qobj_close(collapsed, expected)\n\n@pytest.mark.parametrize('function', [measurement_statistics_observable, measure_observable])\ndef test_observable_rejects_non_qobj_operator_s0_11(function):\n    with pytest.raises(TypeError, match='op must be a Qobj'):\n        function(basis(2, 0), np.eye(2))\n\n@pytest.mark.parametrize('function', [measurement_statistics_observable, measurement_statistics_povm, measurement_statistics, measure_observable, measure_povm, measure])\ndef test_public_functions_reject_non_qobj_state_s0_12(function):\n    operators = qeye(2)\n    if function in (measurement_statistics_povm, measure_povm):\n        operators = [operators]\n    with pytest.raises(TypeError, match='state must be a Qobj'):\n        function(np.array([1.0, 0.0]), operators)\n\n@pytest.mark.parametrize('state, message', [(basis(3, 0), 'op and state dims should be compatible when state is a ket'), (basis(3, 0).proj(), 'op and state dims should match when state is a density matrix'), (basis(2, 0).dag(), 'state must be a ket or a density matrix'), (tensor(basis(2, 0), basis(2, 1)), 'op and state dims should be compatible when state is a ket'), (tensor(basis(2, 0), basis(2, 1)).proj(), 'op and state dims should match when state is a density matrix')])\n@pytest.mark.parametrize('kind', ['observable', 'povm'])\ndef test_invalid_state_types_and_tensor_dimensions_s0_13(state, message, kind):\n    operator = qeye(4) if state.shape[0] == 4 else qeye(2)\n    function = measurement_statistics_observable if kind == 'observable' else measurement_statistics_povm\n    operators = operator if kind == 'observable' else [operator]\n    with pytest.raises(ValueError, match=re.escape(message)):\n        function(state, operators)\n\n@pytest.mark.parametrize('operator', [basis(2, 0), basis(2, 0).dag()])\ndef test_verify_input_rejects_nonoperator_qobjs_s0_14(operator):\n    with pytest.raises(ValueError, match='op must be all operators or all kets'):\n        _verify_input(operator, basis(2, 0))\n\n@pytest.mark.parametrize('operators', [[0.5 * qeye(2)], [basis(2, 0).proj()], [basis(2, 0), basis(2, 0)], [qeye(2), qeye(2)]])\n@pytest.mark.parametrize('function', [measurement_statistics_povm, measurement_statistics, measure_povm, measure])\ndef test_povm_rejects_incomplete_or_overcomplete_kraus_sets_s0_15(operators, function):\n    with pytest.raises(ValueError, match='measurement operators must sum to identity'):\n        function(_qubit_state(False), operators)\n\n@pytest.mark.parametrize('operators', [[basis(2, 0), basis(2, 1).proj()], [basis(2, 0).proj(), basis(2, 1)], [basis(2, 0).dag(), basis(2, 1).dag()]])\ndef test_povm_rejects_mixed_kets_operators_and_bras_s0_16(operators):\n    with pytest.raises(ValueError, match='op must be all operators or all kets'):\n        measurement_statistics_povm(_qubit_state(False), operators)\n\n# === Segment 1 ===\nimport numpy as np\nimport pytest\nfrom qutip import basis, qeye\nfrom qutip.measurement import measure_observable, measure_povm, measurement_statistics_observable, measurement_statistics_povm\n\n@pytest.mark.parametrize('density', [False, True])\ndef test_one_dimensional_measurement_is_identity_s1_1(density):\n    state = basis(1, 0)\n    if density:\n        state = state.proj()\n    identity = qeye(1)\n    observable = 3.25 * identity\n    values, projectors, probabilities = measurement_statistics_observable(state, observable)\n    assert values == [3.25]\n    assert probabilities == [1.0]\n    assert len(projectors) == 1\n    assert projectors[0].dims == identity.dims\n    np.testing.assert_allclose(projectors[0].full(), identity.full(), atol=2e-12, rtol=0)\n    value, result = measure_observable(state, observable)\n    assert value == pytest.approx(3.25, abs=2e-12, rel=0)\n    assert np.isscalar(result)\n    assert result == pytest.approx(1.0 + 0j, abs=2e-12, rel=0)\n    for measurement_function in (measurement_statistics_povm, measure_povm):\n        with pytest.raises(TypeError, match='^op must be a Qobj$'):\n            measurement_function(state, [identity])\n    np.testing.assert_array_equal(state.full(), np.ones((1, 1)))\n"
+  },
+  "gen_meta": {
+    "profile": "gpt_sol",
+    "family": "GPT",
+    "protocol": "responses",
+    "endpoint_url": "https://ai.xxcy.shop/v1/responses",
+    "requested_model": "gpt-6.1-sol",
+    "api_calls": 2,
+    "max_calls": 8,
+    "input_tokens": 4321,
+    "output_tokens": 11175,
+    "reasoning_tokens": 5473,
+    "cached_tokens": 0,
+    "cache_write_tokens": 0,
+    "total_tokens": 15496,
+    "base_tokens": 15496,
+    "p3_tokens": 0,
+    "p3_input_tokens": 0,
+    "p3_output_tokens": 0,
+    "p3_reasoning_tokens": 0,
+    "p3_cached_tokens": 0,
+    "llm_error_count": 0,
+    "llm_errors": [],
+    "length_truncations": 0,
+    "finish_reasons": [
+      "completed",
+      "completed"
+    ],
+    "temperature_echoes": [
+      "1.0"
+    ],
+    "reasoning_echo_sample": {
+      "effort": "max",
+      "context": "all_turns",
+      "summary": null,
+      "mode": "standard"
+    },
+    "call_records": [
+      {
+        "call_idx": 1,
+        "timestamp": "2026-12-24T19:58:21",
+        "returned_model": "gpt-6.1-sol",
+        "finish_reason": "completed",
+        "truncated": false,
+        "input_tokens": 2038,
+        "output_tokens": 6304,
+        "reasoning_tokens": 1034,
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "temperature_echo": 1.0,
+        "reasoning_echo": {
+          "effort": "medium",
+          "context": "all_turns",
+          "summary": null,
+          "mode": "standard"
+        },
+        "wall_sec": 93.26,
+        "retries": 0
+      },
+      {
+        "call_idx": 2,
+        "timestamp": "2026-12-24T20:00:18",
+        "returned_model": "gpt-6.1-sol",
+        "finish_reason": "completed",
+        "truncated": false,
+        "input_tokens": 2283,
+        "output_tokens": 4871,
+        "reasoning_tokens": 4439,
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "temperature_echo": 1.0,
+        "reasoning_echo": {
+          "effort": "max",
+          "context": "all_turns",
+          "summary": null,
+          "mode": "standard"
+        },
+        "wall_sec": 106.91,
+        "retries": 0
+      }
+    ],
+    "gen_wall_sec": 219.02,
+    "base_wall_sec": 219.02,
+    "p3_wall_sec": 0.0,
+    "diag_probe_wall_sec": 0.0,
+    "returned_models": [
+      "gpt-6.1-sol"
+    ],
+    "token_usage_complete": true,
+    "infra_retry_count": 0,
+    "shared_base": "gpt_sol/qutip.measurement/seed42"
+  },
+  "base_state": {
+    "module_import": "qutip.measurement",
+    "base_code": "# === Segment 0 ===\nimport re\nimport numpy as np\nimport pytest\nfrom qutip import Qobj, basis, ket2dm, qeye, tensor\nfrom qutip.measurement import _verify_input, measure, measure_observable, measure_povm, measurement_statistics, measurement_statistics_observable, measurement_statistics_povm\nATOL = 2e-12\n\ndef _assert_qobj_close(actual, expected, atol=ATOL):\n    assert actual.dims == expected.dims\n    np.testing.assert_allclose(actual.full(), expected.full(), atol=atol, rtol=0)\n\ndef _assert_normalized_state(state):\n    if state.isket:\n        assert state.norm() == pytest.approx(1.0, abs=ATOL)\n    else:\n        matrix = state.full()\n        np.testing.assert_allclose(matrix, matrix.conj().T, atol=ATOL, rtol=0)\n        assert state.tr() == pytest.approx(1.0, abs=ATOL)\n        assert np.linalg.eigvalsh(matrix).min() >= -ATOL\n\ndef _qubit_state(density):\n    if density:\n        return Qobj([[0.35, 0.12 + 0.17j], [0.12 - 0.17j, 0.65]])\n    return Qobj([[np.sqrt(0.3)], [np.exp(0.43j) * np.sqrt(0.7)]])\n\ndef _amplitude_damping_ops():\n    gamma = 0.37\n    return [Qobj([[1, 0], [0, np.sqrt(1 - gamma)]]), Qobj([[0, np.sqrt(gamma)], [0, 0]]), 0 * qeye(2)]\n\ndef _composite_fixture(density):\n    rng = np.random.default_rng(42)\n    raw = rng.normal(size=(4, 4)) + 1j * rng.normal(size=(4, 4))\n    unitary, _ = np.linalg.qr(raw)\n    dims = [[2, 2], [2, 2]]\n    eigenvalues = np.array([-2.0, -2.0, 1.0, 4.0])\n    observable = Qobj(unitary @ np.diag(eigenvalues) @ unitary.conj().T, dims=dims)\n    projectors = [Qobj(unitary[:, indices] @ unitary[:, indices].conj().T, dims=dims) for indices in ([0, 1], [2], [3])]\n    if density:\n        raw_state = rng.normal(size=(4, 4)) + 1j * rng.normal(size=(4, 4))\n        matrix = raw_state @ raw_state.conj().T\n        state = Qobj(matrix / np.trace(matrix), dims=dims)\n    else:\n        vector = rng.normal(size=4) + 1j * rng.normal(size=4)\n        state = Qobj((vector / np.linalg.norm(vector)).reshape(4, 1), dims=[[2, 2], [1]])\n    rho = ket2dm(state) if state.isket else state\n    probabilities = np.array([np.trace(p.full() @ rho.full()).real for p in projectors])\n    return (state, observable, projectors, probabilities)\n\n@pytest.mark.parametrize('density', [False, True])\n@pytest.mark.parametrize('dispatch', [False, True])\n@pytest.mark.parametrize('tol', [None, 1e-12])\ndef test_general_kraus_statistics_and_nonselective_channel_s0_1(density, dispatch, tol):\n    state = _qubit_state(density)\n    original = state.full().copy()\n    ops = _amplitude_damping_ops()\n    function = measurement_statistics if dispatch else measurement_statistics_povm\n    collapsed, probabilities = function(state, ops, tol=tol)\n    rho = ket2dm(state) if state.isket else state\n    expected_probabilities = []\n    expected_outputs = []\n    for op in ops:\n        matrix = op.full() @ rho.full() @ op.full().conj().T\n        expected_outputs.append(matrix)\n        expected_probabilities.append(np.trace(matrix).real)\n    np.testing.assert_allclose(probabilities, expected_probabilities, atol=ATOL, rtol=0)\n    assert sum(probabilities) == pytest.approx(1.0, abs=ATOL)\n    assert len(collapsed) == len(ops)\n    assert probabilities[2] == 0.0\n    assert collapsed[2] is None\n    reconstructed = np.zeros((2, 2), dtype=complex)\n    for index in (0, 1):\n        _assert_normalized_state(collapsed[index])\n        if density:\n            expected = Qobj(expected_outputs[index] / probabilities[index], dims=state.dims)\n            actual_density = collapsed[index]\n        else:\n            expected = ops[index] * state / np.sqrt(probabilities[index])\n            actual_density = ket2dm(collapsed[index])\n        _assert_qobj_close(collapsed[index], expected)\n        reconstructed += probabilities[index] * actual_density.full()\n    gamma = 0.37\n    matrix = rho.full()\n    expected_channel = np.array([[matrix[0, 0] + gamma * matrix[1, 1], np.sqrt(1 - gamma) * matrix[0, 1]], [np.sqrt(1 - gamma) * matrix[1, 0], (1 - gamma) * matrix[1, 1]]])\n    np.testing.assert_allclose(reconstructed, expected_channel, atol=ATOL, rtol=0)\n    np.testing.assert_array_equal(state.full(), original)\n\n@pytest.mark.parametrize('density', [False, True])\ndef test_complete_complex_ket_basis_is_converted_to_projectors_s0_2(density):\n    plus_y = (basis(2, 0) + 1j * basis(2, 1)).unit()\n    minus_y = (basis(2, 0) - 1j * basis(2, 1)).unit()\n    kets = [tensor(left, right) for left in (plus_y, minus_y) for right in (basis(2, 0), basis(2, 1))]\n    state, _, _, _ = _composite_fixture(density)\n    rho = ket2dm(state) if state.isket else state\n    collapsed, probabilities = measurement_statistics_povm(state, kets)\n    expected_probabilities = [np.trace(ket.proj().full() @ rho.full()).real for ket in kets]\n    np.testing.assert_allclose(probabilities, expected_probabilities, atol=ATOL, rtol=0)\n    assert sum(probabilities) == pytest.approx(1.0, abs=ATOL)\n    for ket, result, probability in zip(kets, collapsed, probabilities):\n        _assert_normalized_state(result)\n        if density:\n            _assert_qobj_close(result, ket.proj())\n        else:\n            _assert_qobj_close(result, ket.proj() * state / np.sqrt(probability))\n        result_density = result if density else ket2dm(result)\n        _assert_qobj_close(result_density, ket.proj())\n\n@pytest.mark.parametrize('density', [False, True])\n@pytest.mark.parametrize('dispatch', [False, True])\ndef test_observable_degeneracy_projectors_probabilities_and_moments_s0_3(density, dispatch):\n    state, observable, expected_projectors, expected_probabilities = _composite_fixture(density)\n    function = measurement_statistics if dispatch else measurement_statistics_observable\n    values, projectors, probabilities = function(state, observable)\n    np.testing.assert_allclose(values, [-2, 1, 4], atol=ATOL, rtol=0)\n    np.testing.assert_allclose(probabilities, expected_probabilities, atol=ATOL, rtol=0)\n    assert sum(probabilities) == pytest.approx(1.0, abs=ATOL)\n    assert len(projectors) == 3\n    for index, (projector, expected) in enumerate(zip(projectors, expected_projectors)):\n        _assert_qobj_close(projector, expected)\n        _assert_qobj_close(projector * projector, projector)\n        _assert_qobj_close(projector.dag(), projector)\n        assert projector.tr() == pytest.approx([2, 1, 1][index])\n        for other_index, other in enumerate(projectors):\n            if index != other_index:\n                assert (projector * other).norm() < ATOL\n    _assert_qobj_close(sum(projectors), tensor(qeye(2), qeye(2)))\n    reconstructed = sum((value * projector for value, projector in zip(values, projectors)))\n    _assert_qobj_close(reconstructed, observable)\n    rho = ket2dm(state) if state.isket else state\n    for power in (1, 2):\n        spectral_moment = np.dot(np.asarray(values) ** power, probabilities)\n        matrix_moment = np.trace(np.linalg.matrix_power(observable.full(), power) @ rho.full())\n        assert spectral_moment == pytest.approx(matrix_moment, abs=ATOL)\n\n@pytest.mark.parametrize('density', [False, True])\n@pytest.mark.parametrize('dispatch', [False, True])\n@pytest.mark.parametrize('selected', [0, 1, 2])\ndef test_observable_measurement_luders_update_s0_4(monkeypatch, density, dispatch, selected):\n    state, observable, projectors, probabilities = _composite_fixture(density)\n    original = state.full().copy()\n    calls = []\n\n    def choose(size, p):\n        assert size == 3\n        np.testing.assert_allclose(p, probabilities, atol=ATOL, rtol=0)\n        calls.append(size)\n        return selected\n    monkeypatch.setattr(np.random, 'choice', choose)\n    function = measure if dispatch else measure_observable\n    value, result = function(state, observable)\n    assert calls == [3]\n    assert value == pytest.approx([-2, 1, 4][selected], abs=ATOL)\n    projector = projectors[selected]\n    if density:\n        expected = projector * state * projector / probabilities[selected]\n    else:\n        expected = projector * state / np.sqrt(probabilities[selected])\n    _assert_qobj_close(result, expected)\n    _assert_normalized_state(result)\n    _assert_qobj_close(projector * result, result)\n    np.testing.assert_array_equal(state.full(), original)\n    repeat_values, _, repeat_probabilities = measurement_statistics_observable(result, observable)\n    np.testing.assert_allclose(repeat_values, [value], atol=ATOL, rtol=0)\n    np.testing.assert_allclose(repeat_probabilities, [1.0], atol=ATOL, rtol=0)\n\n@pytest.mark.parametrize('density', [False, True])\n@pytest.mark.parametrize('dispatch', [False, True])\n@pytest.mark.parametrize('selected', [0, 1])\ndef test_povm_measurement_returns_selected_kraus_update_s0_5(monkeypatch, density, dispatch, selected):\n    state = _qubit_state(density)\n    ops = _amplitude_damping_ops()\n    rho = ket2dm(state) if state.isket else state\n    probabilities = [np.trace(op.full() @ rho.full() @ op.full().conj().T).real for op in ops]\n    calls = []\n\n    def choose(size, p):\n        assert size == 3\n        np.testing.assert_allclose(p, probabilities, atol=ATOL, rtol=0)\n        calls.append(size)\n        return selected\n    monkeypatch.setattr(np.random, 'choice', choose)\n    function = measure if dispatch else measure_povm\n    index, result = function(state, ops)\n    assert calls == [3]\n    assert index == selected\n    if density:\n        expected = ops[index] * state * ops[index].dag() / probabilities[index]\n    else:\n        expected = ops[index] * state / np.sqrt(probabilities[index])\n    _assert_qobj_close(result, expected)\n    _assert_normalized_state(result)\n\n@pytest.mark.parametrize('density', [False, True])\n@pytest.mark.parametrize('kind', ['observable', 'povm'])\ndef test_real_random_sampling_is_seeded_and_matches_reference_s0_6(density, kind):\n    state = _qubit_state(density)\n    p0 = (ket2dm(state) if state.isket else state).full()[0, 0].real\n    probabilities = [p0, 1 - p0]\n    projectors = [basis(2, index).proj() for index in (0, 1)]\n    observable = Qobj(np.diag([-1.0, 1.0]))\n    reference_rng = np.random.RandomState(42)\n    expected_indices = reference_rng.choice(2, size=12, p=probabilities)\n    saved_state = np.random.get_state()\n    try:\n        np.random.seed(42)\n        for expected_index in expected_indices:\n            if kind == 'observable':\n                value, result = measure_observable(state, observable)\n                assert value == [-1, 1][expected_index]\n            else:\n                index, result = measure_povm(state, projectors)\n                assert index == expected_index\n            actual_density = result if density else ket2dm(result)\n            _assert_qobj_close(actual_density, projectors[expected_index])\n            _assert_normalized_state(result)\n    finally:\n        np.random.set_state(saved_state)\n\n@pytest.mark.parametrize('density', [False, True])\n@pytest.mark.parametrize('dispatch', [False, True])\ndef test_tolerance_discards_small_probabilities_without_renormalizing_s0_7(density, dispatch):\n    epsilon = 1e-08\n    ket = Qobj([[np.sqrt(epsilon)], [1j * np.sqrt(1 - epsilon)]])\n    state = ket2dm(ket) if density else ket\n    observable = Qobj(np.diag([-1.0, 1.0]))\n    ops = [basis(2, index).proj() for index in (0, 1)]\n    observable_function = measurement_statistics if dispatch else measurement_statistics_observable\n    povm_function = measurement_statistics if dispatch else measurement_statistics_povm\n    values, projectors, probabilities = observable_function(state, observable, tol=1e-06)\n    assert values == [1.0]\n    assert len(projectors) == 1\n    _assert_qobj_close(projectors[0], ops[1])\n    np.testing.assert_allclose(probabilities, [1 - epsilon], atol=ATOL, rtol=0)\n    collapsed, probabilities = povm_function(state, ops, tol=1e-06)\n    assert collapsed[0] is None\n    assert probabilities[0] == 0.0\n    assert probabilities[1] == pytest.approx(1 - epsilon, abs=ATOL)\n    _assert_normalized_state(collapsed[1])\n    result_density = collapsed[1] if density else ket2dm(collapsed[1])\n    _assert_qobj_close(result_density, ops[1])\n\ndef test_probability_equal_to_tolerance_is_retained_s0_8():\n    state = Qobj(np.diag([0.25, 0.75]))\n    ops = [basis(2, index).proj() for index in (0, 1)]\n    collapsed, probabilities = measurement_statistics_povm(state, ops, tol=0.25)\n    np.testing.assert_allclose(probabilities, [0.25, 0.75], atol=ATOL, rtol=0)\n    for result, expected in zip(collapsed, ops):\n        _assert_qobj_close(result, expected)\n    values, projectors, probabilities = measurement_statistics_observable(state, Qobj(np.diag([-1.0, 1.0])), tol=0.25)\n    assert values == [-1.0, 1.0]\n    np.testing.assert_allclose(probabilities, [0.25, 0.75], atol=ATOL, rtol=0)\n    for result, expected in zip(projectors, ops):\n        _assert_qobj_close(result, expected)\n\ndef test_observable_tolerance_groups_nearby_eigenvalues_using_group_mean_s0_9():\n    tolerance = 1e-06\n    observable = Qobj(np.diag([0.0, 5e-07, 2e-06, 1.0]))\n    state = Qobj(np.diag([0.1, 0.2, 0.3, 0.4]))\n    values, projectors, probabilities = measurement_statistics_observable(state, observable, tol=tolerance)\n    np.testing.assert_allclose(values, [2.5e-07, 2e-06, 1.0], atol=1e-15, rtol=0)\n    np.testing.assert_allclose(probabilities, [0.3, 0.3, 0.4], atol=ATOL, rtol=0)\n    expected = [Qobj(np.diag(diagonal)) for diagonal in ([1, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1])]\n    for actual, reference in zip(projectors, expected):\n        _assert_qobj_close(actual, reference)\n    _assert_qobj_close(sum(projectors), qeye(4))\n\n@pytest.mark.parametrize('kind', ['observable', 'povm'])\n@pytest.mark.parametrize('imaginary_part', [1e-07, 0.05])\ndef test_complex_density_probabilities_are_tolerated_only_below_threshold_s0_10(kind, imaginary_part):\n    state = Qobj([[0.4 + 1j * imaginary_part, 0.1j], [-0.1j, 0.6 - 1j * imaginary_part]])\n    assert not state.isherm\n    tolerance = 1e-05\n    if kind == 'observable':\n        function = measurement_statistics_observable\n        operators = Qobj(np.diag([-1.0, 1.0]))\n    else:\n        function = measurement_statistics_povm\n        operators = [basis(2, index).proj() for index in (0, 1)]\n    if imaginary_part > tolerance:\n        with pytest.raises(TypeError, match='Not defined for non-hermitian density matrix'):\n            function(state, operators, tol=tolerance)\n    else:\n        result = function(state, operators, tol=tolerance)\n        probabilities = result[-1]\n        np.testing.assert_allclose(probabilities, [0.4, 0.6], atol=ATOL, rtol=0)\n        assert all((np.isreal(probability) for probability in probabilities))\n        if kind == 'observable':\n            np.testing.assert_allclose(result[0], [-1, 1], atol=ATOL, rtol=0)\n        else:\n            for index, collapsed in enumerate(result[0]):\n                expected = operators[index] * state * operators[index] / probabilities[index]\n                _assert_qobj_close(collapsed, expected)\n\n@pytest.mark.parametrize('function', [measurement_statistics_observable, measure_observable])\ndef test_observable_rejects_non_qobj_operator_s0_11(function):\n    with pytest.raises(TypeError, match='op must be a Qobj'):\n        function(basis(2, 0), np.eye(2))\n\n@pytest.mark.parametrize('function', [measurement_statistics_observable, measurement_statistics_povm, measurement_statistics, measure_observable, measure_povm, measure])\ndef test_public_functions_reject_non_qobj_state_s0_12(function):\n    operators = qeye(2)\n    if function in (measurement_statistics_povm, measure_povm):\n        operators = [operators]\n    with pytest.raises(TypeError, match='state must be a Qobj'):\n        function(np.array([1.0, 0.0]), operators)\n\n@pytest.mark.parametrize('state, message', [(basis(3, 0), 'op and state dims should be compatible when state is a ket'), (basis(3, 0).proj(), 'op and state dims should match when state is a density matrix'), (basis(2, 0).dag(), 'state must be a ket or a density matrix'), (tensor(basis(2, 0), basis(2, 1)), 'op and state dims should be compatible when state is a ket'), (tensor(basis(2, 0), basis(2, 1)).proj(), 'op and state dims should match when state is a density matrix')])\n@pytest.mark.parametrize('kind', ['observable', 'povm'])\ndef test_invalid_state_types_and_tensor_dimensions_s0_13(state, message, kind):\n    operator = qeye(4) if state.shape[0] == 4 else qeye(2)\n    function = measurement_statistics_observable if kind == 'observable' else measurement_statistics_povm\n    operators = operator if kind == 'observable' else [operator]\n    with pytest.raises(ValueError, match=re.escape(message)):\n        function(state, operators)\n\n@pytest.mark.parametrize('operator', [basis(2, 0), basis(2, 0).dag()])\ndef test_verify_input_rejects_nonoperator_qobjs_s0_14(operator):\n    with pytest.raises(ValueError, match='op must be all operators or all kets'):\n        _verify_input(operator, basis(2, 0))\n\n@pytest.mark.parametrize('operators', [[0.5 * qeye(2)], [basis(2, 0).proj()], [basis(2, 0), basis(2, 0)], [qeye(2), qeye(2)]])\n@pytest.mark.parametrize('function', [measurement_statistics_povm, measurement_statistics, measure_povm, measure])\ndef test_povm_rejects_incomplete_or_overcomplete_kraus_sets_s0_15(operators, function):\n    with pytest.raises(ValueError, match='measurement operators must sum to identity'):\n        function(_qubit_state(False), operators)\n\n@pytest.mark.parametrize('operators', [[basis(2, 0), basis(2, 1).proj()], [basis(2, 0).proj(), basis(2, 1)], [basis(2, 0).dag(), basis(2, 1).dag()]])\ndef test_povm_rejects_mixed_kets_operators_and_bras_s0_16(operators):\n    with pytest.raises(ValueError, match='op must be all operators or all kets'):\n        measurement_statistics_povm(_qubit_state(False), operators)\n\n# === Segment 1 ===\nimport numpy as np\nimport pytest\nfrom qutip import basis, qeye\nfrom qutip.measurement import measure_observable, measure_povm, measurement_statistics_observable, measurement_statistics_povm\n\n@pytest.mark.parametrize('density', [False, True])\ndef test_one_dimensional_measurement_is_identity_s1_1(density):\n    state = basis(1, 0)\n    if density:\n        state = state.proj()\n    identity = qeye(1)\n    observable = 3.25 * identity\n    values, projectors, probabilities = measurement_statistics_observable(state, observable)\n    assert values == [3.25]\n    assert probabilities == [1.0]\n    assert len(projectors) == 1\n    assert projectors[0].dims == identity.dims\n    np.testing.assert_allclose(projectors[0].full(), identity.full(), atol=2e-12, rtol=0)\n    value, result = measure_observable(state, observable)\n    assert value == pytest.approx(3.25, abs=2e-12, rel=0)\n    assert np.isscalar(result)\n    assert result == pytest.approx(1.0 + 0j, abs=2e-12, rel=0)\n    for measurement_function in (measurement_statistics_povm, measure_povm):\n        with pytest.raises(TypeError, match='^op must be a Qobj$'):\n            measurement_function(state, [identity])\n    np.testing.assert_array_equal(state.full(), np.ones((1, 1)))\n",
+    "base_test_names": [
+      "test_complete_complex_ket_basis_is_converted_to_projectors_s0_2",
+      "test_complex_density_probabilities_are_tolerated_only_below_threshold_s0_10",
+      "test_general_kraus_statistics_and_nonselective_channel_s0_1",
+      "test_invalid_state_types_and_tensor_dimensions_s0_13",
+      "test_observable_degeneracy_projectors_probabilities_and_moments_s0_3",
+      "test_observable_measurement_luders_update_s0_4",
+      "test_observable_rejects_non_qobj_operator_s0_11",
+      "test_observable_tolerance_groups_nearby_eigenvalues_using_group_mean_s0_9",
+      "test_one_dimensional_measurement_is_identity_s1_1",
+      "test_povm_measurement_returns_selected_kraus_update_s0_5",
+      "test_povm_rejects_incomplete_or_overcomplete_kraus_sets_s0_15",
+      "test_povm_rejects_mixed_kets_operators_and_bras_s0_16",
+      "test_probability_equal_to_tolerance_is_retained_s0_8",
+      "test_public_functions_reject_non_qobj_state_s0_12",
+      "test_real_random_sampling_is_seeded_and_matches_reference_s0_6",
+      "test_tolerance_discards_small_probabilities_without_renormalizing_s0_7",
+      "test_verify_input_rejects_nonoperator_qobjs_s0_14"
+    ],
+    "accepted_snippets": [
+      "import re\n\nimport numpy as np\n\nimport pytest\n\nfrom qutip import Qobj, basis, ket2dm, qeye, tensor\n\nfrom qutip.measurement import (\n    _verify_input,\n    measure,\n    measure_observable,\n    measure_povm,\n    measurement_statistics,\n    measurement_statistics_observable,\n    measurement_statistics_povm,\n)\n\nATOL = 2e-12\n\ndef _assert_qobj_close(actual, expected, atol=ATOL):\n    assert actual.dims == expected.dims\n    np.testing.assert_allclose(\n        actual.full(), expected.full(), atol=atol, rtol=0\n    )\n\ndef _assert_normalized_state(state):\n    if state.isket:\n        assert state.norm() == pytest.approx(1.0, abs=ATOL)\n    else:\n        matrix = state.full()\n        np.testing.assert_allclose(\n            matrix, matrix.conj().T, atol=ATOL, rtol=0\n        )\n        assert state.tr() == pytest.approx(1.0, abs=ATOL)\n        assert np.linalg.eigvalsh(matrix).min() >= -ATOL\n\ndef _qubit_state(density):\n    if density:\n        return Qobj([[0.35, 0.12 + 0.17j], [0.12 - 0.17j, 0.65]])\n    return Qobj(\n        [[np.sqrt(0.3)], [np.exp(0.43j) * np.sqrt(0.7)]]\n    )\n\ndef _amplitude_damping_ops():\n    gamma = 0.37\n    return [\n        Qobj([[1, 0], [0, np.sqrt(1 - gamma)]]),\n        Qobj([[0, np.sqrt(gamma)], [0, 0]]),\n        0 * qeye(2),\n    ]\n\ndef _composite_fixture(density):\n    rng = np.random.default_rng(42)\n    raw = rng.normal(size=(4, 4)) + 1j * rng.normal(size=(4, 4))\n    unitary, _ = np.linalg.qr(raw)\n    dims = [[2, 2], [2, 2]]\n    eigenvalues = np.array([-2.0, -2.0, 1.0, 4.0])\n    observable = Qobj(\n        unitary @ np.diag(eigenvalues) @ unitary.conj().T, dims=dims\n    )\n    projectors = [\n        Qobj(\n            unitary[:, indices] @ unitary[:, indices].conj().T,\n            dims=dims,\n        )\n        for indices in ([0, 1], [2], [3])\n    ]\n    if density:\n        raw_state = (\n            rng.normal(size=(4, 4)) + 1j * rng.normal(size=(4, 4))\n        )\n        matrix = raw_state @ raw_state.conj().T\n        state = Qobj(matrix / np.trace(matrix), dims=dims)\n    else:\n        vector = rng.normal(size=4) + 1j * rng.normal(size=4)\n        state = Qobj(\n            (vector / np.linalg.norm(vector)).reshape(4, 1),\n            dims=[[2, 2], [1]],\n        )\n    rho = ket2dm(state) if state.isket else state\n    probabilities = np.array(\n        [np.trace(p.full() @ rho.full()).real for p in projectors]\n    )\n    return state, observable, projectors, probabilities\n\n@pytest.mark.parametrize(\"density\", [False, True])\n@pytest.mark.parametrize(\"dispatch\", [False, True])\n@pytest.mark.parametrize(\"tol\", [None, 1e-12])\ndef test_general_kraus_statistics_and_nonselective_channel(\n    density, dispatch, tol\n):\n    state = _qubit_state(density)\n    original = state.full().copy()\n    ops = _amplitude_damping_ops()\n    function = (\n        measurement_statistics if dispatch else measurement_statistics_povm\n    )\n\n    collapsed, probabilities = function(state, ops, tol=tol)\n\n    rho = ket2dm(state) if state.isket else state\n    expected_probabilities = []\n    expected_outputs = []\n    for op in ops:\n        matrix = op.full() @ rho.full() @ op.full().conj().T\n        expected_outputs.append(matrix)\n        expected_probabilities.append(np.trace(matrix).real)\n\n    np.testing.assert_allclose(\n        probabilities, expected_probabilities, atol=ATOL, rtol=0\n    )\n    assert sum(probabilities) == pytest.approx(1.0, abs=ATOL)\n    assert len(collapsed) == len(ops)\n    assert probabilities[2] == 0.0\n    assert collapsed[2] is None\n\n    reconstructed = np.zeros((2, 2), dtype=complex)\n    for index in (0, 1):\n        _assert_normalized_state(collapsed[index])\n        if density:\n            expected = Qobj(\n                expected_outputs[index] / probabilities[index],\n                dims=state.dims,\n            )\n            actual_density = collapsed[index]\n        else:\n            expected = ops[index] * state / np.sqrt(probabilities[index])\n            actual_density = ket2dm(collapsed[index])\n        _assert_qobj_close(collapsed[index], expected)\n        reconstructed += probabilities[index] * actual_density.full()\n\n    gamma = 0.37\n    matrix = rho.full()\n    expected_channel = np.array(\n        [\n            [\n                matrix[0, 0] + gamma * matrix[1, 1],\n                np.sqrt(1 - gamma) * matrix[0, 1],\n            ],\n            [\n                np.sqrt(1 - gamma) * matrix[1, 0],\n                (1 - gamma) * matrix[1, 1],\n            ],\n        ]\n    )\n    np.testing.assert_allclose(\n        reconstructed, expected_channel, atol=ATOL, rtol=0\n    )\n    np.testing.assert_array_equal(state.full(), original)\n\n@pytest.mark.parametrize(\"density\", [False, True])\ndef test_complete_complex_ket_basis_is_converted_to_projectors(density):\n    plus_y = (basis(2, 0) + 1j * basis(2, 1)).unit()\n    minus_y = (basis(2, 0) - 1j * basis(2, 1)).unit()\n    kets = [\n        tensor(left, right)\n        for left in (plus_y, minus_y)\n        for right in (basis(2, 0), basis(2, 1))\n    ]\n    state, _, _, _ = _composite_fixture(density)\n    rho = ket2dm(state) if state.isket else state\n    collapsed, probabilities = measurement_statistics_povm(state, kets)\n\n    expected_probabilities = [\n        np.trace(ket.proj().full() @ rho.full()).real for ket in kets\n    ]\n    np.testing.assert_allclose(\n        probabilities, expected_probabilities, atol=ATOL, rtol=0\n    )\n    assert sum(probabilities) == pytest.approx(1.0, abs=ATOL)\n    for ket, result, probability in zip(kets, collapsed, probabilities):\n        _assert_normalized_state(result)\n        if density:\n            _assert_qobj_close(result, ket.proj())\n        else:\n            _assert_qobj_close(\n                result, ket.proj() * state / np.sqrt(probability)\n            )\n        result_density = result if density else ket2dm(result)\n        _assert_qobj_close(result_density, ket.proj())\n\n@pytest.mark.parametrize(\"density\", [False, True])\n@pytest.mark.parametrize(\"dispatch\", [False, True])\ndef test_observable_degeneracy_projectors_probabilities_and_moments(\n    density, dispatch\n):\n    state, observable, expected_projectors, expected_probabilities = (\n        _composite_fixture(density)\n    )\n    function = (\n        measurement_statistics\n        if dispatch\n        else measurement_statistics_observable\n    )\n    values, projectors, probabilities = function(state, observable)\n\n    np.testing.assert_allclose(values, [-2, 1, 4], atol=ATOL, rtol=0)\n    np.testing.assert_allclose(\n        probabilities, expected_probabilities, atol=ATOL, rtol=0\n    )\n    assert sum(probabilities) == pytest.approx(1.0, abs=ATOL)\n    assert len(projectors) == 3\n    for index, (projector, expected) in enumerate(\n        zip(projectors, expected_projectors)\n    ):\n        _assert_qobj_close(projector, expected)\n        _assert_qobj_close(projector * projector, projector)\n        _assert_qobj_close(projector.dag(), projector)\n        assert projector.tr() == pytest.approx([2, 1, 1][index])\n        for other_index, other in enumerate(projectors):\n            if index != other_index:\n                assert (projector * other).norm() < ATOL\n\n    _assert_qobj_close(sum(projectors), tensor(qeye(2), qeye(2)))\n    reconstructed = sum(\n        value * projector for value, projector in zip(values, projectors)\n    )\n    _assert_qobj_close(reconstructed, observable)\n\n    rho = ket2dm(state) if state.isket else state\n    for power in (1, 2):\n        spectral_moment = np.dot(\n            np.asarray(values) ** power, probabilities\n        )\n        matrix_moment = np.trace(\n            np.linalg.matrix_power(observable.full(), power) @ rho.full()\n        )\n        assert spectral_moment == pytest.approx(matrix_moment, abs=ATOL)\n\n@pytest.mark.parametrize(\"density\", [False, True])\n@pytest.mark.parametrize(\"dispatch\", [False, True])\n@pytest.mark.parametrize(\"selected\", [0, 1, 2])\ndef test_observable_measurement_luders_update(\n    monkeypatch, density, dispatch, selected\n):\n    state, observable, projectors, probabilities = _composite_fixture(density)\n    original = state.full().copy()\n    calls = []\n\n    def choose(size, p):\n        assert size == 3\n        np.testing.assert_allclose(p, probabilities, atol=ATOL, rtol=0)\n        calls.append(size)\n        return selected\n\n    monkeypatch.setattr(np.random, \"choice\", choose)\n    function = measure if dispatch else measure_observable\n    value, result = function(state, observable)\n\n    assert calls == [3]\n    assert value == pytest.approx([-2, 1, 4][selected], abs=ATOL)\n    projector = projectors[selected]\n    if density:\n        expected = projector * state * projector / probabilities[selected]\n    else:\n        expected = projector * state / np.sqrt(probabilities[selected])\n    _assert_qobj_close(result, expected)\n    _assert_normalized_state(result)\n    _assert_qobj_close(projector * result, result)\n    np.testing.assert_array_equal(state.full(), original)\n\n    repeat_values, _, repeat_probabilities = (\n        measurement_statistics_observable(result, observable)\n    )\n    np.testing.assert_allclose(repeat_values, [value], atol=ATOL, rtol=0)\n    np.testing.assert_allclose(\n        repeat_probabilities, [1.0], atol=ATOL, rtol=0\n    )\n\n@pytest.mark.parametrize(\"density\", [False, True])\n@pytest.mark.parametrize(\"dispatch\", [False, True])\n@pytest.mark.parametrize(\"selected\", [0, 1])\ndef test_povm_measurement_returns_selected_kraus_update(\n    monkeypatch, density, dispatch, selected\n):\n    state = _qubit_state(density)\n    ops = _amplitude_damping_ops()\n    rho = ket2dm(state) if state.isket else state\n    probabilities = [\n        np.trace(op.full() @ rho.full() @ op.full().conj().T).real\n        for op in ops\n    ]\n    calls = []\n\n    def choose(size, p):\n        assert size == 3\n        np.testing.assert_allclose(p, probabilities, atol=ATOL, rtol=0)\n        calls.append(size)\n        return selected\n\n    monkeypatch.setattr(np.random, \"choice\", choose)\n    function = measure if dispatch else measure_povm\n    index, result = function(state, ops)\n\n    assert calls == [3]\n    assert index == selected\n    if density:\n        expected = (\n            ops[index] * state * ops[index].dag() / probabilities[index]\n        )\n    else:\n        expected = ops[index] * state / np.sqrt(probabilities[index])\n    _assert_qobj_close(result, expected)\n    _assert_normalized_state(result)\n\n@pytest.mark.parametrize(\"density\", [False, True])\n@pytest.mark.parametrize(\"kind\", [\"observable\", \"povm\"])\ndef test_real_random_sampling_is_seeded_and_matches_reference(density, kind):\n    state = _qubit_state(density)\n    p0 = (ket2dm(state) if state.isket else state).full()[0, 0].real\n    probabilities = [p0, 1 - p0]\n    projectors = [basis(2, index).proj() for index in (0, 1)]\n    observable = Qobj(np.diag([-1.0, 1.0]))\n    reference_rng = np.random.RandomState(42)\n    expected_indices = reference_rng.choice(2, size=12, p=probabilities)\n\n    saved_state = np.random.get_state()\n    try:\n        np.random.seed(42)\n        for expected_index in expected_indices:\n            if kind == \"observable\":\n                value, result = measure_observable(state, observable)\n                assert value == [-1, 1][expected_index]\n            else:\n                index, result = measure_povm(state, projectors)\n                assert index == expected_index\n            actual_density = result if density else ket2dm(result)\n            _assert_qobj_close(\n                actual_density, projectors[expected_index]\n            )\n            _assert_normalized_state(result)\n    finally:\n        np.random.set_state(saved_state)\n\n@pytest.mark.parametrize(\"density\", [False, True])\n@pytest.mark.parametrize(\"dispatch\", [False, True])\ndef test_tolerance_discards_small_probabilities_without_renormalizing(\n    density, dispatch\n):\n    epsilon = 1e-8\n    ket = Qobj([[np.sqrt(epsilon)], [1j * np.sqrt(1 - epsilon)]])\n    state = ket2dm(ket) if density else ket\n    observable = Qobj(np.diag([-1.0, 1.0]))\n    ops = [basis(2, index).proj() for index in (0, 1)]\n    observable_function = (\n        measurement_statistics\n        if dispatch\n        else measurement_statistics_observable\n    )\n    povm_function = (\n        measurement_statistics if dispatch else measurement_statistics_povm\n    )\n\n    values, projectors, probabilities = observable_function(\n        state, observable, tol=1e-6\n    )\n    assert values == [1.0]\n    assert len(projectors) == 1\n    _assert_qobj_close(projectors[0], ops[1])\n    np.testing.assert_allclose(\n        probabilities, [1 - epsilon], atol=ATOL, rtol=0\n    )\n\n    collapsed, probabilities = povm_function(state, ops, tol=1e-6)\n    assert collapsed[0] is None\n    assert probabilities[0] == 0.0\n    assert probabilities[1] == pytest.approx(1 - epsilon, abs=ATOL)\n    _assert_normalized_state(collapsed[1])\n    result_density = collapsed[1] if density else ket2dm(collapsed[1])\n    _assert_qobj_close(result_density, ops[1])\n\ndef test_probability_equal_to_tolerance_is_retained():\n    state = Qobj(np.diag([0.25, 0.75]))\n    ops = [basis(2, index).proj() for index in (0, 1)]\n    collapsed, probabilities = measurement_statistics_povm(\n        state, ops, tol=0.25\n    )\n    np.testing.assert_allclose(probabilities, [0.25, 0.75], atol=ATOL, rtol=0)\n    for result, expected in zip(collapsed, ops):\n        _assert_qobj_close(result, expected)\n\n    values, projectors, probabilities = measurement_statistics_observable(\n        state, Qobj(np.diag([-1.0, 1.0])), tol=0.25\n    )\n    assert values == [-1.0, 1.0]\n    np.testing.assert_allclose(probabilities, [0.25, 0.75], atol=ATOL, rtol=0)\n    for result, expected in zip(projectors, ops):\n        _assert_qobj_close(result, expected)\n\ndef test_observable_tolerance_groups_nearby_eigenvalues_using_group_mean():\n    tolerance = 1e-6\n    observable = Qobj(np.diag([0.0, 0.5e-6, 2e-6, 1.0]))\n    state = Qobj(np.diag([0.1, 0.2, 0.3, 0.4]))\n    values, projectors, probabilities = measurement_statistics_observable(\n        state, observable, tol=tolerance\n    )\n\n    np.testing.assert_allclose(\n        values, [0.25e-6, 2e-6, 1.0], atol=1e-15, rtol=0\n    )\n    np.testing.assert_allclose(\n        probabilities, [0.3, 0.3, 0.4], atol=ATOL, rtol=0\n    )\n    expected = [\n        Qobj(np.diag(diagonal))\n        for diagonal in ([1, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1])\n    ]\n    for actual, reference in zip(projectors, expected):\n        _assert_qobj_close(actual, reference)\n    _assert_qobj_close(sum(projectors), qeye(4))\n\n@pytest.mark.parametrize(\"kind\", [\"observable\", \"povm\"])\n@pytest.mark.parametrize(\"imaginary_part\", [1e-7, 0.05])\ndef test_complex_density_probabilities_are_tolerated_only_below_threshold(\n    kind, imaginary_part\n):\n    state = Qobj(\n        [\n            [0.4 + 1j * imaginary_part, 0.1j],\n            [-0.1j, 0.6 - 1j * imaginary_part],\n        ]\n    )\n    assert not state.isherm\n    tolerance = 1e-5\n    if kind == \"observable\":\n        function = measurement_statistics_observable\n        operators = Qobj(np.diag([-1.0, 1.0]))\n    else:\n        function = measurement_statistics_povm\n        operators = [basis(2, index).proj() for index in (0, 1)]\n\n    if imaginary_part > tolerance:\n        with pytest.raises(\n            TypeError, match=\"Not defined for non-hermitian density matrix\"\n        ):\n            function(state, operators, tol=tolerance)\n    else:\n        result = function(state, operators, tol=tolerance)\n        probabilities = result[-1]\n        np.testing.assert_allclose(\n            probabilities, [0.4, 0.6], atol=ATOL, rtol=0\n        )\n        assert all(np.isreal(probability) for probability in probabilities)\n        if kind == \"observable\":\n            np.testing.assert_allclose(result[0], [-1, 1], atol=ATOL, rtol=0)\n        else:\n            for index, collapsed in enumerate(result[0]):\n                expected = (\n                    operators[index]\n                    * state\n                    * operators[index]\n                    / probabilities[index]\n                )\n                _assert_qobj_close(collapsed, expected)\n\n@pytest.mark.parametrize(\n    \"function\", [measurement_statistics_observable, measure_observable]\n)\ndef test_observable_rejects_non_qobj_operator(function):\n    with pytest.raises(TypeError, match=\"op must be a Qobj\"):\n        function(basis(2, 0), np.eye(2))\n\n@pytest.mark.parametrize(\n    \"function\",\n    [\n        measurement_statistics_observable,\n        measurement_statistics_povm,\n        measurement_statistics,\n        measure_observable,\n        measure_povm,\n        measure,\n    ],\n)\ndef test_public_functions_reject_non_qobj_state(function):\n    operators = qeye(2)\n    if function in (measurement_statistics_povm, measure_povm):\n        operators = [operators]\n    with pytest.raises(TypeError, match=\"state must be a Qobj\"):\n        function(np.array([1.0, 0.0]), operators)\n\n@pytest.mark.parametrize(\n    \"state, message\",\n    [\n        (\n            basis(3, 0),\n            \"op and state dims should be compatible when state is a ket\",\n        ),\n        (\n            basis(3, 0).proj(),\n            \"op and state dims should match when state is a density matrix\",\n        ),\n        (basis(2, 0).dag(), \"state must be a ket or a density matrix\"),\n        (\n            tensor(basis(2, 0), basis(2, 1)),\n            \"op and state dims should be compatible when state is a ket\",\n        ),\n        (\n            tensor(basis(2, 0), basis(2, 1)).proj(),\n            \"op and state dims should match when state is a density matrix\",\n        ),\n    ],\n)\n@pytest.mark.parametrize(\"kind\", [\"observable\", \"povm\"])\ndef test_invalid_state_types_and_tensor_dimensions(state, message, kind):\n    # Equal total dimension is insufficient when tensor dimensions differ.\n    operator = qeye(4) if state.shape[0] == 4 else qeye(2)\n    function = (\n        measurement_statistics_observable\n        if kind == \"observable\"\n        else measurement_statistics_povm\n    )\n    operators = operator if kind == \"observable\" else [operator]\n    with pytest.raises(ValueError, match=re.escape(message)):\n        function(state, operators)\n\n@pytest.mark.parametrize(\"operator\", [basis(2, 0), basis(2, 0).dag()])\ndef test_verify_input_rejects_nonoperator_qobjs(operator):\n    with pytest.raises(\n        ValueError, match=\"op must be all operators or all kets\"\n    ):\n        _verify_input(operator, basis(2, 0))\n\n@pytest.mark.parametrize(\n    \"operators\",\n    [\n        [0.5 * qeye(2)],\n        [basis(2, 0).proj()],\n        [basis(2, 0), basis(2, 0)],\n        [qeye(2), qeye(2)],\n    ],\n)\n@pytest.mark.parametrize(\n    \"function\",\n    [\n        measurement_statistics_povm,\n        measurement_statistics,\n        measure_povm,\n        measure,\n    ],\n)\ndef test_povm_rejects_incomplete_or_overcomplete_kraus_sets(\n    operators, function\n):\n    with pytest.raises(\n        ValueError, match=\"measurement operators must sum to identity\"\n    ):\n        function(_qubit_state(False), operators)\n\n@pytest.mark.parametrize(\n    \"operators\",\n    [\n        [basis(2, 0), basis(2, 1).proj()],\n        [basis(2, 0).proj(), basis(2, 1)],\n        [basis(2, 0).dag(), basis(2, 1).dag()],\n    ],\n)\ndef test_povm_rejects_mixed_kets_operators_and_bras(operators):\n    with pytest.raises(\n        ValueError, match=\"op must be all operators or all kets\"\n    ):\n        measurement_statistics_povm(_qubit_state(False), operators)",
+      "import numpy as np\nimport pytest\n\nfrom qutip import basis, qeye\nfrom qutip.measurement import (\n    measure_observable,\n    measure_povm,\n    measurement_statistics_observable,\n    measurement_statistics_povm,\n)\n\n\n@pytest.mark.parametrize(\"density\", [False, True])\ndef test_one_dimensional_measurement_is_identity(density):\n    state = basis(1, 0)\n    if density:\n        state = state.proj()\n    identity = qeye(1)\n    observable = 3.25 * identity\n\n    values, projectors, probabilities = measurement_statistics_observable(\n        state, observable\n    )\n    assert values == [3.25]\n    assert probabilities == [1.0]\n    assert len(projectors) == 1\n    assert projectors[0].dims == identity.dims\n    np.testing.assert_allclose(\n        projectors[0].full(), identity.full(), atol=2e-12, rtol=0\n    )\n\n    # The sole outcome is deterministic.  In a one-dimensional Hilbert\n    # space, QuTiP contracts the projector-state product to a scalar.\n    value, result = measure_observable(state, observable)\n    assert value == pytest.approx(3.25, abs=2e-12, rel=0)\n    assert np.isscalar(result)\n    assert result == pytest.approx(1.0 + 0j, abs=2e-12, rel=0)\n\n    # A 1x1 Qobj is also classified as a ket.  The POVM API's conversion\n    # of kets to projectors consequently produces a scalar rather than\n    # a Qobj, which its input validation rejects.\n    for measurement_function in (\n        measurement_statistics_povm,\n        measure_povm,\n    ):\n        with pytest.raises(TypeError, match=r\"^op must be a Qobj$\"):\n            measurement_function(state, [identity])\n\n    np.testing.assert_array_equal(state.full(), np.ones((1, 1)))"
+    ],
+    "covered_lines": [
+      5,
+      14,
+      16,
+      19,
+      20,
+      21,
+      22,
+      23,
+      24,
+      25,
+      26,
+      27,
+      28,
+      30,
+      31,
+      32,
+      36,
+      39,
+      69,
+      70,
+      71,
+      72,
+      74,
+      75,
+      76,
+      77,
+      78,
+      79,
+      81,
+      82,
+      84,
+      87,
+      117,
+      118,
+      119,
+      120,
+      122,
+      123,
+      124,
+      125,
+      126,
+      127,
+      128,
+      130,
+      131,
+      132,
+      134,
+      135,
+      137,
+      140,
+      173,
+      174,
+      176,
+      177,
+      179,
+      181,
+      182,
+      183,
+      185,
+      186,
+      188,
+      191,
+      221,
+      222,
+      223,
+      224,
+      225,
+      226,
+      228,
+      231,
+      233,
+      234,
+      235,
+      236,
+      237,
+      239,
+      240,
+      241,
+      242,
+      243,
+      244,
+      245,
+      246,
+      248,
+      249,
+      250,
+      251,
+      253,
+      255,
+      258,
+      327,
+      329,
+      330,
+      331,
+      333,
+      334,
+      337,
+      371,
+      373,
+      374,
+      375,
+      378,
+      408,
+      409,
+      411,
+      414,
+      444,
+      445,
+      447
+    ],
+    "fp_cache": {
+      "_verify_input": [
+        {
+          "args": [
+            {
+              "type": "Qobj",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.0,
+              "is_hermitian": true,
+              "is_symmetric": true,
+              "is_unitary": false,
+              "is_diagonal": true,
+              "purity": null,
+              "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1.277, imag_ratio=0, herm=True, sym=True, unit=False, tr=1.794+0j)"
+            },
+            {
+              "type": "Qobj",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.348779,
+              "is_hermitian": null,
+              "is_symmetric": null,
+              "is_unitary": null,
+              "is_diagonal": null,
+              "purity": null,
+              "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0.349)"
+            }
+          ],
+          "return": {
+            "type": "NoneType",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "None"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "Qobj",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.0,
+              "is_hermitian": false,
+              "is_symmetric": false,
+              "is_unitary": false,
+              "is_diagonal": false,
+              "purity": null,
+              "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.6083, imag_ratio=0, herm=False, sym=False, unit=False, tr=0+0j)"
+            },
+            {
+              "type": "Qobj",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.348779,
+              "is_hermitian": null,
+              "is_symmetric": null,
+              "is_unitary": null,
+              "is_diagonal": null,
+              "purity": null,
+              "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0.349)"
+            }
+          ],
+          "return": {
+            "type": "NoneType",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "None"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "Qobj",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.0,
+              "is_hermitian": true,
+              "is_symmetric": true,
+              "is_unitary": false,
+              "is_diagonal": true,
+              "purity": null,
+              "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0, imag_ratio=0, herm=True, sym=True, unit=False, tr=0+0j)"
+            },
+            {
+              "type": "Qobj",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.348779,
+              "is_hermitian": null,
+              "is_symmetric": null,
+              "is_unitary": null,
+              "is_diagonal": null,
+              "purity": null,
+              "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0.349)"
+            }
+          ],
+          "return": {
+            "type": "NoneType",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "None"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "Qobj",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.0,
+              "is_hermitian": true,
+              "is_symmetric": true,
+              "is_unitary": false,
+              "is_diagonal": true,
+              "purity": null,
+              "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1.277, imag_ratio=0, herm=True, sym=True, unit=False, tr=1.794+0j)"
+            },
+            {
+              "type": "Qobj",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.302512,
+              "is_hermitian": true,
+              "is_symmetric": false,
+              "is_unitary": false,
+              "is_diagonal": false,
+              "purity": 0.6316,
+              "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7947, imag_ratio=0.303, herm=True, sym=False, unit=False, tr=1+0j, purity=0.6316, min_eig=0.243)"
+            }
+          ],
+          "return": {
+            "type": "NoneType",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "None"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "Qobj",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "is_hermitian": true,
+              "is_symmetric": true,
+              "is_unitary": false,
+              "is_diagonal": true,
+              "purity": null,
+              "summary": "Qobj(shape=(1, 1), qtype=scalar, dims=[[1], [1]], norm=3.25, imag_ratio=0, herm=True, sym=True, unit=False, tr=3.25+0j)"
+            },
+            {
+              "type": "Qobj",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "is_hermitian": true,
+              "is_symmetric": true,
+              "is_unitary": true,
+              "is_diagonal": true,
+              "purity": 1.0,
+              "summary": "Qobj(shape=(1, 1), qtype=scalar, dims=[[1], [1]], norm=1, imag_ratio=0, herm=True, sym=True, unit=True, tr=1+0j, purity=1, min_eig=1)"
+            }
+          ],
+          "return": {
+            "type": "NoneType",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "None"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "Qobj",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "is_hermitian": true,
+              "is_symmetric": true,
+              "is_unitary": false,
+              "is_diagonal": true,
+              "purity": null,
+              "summary": "Qobj(shape=(1, 1), qtype=scalar, dims=[[1], [1]], norm=3.25, imag_ratio=0, herm=True, sym=True, unit=False, tr=3.25+0j)"
+            },
+            {
+              "type": "Qobj",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "is_hermitian": true,
+              "is_symmetric": true,
+              "is_unitary": true,
+              "is_diagonal": true,
+              "purity": 1.0,
+              "summary": "Qobj(shape=(1, 1), qtype=scalar, dims=[[1], [1]], norm=1, imag_ratio=0, herm=True, sym=True, unit=True, tr=1+0j, purity=1, min_eig=1)"
+            }
+          ],
+          "return": {
+            "type": "NoneType",
+            "is_matrix_like": false,
+            "is_complex_space": false,
+            "dim": 0,
+            "imag_ratio": 0.0,
+            "summary": "None"
+          }
+        }
+      ],
+      "_measurement_statistics_povm_ket": [
+        {
+          "args": [
+            {
+              "type": "Qobj",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.348779,
+              "is_hermitian": null,
+              "is_symmetric": null,
+              "is_unitary": null,
+              "is_diagonal": null,
+              "purity": null,
+              "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0.349)"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 3,
+              "imag_ratio": 0.0,
+              "summary": "list(len=3, [Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1.277, imag_ratio=0, herm=True, sym=True, unit=False, tr=1.794+0j), Qobj(shape=(2, 2), qtype=o"
+            },
+            {
+              "type": "NoneType",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "None"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.416871,
+            "summary": "tuple(len=2, [list(len=3, [Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0.322), Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "Qobj",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.348779,
+              "is_hermitian": null,
+              "is_symmetric": null,
+              "is_unitary": null,
+              "is_diagonal": null,
+              "purity": null,
+              "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0.349)"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 3,
+              "imag_ratio": 0.0,
+              "summary": "list(len=3, [Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1.277, imag_ratio=0, herm=True, sym=True, unit=False, tr=1.794+0j), Qobj(shape=(2, 2), qtype=o"
+            },
+            {
+              "type": "NoneType",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "None"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.416871,
+            "summary": "tuple(len=2, [list(len=3, [Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0.322), Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "Qobj",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.348779,
+              "is_hermitian": null,
+              "is_symmetric": null,
+              "is_unitary": null,
+              "is_diagonal": null,
+              "purity": null,
+              "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0.349)"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 3,
+              "imag_ratio": 0.0,
+              "summary": "list(len=3, [Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1.277, imag_ratio=0, herm=True, sym=True, unit=False, tr=1.794+0j), Qobj(shape=(2, 2), qtype=o"
+            },
+            {
+              "type": "float",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "1e-12"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.416871,
+            "summary": "tuple(len=2, [list(len=3, [Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0.322), Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "Qobj",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.348779,
+              "is_hermitian": null,
+              "is_symmetric": null,
+              "is_unitary": null,
+              "is_diagonal": null,
+              "purity": null,
+              "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0.349)"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 3,
+              "imag_ratio": 0.0,
+              "summary": "list(len=3, [Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1.277, imag_ratio=0, herm=True, sym=True, unit=False, tr=1.794+0j), Qobj(shape=(2, 2), qtype=o"
+            },
+            {
+              "type": "float",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "1e-12"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.416871,
+            "summary": "tuple(len=2, [list(len=3, [Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0.322), Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag"
+          }
+        }
+      ],
+      "measurement_statistics_povm": [
+        {
+          "args": [
+            {
+              "type": "Qobj",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.348779,
+              "is_hermitian": null,
+              "is_symmetric": null,
+              "is_unitary": null,
+              "is_diagonal": null,
+              "purity": null,
+              "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0.349)"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 3,
+              "imag_ratio": 0.0,
+              "summary": "list(len=3, [Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1.277, imag_ratio=0, herm=True, sym=True, unit=False, tr=1.794+0j), Qobj(shape=(2, 2), qtype=o"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.416871,
+            "summary": "tuple(len=2, [list(len=3, [Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0.322), Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "Qobj",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.302512,
+              "is_hermitian": true,
+              "is_symmetric": false,
+              "is_unitary": false,
+              "is_diagonal": false,
+              "purity": 0.6316,
+              "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7947, imag_ratio=0.303, herm=True, sym=False, unit=False, tr=1+0j, purity=0.6316, min_eig=0.243)"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 3,
+              "imag_ratio": 0.0,
+              "summary": "list(len=3, [Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1.277, imag_ratio=0, herm=True, sym=True, unit=False, tr=1.794+0j), Qobj(shape=(2, 2), qtype=o"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.325,
+            "summary": "tuple(len=2, [list(len=3, [Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7731, imag_ratio=0.325, herm=True, sym=False, unit=False, tr=1+0j, purity=0.59"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "Qobj",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.348779,
+              "is_hermitian": null,
+              "is_symmetric": null,
+              "is_unitary": null,
+              "is_diagonal": null,
+              "purity": null,
+              "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0.349)"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 3,
+              "imag_ratio": 0.0,
+              "summary": "list(len=3, [Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1.277, imag_ratio=0, herm=True, sym=True, unit=False, tr=1.794+0j), Qobj(shape=(2, 2), qtype=o"
+            },
+            {
+              "type": "NoneType",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "None"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.416871,
+            "summary": "tuple(len=2, [list(len=3, [Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0.322), Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "Qobj",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.302512,
+              "is_hermitian": true,
+              "is_symmetric": false,
+              "is_unitary": false,
+              "is_diagonal": false,
+              "purity": 0.6316,
+              "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7947, imag_ratio=0.303, herm=True, sym=False, unit=False, tr=1+0j, purity=0.6316, min_eig=0.243)"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 3,
+              "imag_ratio": 0.0,
+              "summary": "list(len=3, [Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1.277, imag_ratio=0, herm=True, sym=True, unit=False, tr=1.794+0j), Qobj(shape=(2, 2), qtype=o"
+            },
+            {
+              "type": "NoneType",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "None"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.325,
+            "summary": "tuple(len=2, [list(len=3, [Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7731, imag_ratio=0.325, herm=True, sym=False, unit=False, tr=1+0j, purity=0.59"
+          }
+        }
+      ],
+      "_measurement_statistics_povm_dm": [
+        {
+          "args": [
+            {
+              "type": "Qobj",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.302512,
+              "is_hermitian": true,
+              "is_symmetric": false,
+              "is_unitary": false,
+              "is_diagonal": false,
+              "purity": 0.6316,
+              "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7947, imag_ratio=0.303, herm=True, sym=False, unit=False, tr=1+0j, purity=0.6316, min_eig=0.243)"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 3,
+              "imag_ratio": 0.0,
+              "summary": "list(len=3, [Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1.277, imag_ratio=0, herm=True, sym=True, unit=False, tr=1.794+0j), Qobj(shape=(2, 2), qtype=o"
+            },
+            {
+              "type": "NoneType",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "None"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.325,
+            "summary": "tuple(len=2, [list(len=3, [Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7731, imag_ratio=0.325, herm=True, sym=False, unit=False, tr=1+0j, purity=0.59"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "Qobj",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.302512,
+              "is_hermitian": true,
+              "is_symmetric": false,
+              "is_unitary": false,
+              "is_diagonal": false,
+              "purity": 0.6316,
+              "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7947, imag_ratio=0.303, herm=True, sym=False, unit=False, tr=1+0j, purity=0.6316, min_eig=0.243)"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 3,
+              "imag_ratio": 0.0,
+              "summary": "list(len=3, [Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1.277, imag_ratio=0, herm=True, sym=True, unit=False, tr=1.794+0j), Qobj(shape=(2, 2), qtype=o"
+            },
+            {
+              "type": "NoneType",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "None"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.325,
+            "summary": "tuple(len=2, [list(len=3, [Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7731, imag_ratio=0.325, herm=True, sym=False, unit=False, tr=1+0j, purity=0.59"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "Qobj",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.302512,
+              "is_hermitian": true,
+              "is_symmetric": false,
+              "is_unitary": false,
+              "is_diagonal": false,
+              "purity": 0.6316,
+              "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7947, imag_ratio=0.303, herm=True, sym=False, unit=False, tr=1+0j, purity=0.6316, min_eig=0.243)"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 3,
+              "imag_ratio": 0.0,
+              "summary": "list(len=3, [Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1.277, imag_ratio=0, herm=True, sym=True, unit=False, tr=1.794+0j), Qobj(shape=(2, 2), qtype=o"
+            },
+            {
+              "type": "float",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "1e-12"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.325,
+            "summary": "tuple(len=2, [list(len=3, [Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7731, imag_ratio=0.325, herm=True, sym=False, unit=False, tr=1+0j, purity=0.59"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "Qobj",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.302512,
+              "is_hermitian": true,
+              "is_symmetric": false,
+              "is_unitary": false,
+              "is_diagonal": false,
+              "purity": 0.6316,
+              "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7947, imag_ratio=0.303, herm=True, sym=False, unit=False, tr=1+0j, purity=0.6316, min_eig=0.243)"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 3,
+              "imag_ratio": 0.0,
+              "summary": "list(len=3, [Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1.277, imag_ratio=0, herm=True, sym=True, unit=False, tr=1.794+0j), Qobj(shape=(2, 2), qtype=o"
+            },
+            {
+              "type": "float",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "1e-12"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.325,
+            "summary": "tuple(len=2, [list(len=3, [Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7731, imag_ratio=0.325, herm=True, sym=False, unit=False, tr=1+0j, purity=0.59"
+          }
+        }
+      ],
+      "measurement_statistics": [
+        {
+          "args": [
+            {
+              "type": "Qobj",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.348779,
+              "is_hermitian": null,
+              "is_symmetric": null,
+              "is_unitary": null,
+              "is_diagonal": null,
+              "purity": null,
+              "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0.349)"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 3,
+              "imag_ratio": 0.0,
+              "summary": "list(len=3, [Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1.277, imag_ratio=0, herm=True, sym=True, unit=False, tr=1.794+0j), Qobj(shape=(2, 2), qtype=o"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.416871,
+            "summary": "tuple(len=2, [list(len=3, [Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0.322), Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "Qobj",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.302512,
+              "is_hermitian": true,
+              "is_symmetric": false,
+              "is_unitary": false,
+              "is_diagonal": false,
+              "purity": 0.6316,
+              "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7947, imag_ratio=0.303, herm=True, sym=False, unit=False, tr=1+0j, purity=0.6316, min_eig=0.243)"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 3,
+              "imag_ratio": 0.0,
+              "summary": "list(len=3, [Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1.277, imag_ratio=0, herm=True, sym=True, unit=False, tr=1.794+0j), Qobj(shape=(2, 2), qtype=o"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.325,
+            "summary": "tuple(len=2, [list(len=3, [Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7731, imag_ratio=0.325, herm=True, sym=False, unit=False, tr=1+0j, purity=0.59"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "Qobj",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.348779,
+              "is_hermitian": null,
+              "is_symmetric": null,
+              "is_unitary": null,
+              "is_diagonal": null,
+              "purity": null,
+              "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0.349)"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 3,
+              "imag_ratio": 0.0,
+              "summary": "list(len=3, [Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1.277, imag_ratio=0, herm=True, sym=True, unit=False, tr=1.794+0j), Qobj(shape=(2, 2), qtype=o"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.416871,
+            "summary": "tuple(len=2, [list(len=3, [Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0.322), Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "Qobj",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.302512,
+              "is_hermitian": true,
+              "is_symmetric": false,
+              "is_unitary": false,
+              "is_diagonal": false,
+              "purity": 0.6316,
+              "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7947, imag_ratio=0.303, herm=True, sym=False, unit=False, tr=1+0j, purity=0.6316, min_eig=0.243)"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 3,
+              "imag_ratio": 0.0,
+              "summary": "list(len=3, [Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1.277, imag_ratio=0, herm=True, sym=True, unit=False, tr=1.794+0j), Qobj(shape=(2, 2), qtype=o"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.325,
+            "summary": "tuple(len=2, [list(len=3, [Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7731, imag_ratio=0.325, herm=True, sym=False, unit=False, tr=1+0j, purity=0.59"
+          }
+        }
+      ],
+      "measurement_statistics_observable": [
+        {
+          "args": [
+            {
+              "type": "Qobj",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.643441,
+              "is_hermitian": null,
+              "is_symmetric": null,
+              "is_unitary": null,
+              "is_diagonal": null,
+              "purity": null,
+              "summary": "Qobj(shape=(4, 1), qtype=ket, dims=[[2, 2], [1]], norm=1, imag_ratio=0.643)"
+            },
+            {
+              "type": "Qobj",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.630959,
+              "is_hermitian": true,
+              "is_symmetric": false,
+              "is_unitary": false,
+              "is_diagonal": false,
+              "purity": 25.0,
+              "summary": "Qobj(shape=(4, 4), qtype=oper, dims=[[2, 2], [2, 2]], norm=5, imag_ratio=0.631, herm=True, sym=False, unit=False, tr=1+0j, purity=25, min_eig=-2)"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 3,
+            "imag_ratio": 0.561676,
+            "summary": "tuple(len=3, [list(len=3, [-2, 1, 4]), list(len=3, [Qobj(shape=(4, 4), qtype=oper, dims=[[2, 2], [2, 2]], norm=1.414, imag_ratio=0.397, herm=True, sym=False, un"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "Qobj",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.399063,
+              "is_hermitian": true,
+              "is_symmetric": false,
+              "is_unitary": false,
+              "is_diagonal": false,
+              "purity": 0.32427,
+              "summary": "Qobj(shape=(4, 4), qtype=oper, dims=[[2, 2], [2, 2]], norm=0.5694, imag_ratio=0.399, herm=True, sym=False, unit=False, tr=1+0j, purity=0.3243, min_eig=0.0814)"
+            },
+            {
+              "type": "Qobj",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.630959,
+              "is_hermitian": true,
+              "is_symmetric": false,
+              "is_unitary": false,
+              "is_diagonal": false,
+              "purity": 25.0,
+              "summary": "Qobj(shape=(4, 4), qtype=oper, dims=[[2, 2], [2, 2]], norm=5, imag_ratio=0.631, herm=True, sym=False, unit=False, tr=1+0j, purity=25, min_eig=-2)"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 3,
+            "imag_ratio": 0.561676,
+            "summary": "tuple(len=3, [list(len=3, [-2, 1, 4]), list(len=3, [Qobj(shape=(4, 4), qtype=oper, dims=[[2, 2], [2, 2]], norm=1.414, imag_ratio=0.397, herm=True, sym=False, un"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "Qobj",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.643441,
+              "is_hermitian": null,
+              "is_symmetric": null,
+              "is_unitary": null,
+              "is_diagonal": null,
+              "purity": null,
+              "summary": "Qobj(shape=(4, 1), qtype=ket, dims=[[2, 2], [1]], norm=1, imag_ratio=0.643)"
+            },
+            {
+              "type": "Qobj",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.630959,
+              "is_hermitian": true,
+              "is_symmetric": false,
+              "is_unitary": false,
+              "is_diagonal": false,
+              "purity": 25.0,
+              "summary": "Qobj(shape=(4, 4), qtype=oper, dims=[[2, 2], [2, 2]], norm=5, imag_ratio=0.631, herm=True, sym=False, unit=False, tr=1+0j, purity=25, min_eig=-2)"
+            },
+            {
+              "type": "NoneType",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "None"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 3,
+            "imag_ratio": 0.561676,
+            "summary": "tuple(len=3, [list(len=3, [-2, 1, 4]), list(len=3, [Qobj(shape=(4, 4), qtype=oper, dims=[[2, 2], [2, 2]], norm=1.414, imag_ratio=0.397, herm=True, sym=False, un"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "Qobj",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.399063,
+              "is_hermitian": true,
+              "is_symmetric": false,
+              "is_unitary": false,
+              "is_diagonal": false,
+              "purity": 0.32427,
+              "summary": "Qobj(shape=(4, 4), qtype=oper, dims=[[2, 2], [2, 2]], norm=0.5694, imag_ratio=0.399, herm=True, sym=False, unit=False, tr=1+0j, purity=0.3243, min_eig=0.0814)"
+            },
+            {
+              "type": "Qobj",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.630959,
+              "is_hermitian": true,
+              "is_symmetric": false,
+              "is_unitary": false,
+              "is_diagonal": false,
+              "purity": 25.0,
+              "summary": "Qobj(shape=(4, 4), qtype=oper, dims=[[2, 2], [2, 2]], norm=5, imag_ratio=0.631, herm=True, sym=False, unit=False, tr=1+0j, purity=25, min_eig=-2)"
+            },
+            {
+              "type": "NoneType",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "None"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 3,
+            "imag_ratio": 0.561676,
+            "summary": "tuple(len=3, [list(len=3, [-2, 1, 4]), list(len=3, [Qobj(shape=(4, 4), qtype=oper, dims=[[2, 2], [2, 2]], norm=1.414, imag_ratio=0.397, herm=True, sym=False, un"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "Qobj",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "is_hermitian": true,
+              "is_symmetric": true,
+              "is_unitary": true,
+              "is_diagonal": true,
+              "purity": 1.0,
+              "summary": "Qobj(shape=(1, 1), qtype=scalar, dims=[[1], [1]], norm=1, imag_ratio=0, herm=True, sym=True, unit=True, tr=1+0j, purity=1, min_eig=1)"
+            },
+            {
+              "type": "Qobj",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "is_hermitian": true,
+              "is_symmetric": true,
+              "is_unitary": false,
+              "is_diagonal": true,
+              "purity": null,
+              "summary": "Qobj(shape=(1, 1), qtype=scalar, dims=[[1], [1]], norm=3.25, imag_ratio=0, herm=True, sym=True, unit=False, tr=3.25+0j)"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=3, [list(len=1, [3.25]), list(len=1, [Qobj(shape=(1, 1), qtype=scalar, dims=[[1], [1]], norm=1, imag_ratio=0, herm=True, sym=True, unit=True, tr=1+0j,"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "Qobj",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "is_hermitian": true,
+              "is_symmetric": true,
+              "is_unitary": true,
+              "is_diagonal": true,
+              "purity": 1.0,
+              "summary": "Qobj(shape=(1, 1), qtype=scalar, dims=[[1], [1]], norm=1, imag_ratio=0, herm=True, sym=True, unit=True, tr=1+0j, purity=1, min_eig=1)"
+            },
+            {
+              "type": "Qobj",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "is_hermitian": true,
+              "is_symmetric": true,
+              "is_unitary": false,
+              "is_diagonal": true,
+              "purity": null,
+              "summary": "Qobj(shape=(1, 1), qtype=scalar, dims=[[1], [1]], norm=3.25, imag_ratio=0, herm=True, sym=True, unit=False, tr=3.25+0j)"
+            },
+            {
+              "type": "NoneType",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "None"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 3,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=3, [list(len=1, [3.25]), list(len=1, [Qobj(shape=(1, 1), qtype=scalar, dims=[[1], [1]], norm=1, imag_ratio=0, herm=True, sym=True, unit=True, tr=1+0j,"
+          }
+        }
+      ],
+      "measure_observable": [
+        {
+          "args": [
+            {
+              "type": "Qobj",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.643441,
+              "is_hermitian": null,
+              "is_symmetric": null,
+              "is_unitary": null,
+              "is_diagonal": null,
+              "purity": null,
+              "summary": "Qobj(shape=(4, 1), qtype=ket, dims=[[2, 2], [1]], norm=1, imag_ratio=0.643)"
+            },
+            {
+              "type": "Qobj",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.630959,
+              "is_hermitian": true,
+              "is_symmetric": false,
+              "is_unitary": false,
+              "is_diagonal": false,
+              "purity": 25.0,
+              "summary": "Qobj(shape=(4, 4), qtype=oper, dims=[[2, 2], [2, 2]], norm=5, imag_ratio=0.631, herm=True, sym=False, unit=False, tr=1+0j, purity=25, min_eig=-2)"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.737386,
+            "summary": "tuple(len=2, [-2, Qobj(shape=(4, 1), qtype=ket, dims=[[2, 2], [1]], norm=1, imag_ratio=0.737)])"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "Qobj",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.399063,
+              "is_hermitian": true,
+              "is_symmetric": false,
+              "is_unitary": false,
+              "is_diagonal": false,
+              "purity": 0.32427,
+              "summary": "Qobj(shape=(4, 4), qtype=oper, dims=[[2, 2], [2, 2]], norm=0.5694, imag_ratio=0.399, herm=True, sym=False, unit=False, tr=1+0j, purity=0.3243, min_eig=0.0814)"
+            },
+            {
+              "type": "Qobj",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.630959,
+              "is_hermitian": true,
+              "is_symmetric": false,
+              "is_unitary": false,
+              "is_diagonal": false,
+              "purity": 25.0,
+              "summary": "Qobj(shape=(4, 4), qtype=oper, dims=[[2, 2], [2, 2]], norm=5, imag_ratio=0.631, herm=True, sym=False, unit=False, tr=1+0j, purity=25, min_eig=-2)"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.494965,
+            "summary": "tuple(len=2, [-2, Qobj(shape=(4, 4), qtype=oper, dims=[[2, 2], [2, 2]], norm=0.7389, imag_ratio=0.495, herm=True, sym=False, unit=False, tr=1+2.007e-17j, purity"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "Qobj",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.643441,
+              "is_hermitian": null,
+              "is_symmetric": null,
+              "is_unitary": null,
+              "is_diagonal": null,
+              "purity": null,
+              "summary": "Qobj(shape=(4, 1), qtype=ket, dims=[[2, 2], [1]], norm=1, imag_ratio=0.643)"
+            },
+            {
+              "type": "Qobj",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.630959,
+              "is_hermitian": true,
+              "is_symmetric": false,
+              "is_unitary": false,
+              "is_diagonal": false,
+              "purity": 25.0,
+              "summary": "Qobj(shape=(4, 4), qtype=oper, dims=[[2, 2], [2, 2]], norm=5, imag_ratio=0.631, herm=True, sym=False, unit=False, tr=1+0j, purity=25, min_eig=-2)"
+            },
+            {
+              "type": "NoneType",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "None"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.737386,
+            "summary": "tuple(len=2, [-2, Qobj(shape=(4, 1), qtype=ket, dims=[[2, 2], [1]], norm=1, imag_ratio=0.737)])"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "Qobj",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.399063,
+              "is_hermitian": true,
+              "is_symmetric": false,
+              "is_unitary": false,
+              "is_diagonal": false,
+              "purity": 0.32427,
+              "summary": "Qobj(shape=(4, 4), qtype=oper, dims=[[2, 2], [2, 2]], norm=0.5694, imag_ratio=0.399, herm=True, sym=False, unit=False, tr=1+0j, purity=0.3243, min_eig=0.0814)"
+            },
+            {
+              "type": "Qobj",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.630959,
+              "is_hermitian": true,
+              "is_symmetric": false,
+              "is_unitary": false,
+              "is_diagonal": false,
+              "purity": 25.0,
+              "summary": "Qobj(shape=(4, 4), qtype=oper, dims=[[2, 2], [2, 2]], norm=5, imag_ratio=0.631, herm=True, sym=False, unit=False, tr=1+0j, purity=25, min_eig=-2)"
+            },
+            {
+              "type": "NoneType",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "None"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.494965,
+            "summary": "tuple(len=2, [-2, Qobj(shape=(4, 4), qtype=oper, dims=[[2, 2], [2, 2]], norm=0.7389, imag_ratio=0.495, herm=True, sym=False, unit=False, tr=1+2.007e-17j, purity"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "Qobj",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "is_hermitian": true,
+              "is_symmetric": true,
+              "is_unitary": true,
+              "is_diagonal": true,
+              "purity": 1.0,
+              "summary": "Qobj(shape=(1, 1), qtype=scalar, dims=[[1], [1]], norm=1, imag_ratio=0, herm=True, sym=True, unit=True, tr=1+0j, purity=1, min_eig=1)"
+            },
+            {
+              "type": "Qobj",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "is_hermitian": true,
+              "is_symmetric": true,
+              "is_unitary": false,
+              "is_diagonal": true,
+              "purity": null,
+              "summary": "Qobj(shape=(1, 1), qtype=scalar, dims=[[1], [1]], norm=3.25, imag_ratio=0, herm=True, sym=True, unit=False, tr=3.25+0j)"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [3.25, complex(1+0j)])"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "Qobj",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "is_hermitian": true,
+              "is_symmetric": true,
+              "is_unitary": true,
+              "is_diagonal": true,
+              "purity": 1.0,
+              "summary": "Qobj(shape=(1, 1), qtype=scalar, dims=[[1], [1]], norm=1, imag_ratio=0, herm=True, sym=True, unit=True, tr=1+0j, purity=1, min_eig=1)"
+            },
+            {
+              "type": "Qobj",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 1,
+              "imag_ratio": 0.0,
+              "is_hermitian": true,
+              "is_symmetric": true,
+              "is_unitary": false,
+              "is_diagonal": true,
+              "purity": null,
+              "summary": "Qobj(shape=(1, 1), qtype=scalar, dims=[[1], [1]], norm=3.25, imag_ratio=0, herm=True, sym=True, unit=False, tr=3.25+0j)"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.0,
+            "summary": "tuple(len=2, [3.25, complex(1+0j)])"
+          }
+        }
+      ],
+      "measure": [
+        {
+          "args": [
+            {
+              "type": "Qobj",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.643441,
+              "is_hermitian": null,
+              "is_symmetric": null,
+              "is_unitary": null,
+              "is_diagonal": null,
+              "purity": null,
+              "summary": "Qobj(shape=(4, 1), qtype=ket, dims=[[2, 2], [1]], norm=1, imag_ratio=0.643)"
+            },
+            {
+              "type": "Qobj",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.630959,
+              "is_hermitian": true,
+              "is_symmetric": false,
+              "is_unitary": false,
+              "is_diagonal": false,
+              "purity": 25.0,
+              "summary": "Qobj(shape=(4, 4), qtype=oper, dims=[[2, 2], [2, 2]], norm=5, imag_ratio=0.631, herm=True, sym=False, unit=False, tr=1+0j, purity=25, min_eig=-2)"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.737386,
+            "summary": "tuple(len=2, [-2, Qobj(shape=(4, 1), qtype=ket, dims=[[2, 2], [1]], norm=1, imag_ratio=0.737)])"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "Qobj",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.399063,
+              "is_hermitian": true,
+              "is_symmetric": false,
+              "is_unitary": false,
+              "is_diagonal": false,
+              "purity": 0.32427,
+              "summary": "Qobj(shape=(4, 4), qtype=oper, dims=[[2, 2], [2, 2]], norm=0.5694, imag_ratio=0.399, herm=True, sym=False, unit=False, tr=1+0j, purity=0.3243, min_eig=0.0814)"
+            },
+            {
+              "type": "Qobj",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.630959,
+              "is_hermitian": true,
+              "is_symmetric": false,
+              "is_unitary": false,
+              "is_diagonal": false,
+              "purity": 25.0,
+              "summary": "Qobj(shape=(4, 4), qtype=oper, dims=[[2, 2], [2, 2]], norm=5, imag_ratio=0.631, herm=True, sym=False, unit=False, tr=1+0j, purity=25, min_eig=-2)"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.494965,
+            "summary": "tuple(len=2, [-2, Qobj(shape=(4, 4), qtype=oper, dims=[[2, 2], [2, 2]], norm=0.7389, imag_ratio=0.495, herm=True, sym=False, unit=False, tr=1+2.007e-17j, purity"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "Qobj",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.643441,
+              "is_hermitian": null,
+              "is_symmetric": null,
+              "is_unitary": null,
+              "is_diagonal": null,
+              "purity": null,
+              "summary": "Qobj(shape=(4, 1), qtype=ket, dims=[[2, 2], [1]], norm=1, imag_ratio=0.643)"
+            },
+            {
+              "type": "Qobj",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.630959,
+              "is_hermitian": true,
+              "is_symmetric": false,
+              "is_unitary": false,
+              "is_diagonal": false,
+              "purity": 25.0,
+              "summary": "Qobj(shape=(4, 4), qtype=oper, dims=[[2, 2], [2, 2]], norm=5, imag_ratio=0.631, herm=True, sym=False, unit=False, tr=1+0j, purity=25, min_eig=-2)"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.341475,
+            "summary": "tuple(len=2, [1, Qobj(shape=(4, 1), qtype=ket, dims=[[2, 2], [1]], norm=1, imag_ratio=0.341)])"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "Qobj",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.399063,
+              "is_hermitian": true,
+              "is_symmetric": false,
+              "is_unitary": false,
+              "is_diagonal": false,
+              "purity": 0.32427,
+              "summary": "Qobj(shape=(4, 4), qtype=oper, dims=[[2, 2], [2, 2]], norm=0.5694, imag_ratio=0.399, herm=True, sym=False, unit=False, tr=1+0j, purity=0.3243, min_eig=0.0814)"
+            },
+            {
+              "type": "Qobj",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 4,
+              "imag_ratio": 0.630959,
+              "is_hermitian": true,
+              "is_symmetric": false,
+              "is_unitary": false,
+              "is_diagonal": false,
+              "purity": 25.0,
+              "summary": "Qobj(shape=(4, 4), qtype=oper, dims=[[2, 2], [2, 2]], norm=5, imag_ratio=0.631, herm=True, sym=False, unit=False, tr=1+0j, purity=25, min_eig=-2)"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.396114,
+            "summary": "tuple(len=2, [1, Qobj(shape=(4, 4), qtype=oper, dims=[[2, 2], [2, 2]], norm=1, imag_ratio=0.396, herm=True, sym=False, unit=False, tr=1-1.203e-17j, purity=1, mi"
+          }
+        }
+      ],
+      "measure_povm": [
+        {
+          "args": [
+            {
+              "type": "Qobj",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.348779,
+              "is_hermitian": null,
+              "is_symmetric": null,
+              "is_unitary": null,
+              "is_diagonal": null,
+              "purity": null,
+              "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0.349)"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 3,
+              "imag_ratio": 0.0,
+              "summary": "list(len=3, [Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1.277, imag_ratio=0, herm=True, sym=True, unit=False, tr=1.794+0j), Qobj(shape=(2, 2), qtype=o"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.321597,
+            "summary": "tuple(len=2, [0, Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0.322)])"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "Qobj",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.302512,
+              "is_hermitian": true,
+              "is_symmetric": false,
+              "is_unitary": false,
+              "is_diagonal": false,
+              "purity": 0.6316,
+              "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7947, imag_ratio=0.303, herm=True, sym=False, unit=False, tr=1+0j, purity=0.6316, min_eig=0.243)"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 3,
+              "imag_ratio": 0.0,
+              "summary": "list(len=3, [Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1.277, imag_ratio=0, herm=True, sym=True, unit=False, tr=1.794+0j), Qobj(shape=(2, 2), qtype=o"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.325,
+            "summary": "tuple(len=2, [0, Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7731, imag_ratio=0.325, herm=True, sym=False, unit=False, tr=1+0j, purity=0.5976, min_ei"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "Qobj",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.348779,
+              "is_hermitian": null,
+              "is_symmetric": null,
+              "is_unitary": null,
+              "is_diagonal": null,
+              "purity": null,
+              "summary": "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0.349)"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 3,
+              "imag_ratio": 0.0,
+              "summary": "list(len=3, [Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1.277, imag_ratio=0, herm=True, sym=True, unit=False, tr=1.794+0j), Qobj(shape=(2, 2), qtype=o"
+            },
+            {
+              "type": "NoneType",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "None"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.321597,
+            "summary": "tuple(len=2, [0, Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0.322)])"
+          }
+        },
+        {
+          "args": [
+            {
+              "type": "Qobj",
+              "is_matrix_like": true,
+              "is_complex_space": true,
+              "dim": 2,
+              "imag_ratio": 0.302512,
+              "is_hermitian": true,
+              "is_symmetric": false,
+              "is_unitary": false,
+              "is_diagonal": false,
+              "purity": 0.6316,
+              "summary": "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7947, imag_ratio=0.303, herm=True, sym=False, unit=False, tr=1+0j, purity=0.6316, min_eig=0.243)"
+            },
+            {
+              "type": "list",
+              "is_matrix_like": false,
+              "is_complex_space": true,
+              "dim": 3,
+              "imag_ratio": 0.0,
+              "summary": "list(len=3, [Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1.277, imag_ratio=0, herm=True, sym=True, unit=False, tr=1.794+0j), Qobj(shape=(2, 2), qtype=o"
+            },
+            {
+              "type": "NoneType",
+              "is_matrix_like": false,
+              "is_complex_space": false,
+              "dim": 0,
+              "imag_ratio": 0.0,
+              "summary": "None"
+            }
+          ],
+          "return": {
+            "type": "tuple",
+            "is_matrix_like": false,
+            "is_complex_space": true,
+            "dim": 2,
+            "imag_ratio": 0.325,
+            "summary": "tuple(len=2, [0, Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7731, imag_ratio=0.325, herm=True, sym=False, unit=False, tr=1+0j, purity=0.5976, min_ei"
+          }
+        }
+      ]
+    },
+    "exc_cache": {
+      "measurement_statistics_observable": [
+        {
+          "exc_type": "TypeError",
+          "msg": "Not defined for non-hermitian density matrix",
+          "args": [
+            "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7382, imag_ratio=0.214, herm=False, sym=False, unit=False, tr=1+0j)",
+            "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=0+0j)"
+          ]
+        },
+        {
+          "exc_type": "TypeError",
+          "msg": "op must be a Qobj",
+          "args": [
+            "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)",
+            "ndarray(shape=(2, 2), norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=2+0j)"
+          ]
+        }
+      ],
+      "_measurement_statistics_povm_dm": [
+        {
+          "exc_type": "TypeError",
+          "msg": "Not defined for non-hermitian density matrix",
+          "args": [
+            "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7382, imag_ratio=0.214, herm=False, sym=False, unit=False, tr=1+0j)",
+            "list(len=2, [Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1, imag_ratio=0, herm=True, sym=True, unit=False, tr=1+0j, purity=1, min_eig=0), Qobj(shape=(2",
+            "1e-05"
+          ]
+        }
+      ],
+      "measurement_statistics_povm": [
+        {
+          "exc_type": "TypeError",
+          "msg": "Not defined for non-hermitian density matrix",
+          "args": [
+            "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7382, imag_ratio=0.214, herm=False, sym=False, unit=False, tr=1+0j)",
+            "list(len=2, [Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1, imag_ratio=0, herm=True, sym=True, unit=False, tr=1+0j, purity=1, min_eig=0), Qobj(shape=(2"
+          ]
+        },
+        {
+          "exc_type": "TypeError",
+          "msg": "state must be a Qobj",
+          "args": [
+            "ndarray(shape=(2,), norm=1, imag_ratio=0)",
+            "list(len=1, [Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=2+0j)])"
+          ]
+        },
+        {
+          "exc_type": "TypeError",
+          "msg": "op must be a Qobj",
+          "args": [
+            "Qobj(shape=(1, 1), qtype=scalar, dims=[[1], [1]], norm=1, imag_ratio=0, herm=True, sym=True, unit=True, tr=1+0j, purity=1, min_eig=1)",
+            "list(len=1, [Qobj(shape=(1, 1), qtype=scalar, dims=[[1], [1]], norm=1, imag_ratio=0, herm=True, sym=True, unit=True, tr=1+0j, purity=1, min_eig=1)])"
+          ]
+        },
+        {
+          "exc_type": "TypeError",
+          "msg": "op must be a Qobj",
+          "args": [
+            "Qobj(shape=(1, 1), qtype=scalar, dims=[[1], [1]], norm=1, imag_ratio=0, herm=True, sym=True, unit=True, tr=1+0j, purity=1, min_eig=1)",
+            "list(len=1, [Qobj(shape=(1, 1), qtype=scalar, dims=[[1], [1]], norm=1, imag_ratio=0, herm=True, sym=True, unit=True, tr=1+0j, purity=1, min_eig=1)])",
+            "None"
+          ]
+        }
+      ],
+      "_verify_input": [
+        {
+          "exc_type": "TypeError",
+          "msg": "op must be a Qobj",
+          "args": [
+            "ndarray(shape=(2, 2), norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=2+0j)",
+            "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+          ]
+        },
+        {
+          "exc_type": "TypeError",
+          "msg": "op must be a Qobj",
+          "args": [
+            "ndarray(shape=(2, 2), norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=2+0j)",
+            "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)"
+          ]
+        },
+        {
+          "exc_type": "TypeError",
+          "msg": "op must be a Qobj",
+          "args": [
+            "complex(1+0j)",
+            "Qobj(shape=(1, 1), qtype=scalar, dims=[[1], [1]], norm=1, imag_ratio=0, herm=True, sym=True, unit=True, tr=1+0j, purity=1, min_eig=1)"
+          ]
+        },
+        {
+          "exc_type": "TypeError",
+          "msg": "op must be a Qobj",
+          "args": [
+            "complex(1+0j)",
+            "Qobj(shape=(1, 1), qtype=scalar, dims=[[1], [1]], norm=1, imag_ratio=0, herm=True, sym=True, unit=True, tr=1+0j, purity=1, min_eig=1)"
+          ]
+        }
+      ],
+      "measure_observable": [
+        {
+          "exc_type": "TypeError",
+          "msg": "op must be a Qobj",
+          "args": [
+            "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0)",
+            "ndarray(shape=(2, 2), norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=2+0j)"
+          ]
+        },
+        {
+          "exc_type": "TypeError",
+          "msg": "state must be a Qobj",
+          "args": [
+            "ndarray(shape=(2,), norm=1, imag_ratio=0)",
+            "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=2+0j)"
+          ]
+        }
+      ],
+      "measurement_statistics": [
+        {
+          "exc_type": "TypeError",
+          "msg": "state must be a Qobj",
+          "args": [
+            "ndarray(shape=(2,), norm=1, imag_ratio=0)",
+            "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=2+0j)"
+          ]
+        },
+        {
+          "exc_type": "ValueError",
+          "msg": "measurement operators must sum to identity",
+          "args": [
+            "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0.349)",
+            "list(len=1, [Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=1+0j, purity=0.5, min_eig=0.5)])"
+          ]
+        }
+      ],
+      "measure_povm": [
+        {
+          "exc_type": "TypeError",
+          "msg": "state must be a Qobj",
+          "args": [
+            "ndarray(shape=(2,), norm=1, imag_ratio=0)",
+            "list(len=1, [Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=2+0j)])"
+          ]
+        },
+        {
+          "exc_type": "ValueError",
+          "msg": "measurement operators must sum to identity",
+          "args": [
+            "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0.349)",
+            "list(len=1, [Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=1+0j, purity=0.5, min_eig=0.5)])"
+          ]
+        },
+        {
+          "exc_type": "TypeError",
+          "msg": "op must be a Qobj",
+          "args": [
+            "Qobj(shape=(1, 1), qtype=scalar, dims=[[1], [1]], norm=1, imag_ratio=0, herm=True, sym=True, unit=True, tr=1+0j, purity=1, min_eig=1)",
+            "list(len=1, [Qobj(shape=(1, 1), qtype=scalar, dims=[[1], [1]], norm=1, imag_ratio=0, herm=True, sym=True, unit=True, tr=1+0j, purity=1, min_eig=1)])"
+          ]
+        },
+        {
+          "exc_type": "TypeError",
+          "msg": "op must be a Qobj",
+          "args": [
+            "Qobj(shape=(1, 1), qtype=scalar, dims=[[1], [1]], norm=1, imag_ratio=0, herm=True, sym=True, unit=True, tr=1+0j, purity=1, min_eig=1)",
+            "list(len=1, [Qobj(shape=(1, 1), qtype=scalar, dims=[[1], [1]], norm=1, imag_ratio=0, herm=True, sym=True, unit=True, tr=1+0j, purity=1, min_eig=1)])"
+          ]
+        }
+      ],
+      "measure": [
+        {
+          "exc_type": "TypeError",
+          "msg": "state must be a Qobj",
+          "args": [
+            "ndarray(shape=(2,), norm=1, imag_ratio=0)",
+            "Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=1.414, imag_ratio=0, herm=True, sym=True, unit=True, tr=2+0j)"
+          ]
+        },
+        {
+          "exc_type": "ValueError",
+          "msg": "measurement operators must sum to identity",
+          "args": [
+            "Qobj(shape=(2, 1), qtype=ket, dims=[[2], [1]], norm=1, imag_ratio=0.349)",
+            "list(len=1, [Qobj(shape=(2, 2), qtype=oper, dims=[[2], [2]], norm=0.7071, imag_ratio=0, herm=True, sym=True, unit=False, tr=1+0j, purity=0.5, min_eig=0.5)])"
+          ]
+        }
+      ]
+    },
+    "base_meta": {
+      "profile": "gpt_sol",
+      "family": "GPT",
+      "protocol": "responses",
+      "endpoint_url": "https://ai.xxcy.shop/v1/responses",
+      "requested_model": "gpt-6.1-sol",
+      "api_calls": 2,
+      "max_calls": 8,
+      "input_tokens": 4321,
+      "output_tokens": 11175,
+      "reasoning_tokens": 5473,
+      "cached_tokens": 0,
+      "cache_write_tokens": 0,
+      "total_tokens": 15496,
+      "base_tokens": 15496,
+      "p3_tokens": 0,
+      "p3_input_tokens": 0,
+      "p3_output_tokens": 0,
+      "p3_reasoning_tokens": 0,
+      "p3_cached_tokens": 0,
+      "llm_error_count": 0,
+      "llm_errors": [],
+      "length_truncations": 0,
+      "finish_reasons": [
+        "completed",
+        "completed"
+      ],
+      "temperature_echoes": [
+        "1.0"
+      ],
+      "reasoning_echo_sample": {
+        "effort": "max",
+        "context": "all_turns",
+        "summary": null,
+        "mode": "standard"
+      },
+      "call_records": [
+        {
+          "call_idx": 1,
+          "timestamp": "2026-12-24T19:58:21",
+          "returned_model": "gpt-6.1-sol",
+          "finish_reason": "completed",
+          "truncated": false,
+          "input_tokens": 2038,
+          "output_tokens": 6304,
+          "reasoning_tokens": 1034,
+          "cached_tokens": 0,
+          "cache_write_tokens": 0,
+          "temperature_echo": 1.0,
+          "reasoning_echo": {
+            "effort": "medium",
+            "context": "all_turns",
+            "summary": null,
+            "mode": "standard"
+          },
+          "wall_sec": 93.26,
+          "retries": 0
+        },
+        {
+          "call_idx": 2,
+          "timestamp": "2026-12-24T20:00:18",
+          "returned_model": "gpt-6.1-sol",
+          "finish_reason": "completed",
+          "truncated": false,
+          "input_tokens": 2283,
+          "output_tokens": 4871,
+          "reasoning_tokens": 4439,
+          "cached_tokens": 0,
+          "cache_write_tokens": 0,
+          "temperature_echo": 1.0,
+          "reasoning_echo": {
+            "effort": "max",
+            "context": "all_turns",
+            "summary": null,
+            "mode": "standard"
+          },
+          "wall_sec": 106.91,
+          "retries": 0
+        }
+      ],
+      "gen_wall_sec": 219.02,
+      "base_wall_sec": 219.02,
+      "p3_wall_sec": 0.0,
+      "diag_probe_wall_sec": 0.0,
+      "returned_models": [
+        "gpt-6.1-sol"
+      ],
+      "token_usage_complete": true,
+      "infra_retry_count": 0,
+      "shared_base": "gpt_sol/qutip.measurement/seed42"
+    }
+  },
+  "sha256": "dd49c14732a4953b2fd2dd000be425db9725bb32268d9dd1abe36930ab6705ed"
+}
